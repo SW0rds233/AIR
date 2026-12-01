@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import combinations
 import json
-from typing import Any
 
 REVIEW_BATCH_VERSION = "grounded-review-batches/v2"
 FRONT_MATTER_BLOCKS = {"title": "blk-manuscript-title", "abstract": "blk-manuscript-abstract"}

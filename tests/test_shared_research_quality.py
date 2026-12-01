@@ -279,7 +279,10 @@ def test_clean_review_without_object_changes_still_commits_task(tmp_path):
 
 def test_low_score_review_returns_to_writer_then_requires_new_review(monkeypatch):
     manuscript = {"id": "ms-1", "manuscript_id": "ms-1", "version": 2,
-                  "title": "旧稿", "abstract": "", "sections": []}
+                  "title": "旧稿", "abstract": "",
+                  "sections": [{"section_id": "sec-1", "heading": "模型与假设", "role": "model",
+                                "blocks": [{"block_id": "blk-1", "role": "reasoning",
+                                            "text": "旧稿正文段落，陈述条件性结论。"}]}]}
     context = ContextPack(request=QUESTION, objects={
         "brief": [{"main_question": QUESTION, "deliverables": ["full_paper"]}],
         "manuscript": [manuscript]})
@@ -299,7 +302,14 @@ def test_low_score_review_returns_to_writer_then_requires_new_review(monkeypatch
     revision_tasks = needs_to_tasks(reviewed.followup_needs, brief=brief, plan_version=2)
     assert revision_tasks and revision_tasks[0].agent == "writing"
     assert revision_tasks[0].hints["review_cycle"]
-    writing_runtime = SimpleNamespace(llm_available=lambda stage: False)
+    # 修订任务不再回退到确定性骨架，版本推进需要可用的写作模型。
+    writing_reply = json.dumps({"blocks": [{"block_id": "blk-1",
+                                            "text": "旧稿正文段落，陈述条件性结论；补足可核查的论证边界。"}]},
+                               ensure_ascii=False)
+    writing_runtime = SimpleNamespace(
+        llm_available=lambda stage: True,
+        llm=lambda *_args, **_kwargs: SimpleNamespace(
+            invoke=lambda *_: SimpleNamespace(content=writing_reply)))
     revised = WritingAgent()._run(revision_tasks[0], context, writing_runtime,
                                   UsageRecord(), [])
     assert revised.payload["manuscript"]["version"] == 3
