@@ -57,9 +57,16 @@ KIMI_NO_THINKING_TEMPERATURE = 0.6
 
 
 def _is_kimi_reasoning_model(model: str) -> bool:
-    """判断是否为 kimi-k2 系推理模型 (可用 thinking 参数)"""
+    """判断是否为 kimi-k2 系推理模型 (可用 thinking 参数)
+
+    兼容两种写法: Moonshot 官方短名 (kimi-k2.6) 与 SiliconFlow 等网关的
+    带命名空间 ID (Pro/moonshotai/Kimi-K2.6) —— 后者不以 kimi/moonshot 开头,
+    只按前缀判断会漏掉, 导致 thinking 与 temperature 限制整体失效。
+    """
     m = (model or "").lower()
-    return m.startswith(("kimi", "moonshot"))
+    if m.startswith(("kimi", "moonshot")):
+        return True
+    return "kimi" in m
 
 
 def _apply_temperature_restriction(model: str, temperature: float) -> float:
