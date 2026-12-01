@@ -54,6 +54,91 @@ def test_conversation_kb_and_download_paths(tmp_path, monkeypatch):
     assert default_db_path(topic).is_file()
 
 
+def test_delete_session_preserves_shared_material_across_projects(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from src import config, server
+
+    outputs = tmp_path / "outputs"
+    checkpoints = tmp_path / "checkpoints"
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "CHECKPOINT_DIR", checkpoints)
+    monkeypatch.setattr(server, "output_dir", lambda: outputs)
+    cleared = []
+    monkeypatch.setitem(sys.modules, "src.rag.vector_store", SimpleNamespace(clear_collection=cleared.append))
+    for sid, topic in (("a", "fisheries research"), ("b", "fisheries")):
+        save_conversation(sid, {"topic": topic, "project_id": sid, "run_id": sid})
+        (outputs / sid).mkdir(parents=True)
+        (outputs / sid / "paper.txt").write_text(sid)
+    cached = tmp_path / "pipeline_cache" / "fisheries.json"
+    cached.parent.mkdir()
+    cached.write_text('{"topic":"fisheries"}')
+    checkpoints.mkdir()
+    (checkpoints / "a.sqlite").touch()
+    (checkpoints / "b.sqlite").touch()
+
+    result = server.delete_session("a")
+    assert result["ok"] and result["checkpoint_removed"] and result["kept_shared"]
+    assert set(result["removed"]) == {"data/conversations/a", "data/checkpoints/a.sqlite", "outputs/a"}
+    assert not conversation_dir("a").exists() and not (outputs / "a").exists()
+    assert cleared == [] and cached.is_file()
+    assert load_conversation("b") and (checkpoints / "b.sqlite").is_file()
+    assert (outputs / "b" / "paper.txt").read_text() == "b"
+
+
+def test_delete_session_handles_absent_checkpoint_and_legacy_record(tmp_path, monkeypatch):
+    from src import config, server
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+    monkeypatch.setattr(server, "output_dir", lambda: tmp_path / "outputs")
+    shared_outputs = tmp_path / "outputs" / "research"
+    shared_outputs.mkdir(parents=True)
+    records = tmp_path / "conversations"
+    records.mkdir()
+    (records / "old.json").write_text('{"run_id":"research"}')
+
+    result = server.delete_session("old")
+    assert result["removed"] == ["data/conversations/old.json"]
+    assert not result["checkpoint_removed"]
+    assert shared_outputs.is_dir()
+
+
+def test_delete_session_reports_partial_cleanup_and_can_retry(tmp_path, monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from src import config, server
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "CHECKPOINT_DIR", tmp_path)
+    monkeypatch.setattr(server, "output_dir", lambda: tmp_path / "outputs")
+    save_conversation("a", {})
+    (tmp_path / "a.sqlite").touch()
+    with monkeypatch.context() as failing:
+        failing.setattr(server, "delete_conversation", lambda _: False)
+        with pytest.raises(HTTPException) as err:
+            server.delete_session("a")
+    assert err.value.status_code == 500 and "data/checkpoints/a.sqlite" in err.value.detail
+    assert load_conversation("a") is not None
+    assert server.delete_session("a")["ok"]
+
+
+def test_delete_session_waits_for_live_worker(tmp_path, monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from types import SimpleNamespace
+    from src import config, server
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    save_conversation("a", {"thread_id": "t"})
+    session = SimpleNamespace(request_stop=lambda: None, shutdown=lambda: False)
+    monkeypatch.setitem(server.SESSIONS, "t", session)
+    with pytest.raises(HTTPException) as err:
+        server.delete_session("a")
+    assert err.value.status_code == 409 and load_conversation("a") is not None
+    assert server.SESSIONS["t"] is session
+
+
 def test_pdf_batch_uses_conversation_destination(tmp_path, monkeypatch):
     from src.tools import pdf_fetcher
 

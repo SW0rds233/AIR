@@ -1,6 +1,7 @@
 /** 图表面板: 从交付物清单挑出本次运行的成图, 并如实标出归属。 */
 
 import { esc, type ArtifactEntryView } from './types';
+import { ENDPOINTS } from '../../api/research-client';
 
 export interface FigureRow {
   name: string;
@@ -43,12 +44,18 @@ export function renderFigureGallery(entries: Array<ArtifactEntryView> | null | u
   if (!rows.length) {
     return '<div class="empty">还没有图表产物。配图智能体产出后会出现在这里。</div>';
   }
-  return '<div class="figure-grid">' + rows.map((row) => (
+  return '<div class="figure-grid">' + rows.map((row) => {
+    const url = esc(base + ENDPOINTS.artifactDownload + '?' + new URLSearchParams({name: row.path}));
+    const preview = row.path.toLowerCase().endsWith('.pdf')
+      ? `<a href="${url}" target="_blank" rel="noopener">打开 PDF 图表</a>`
+      : `<img src="${url}" alt="${esc(row.name)}" loading="lazy">`;
+    return (
     '<figure class="figure-card">' +
-    `<img src="${esc(base)}/api/artifacts/${esc(row.path)}" alt="${esc(row.name)}" loading="lazy">` +
+    preview +
     `<figcaption><span class="mono">${esc(row.path)}</span></figcaption>` +
     `<div class="wb-note">${esc(row.name)} · ${row.size} B · ` +
     (row.owned ? '属于当前运行' : '<span class="warn">归属未知/不属于当前运行</span>') +
     '</div></figure>'
-  )).join('') + '</div>';
+    );
+  }).join('') + '</div>';
 }

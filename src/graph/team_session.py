@@ -99,6 +99,7 @@ class TeamApp:
     def get_state(self, config: Any = None) -> Any:
         """终态视图: `_run_session` 只读 `values`, 因此这里给一个最小对象。"""
         summary = self.session.outcome_summary()
+        delivery = self.session.team.outcome.delivery
         package = Path(getattr(self.session, "package_dir", "") or "")
         # 交付包目录名就是冻结快照 id (`snap-…`); 会话终态要把它交出去, 否则
         # "HTTP 返回的运行身份 → 交付包 → 快照"这条链在界面上断掉 (G03 要求三处
@@ -121,7 +122,10 @@ class TeamApp:
             "problem_id": self.session.team.problem_id,
             # 交付摘要的既有字段 (前端契约) 也一并给出: 团队路径没有"研究门槛通过"
             # 这个概念时保持默认值, 不编造 True。
-            "delivery_level": summary.get("delivery_level", ""),
+            "delivery_level": delivery.get("level", ""),
+            "delivery_accepted": delivery.get("accepted"),
+            "gate_passed": delivery.get("gate_passed"),
+            "stop_reason": summary.get("stop_reason", ""),
             "usage": summary.get("usage", {}),
             "needs_clarification": False,
         })

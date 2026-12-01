@@ -1,6 +1,17 @@
 import { expect, test } from 'vitest';
 import { createLibraryController, createLibrarySection, LIBRARY_API } from '../src/library-controller';
 
+test('editing paths while scan is pending invalidates the late preview', async () => {
+  let resolve!: (data: unknown) => void;
+  const controller = createLibraryController({ fetchJson: () => new Promise(done => { resolve = done; }) });
+  const pending = controller.scan('C:/old', 'old');
+  controller.invalidate();
+  resolve({ counts: { ok: 1 }, denied: [] });
+  expect(await pending).toBeNull();
+  expect(controller.canImport()).toBe(false);
+  expect(await controller.commit()).toBeNull();
+});
+
 test('explicit index choice reaches the import API', async () => {
   const bodies: any[] = [];
   const controller = createLibraryController({

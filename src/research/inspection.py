@@ -18,7 +18,50 @@ from src.research.schemas import (
     VerificationRecord,
 )
 
-__all__ = ["StoreInspection"]
+__all__ = ["RunInspectionStore", "StoreInspection"]
+
+
+class RunInspectionStore:
+    """Read only the versions and ledger entries attributable to one team run."""
+
+    def __init__(self, store, run_id):
+        self.store = store
+        self.run_id = run_id
+        self._rows = {}
+
+    def _records(self, kind):
+        if kind not in self._rows:
+            self._rows[kind] = self.store.list_latest(kind, strip_meta=False, run_id=self.run_id)
+        return self._rows[kind]
+
+    def list_latest(self, kind):
+        return [{k: v for k, v in row.items() if k not in ("__version__", "__obj_id__")}
+                for row in self._records(kind)]
+
+    def version_index(self, kind):
+        return {row["__obj_id__"]: row["__version__"] for row in self._records(kind)}
+
+    def get(self, kind, obj_id):
+        return next((row for row in self._records(kind) if row["__obj_id__"] == obj_id), None)
+
+    def _belongs(self, row):
+        return (row.get("run_id") or (row.get("_scope") or {}).get("run_id")) == self.run_id
+
+    def events(self):
+        return [row for row in self.store.events() if self._belongs(row.get("payload") or {})]
+
+    def log_anomalies(self, limit):
+        return [{"seq": row["seq"], "created_at": row["created_at"], **row["payload"]}
+                for row in reversed(self.events()) if row["type"] == "log_anomaly"][:limit]
+
+    def list_actions(self, problem):
+        return [row for row in self.store.list_actions(problem) if self._belongs(row)]
+
+    def list_tool_runs(self, problem):
+        return [row for row in self.store.list_tool_runs(problem) if self._belongs(row)]
+
+    def list_snapshots(self, problem_id):
+        return self.store.list_snapshots(problem_id=problem_id, run_id=self.run_id)
 
 
 @dataclass
@@ -50,6 +93,7 @@ class StoreInspection:
     def claims(self, problem_id: str = "") -> list[Claim]:
         """当前研究问题的命题 (R6: 同项目多问题按问题隔离)。"""
         rows = self.store.list_latest("claim")
+        versions = self.store.version_index("claim")
         pid = problem_id or self.spec.problem_id
 
         def owner(row: dict) -> str:
@@ -65,7 +109,7 @@ class StoreInspection:
                 continue
             claim = Claim.model_validate({k: v for k, v in row.items()
                                           if not k.startswith("_")})
-            claim.version = int(row.get("__version__", claim.version) or claim.version)
+            claim.version = versions.get(claim.id, claim.version)
             out.append(claim)
         return out
 
@@ -250,7 +294,7 @@ class StoreInspection:
 
     def stopped_reason(self) -> str:
         record = self._latest_team_run() or self.runtime_record()
-        return str(record.get("stopped_reason", "") or "")
+        return str(record.get("stop_reason") or record.get("stopped_reason") or "")
 
     # 摘要与指标
     def event_digest(self, claims: list[Claim], *, problem_id: str = "",

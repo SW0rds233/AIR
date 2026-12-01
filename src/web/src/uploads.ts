@@ -17,6 +17,8 @@ export interface UploadCandidate {
 
 export interface AttachmentView {
   attachment_id: string;
+  project_id?: string;
+  problem_id?: string;
   kind: UploadKind;
   filename: string;
   size: number;

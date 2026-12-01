@@ -116,7 +116,7 @@ export function renderSupervisorHeader(store: ResearchStore): string {
         '</div>'
       );
     } else {
-      parts.push('<div class="wb-note">主控尚未给出决策 (等待首个事件)</div>');
+      parts.push('<div class="wb-note">该运行尚无可显示的主控决策记录</div>');
     }
     if (objectBits) {
       parts.push(`<div class="wb-note">已登记: ${objectBits}</div>`);

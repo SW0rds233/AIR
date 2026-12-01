@@ -129,9 +129,12 @@ def _inside(root: Path, target: Path) -> bool:
         return False
 
 
-def attachment_id(kind: str, scope: str, digest: str) -> str:
+def attachment_id(kind: str, scope: str, digest: str, problem_id: str = "") -> str:
     """跨项目不碰撞: 用途 + 作用域 + 内容摘要共同决定 ID。"""
-    seed = f"{kind}|{_safe_component(scope)}|{digest}".encode()
+    key = f"{kind}|{_safe_component(scope)}|{digest}"
+    if problem_id:
+        key += f"|problem:{problem_id}"
+    seed = key.encode()
     return "att-" + hashlib.sha256(seed).hexdigest()[:16]
 
 
@@ -197,7 +200,7 @@ def _register(record: dict) -> dict:
 def _record(kind: str, scope: str, filename: str, stored: Path, size: int,
             digest: str, **extra) -> dict:
     return {
-        "attachment_id": attachment_id(kind, scope, digest), "kind": kind,
+        "attachment_id": attachment_id(kind, scope, digest, extra.get("problem_id", "")), "kind": kind,
         "project_id": scope if kind == "problem" else "",
         "problem_id": extra.pop("problem_id", ""),
         "topic": scope if kind == "literature" else "",
@@ -339,16 +342,18 @@ def save_problem_attachment(project_id: str, problem_id: str, filename: str,
         _discard(source)
         return {"ok": False, "filename": filename,
                 "error": "缺少项目身份: 请先填写或生成项目 ID 再上传问题说明"}
-    key = attachment_id("problem", project, digest)
+    problem_id = str(problem_id or "").strip()
     for item in load():
-        if item.get("attachment_id") == key:
+        # Match by ownership as well as content, including registrations made with the legacy ID.
+        if (item.get("kind") == "problem" and item.get("project_id") == project
+                and (item.get("problem_id") or "") == problem_id and item.get("sha256") == digest):
             _discard(source)
             return {"ok": True, "attachment": {k: v for k, v in item.items() if k != "text"},
                     "deduplicated": True, "filename": filename}
 
     root = upload_root() / project
     root.mkdir(parents=True, exist_ok=True)
-    target = root / f"{digest[:12]}_{_safe_name(filename)}"
+    target = root / f"{attachment_id('problem', project, digest, problem_id)}_{_safe_name(filename)}"
     if not _inside(upload_root(), target):
         _discard(source)
         return {"ok": False, "filename": filename, "error": "非法路径"}
@@ -443,12 +448,13 @@ def list_for(project_id: str = "", topic: str = "", kind: str = "",
     """
     project = _safe_component(project_id, "") if project_id else ""
     scope = _safe_component(topic, "") if topic else ""
-    problem = _safe_component(problem_id, "") if problem_id else ""
+    problem = str(problem_id or "").strip()
     out: list[dict] = []
     for item in load():
         if kind and item.get("kind") != kind:
             continue
-        if problem and item.get("problem_id") != problem:
+        if (problem and item.get("kind") == "problem" and item.get("problem_id")
+                and item["problem_id"] != problem):
             continue
         if project and item.get("project_id") == project:
             out.append(item)

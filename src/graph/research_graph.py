@@ -182,6 +182,7 @@ class TeamLoopState:
     brief: ResearchBrief | None = None
     plan: TeamPlan | None = None
     results: dict[str, AgentResult] = field(default_factory=dict)
+    last_decision: dict[str, Any] = field(default_factory=dict)
     open_needs: list[ResearchNeed] = field(default_factory=list)
     #: 派工历史: `task_id -> objective`。判"补派是否等价于原任务完成"必须用它 ——
     #: 计划克隆后 task_id 会变, 只看当前计划会漏掉历史成果。
@@ -693,11 +694,12 @@ class TeamRun:
                     decision = SupervisorDecision(decision=DecisionKind.deliver,
                         reason="完成收尾写作与审阅检查点；按真实证据和未决项评估交付")
         self.outcome.decisions.append(decision)
-        self.runtime.emit("supervisor_decision", {
+        state.last_decision = {
             "round": state.rounds, "decision": decision.decision.value,
             "reason": decision.reason, "note": decision.note,
             "tasks": [t.task_id for t in decision.tasks],
-        })
+        }
+        self.runtime.emit("supervisor_decision", state.last_decision)
 
         if decision.decision == DecisionKind.dispatch:
             if not decision.tasks:
@@ -1247,13 +1249,14 @@ class TeamRun:
         重试许可、轮次与停止原因, 以及运行身份。不存正文 —— 正文在研究对象库与
         交付包里, 这里只有引用与摘要。
         """
-        from src.research.store import KIND_TEAM_RUN
+        from src.research.store import KIND_SPEC, KIND_TEAM_RUN
 
         state = self.loop
         payload: dict[str, Any] = {
             "run_id": self.run_id,
             "project_id": self.project_id,
             "problem_id": self.problem_id,
+            "spec_version": self.task_store.store.latest_version(KIND_SPEC, self.problem_id),
             "request": self.request,
             "source_set_ids": list(self.source_set_ids),
             "source_policy": self.source_policy,
@@ -1285,6 +1288,7 @@ class TeamRun:
             "results": {tid: r.to_dict() for tid, r in state.results.items()},
             "open_needs": [n.to_dict() for n in state.open_needs],
             "task_order": list(self.outcome.task_order),
+            "last_decision": state.last_decision,
             "saved_at": _now(),
         }
         try:
@@ -1673,6 +1677,7 @@ def rebuild_loop_state(payload: dict[str, Any]) -> TeamLoopState | None:
         state.open_needs = [ResearchNeed.model_validate(row)
                             for row in (payload.get("open_needs") or [])]
         state.rounds = int(payload.get("rounds", 0) or 0)
+        state.last_decision = dict(payload.get("last_decision") or {})
         state.network_recoveries = max(0,int(payload.get('network_recoveries',0) or 0))
         state.watchdog_recoveries = max(0, int(payload.get("watchdog_recoveries", 0) or 0))
         state.review_revisions = max(

@@ -212,6 +212,7 @@ export type Action =
   | { type: 'selection/tab'; tab: TabName }
   | { type: 'transport/status'; status: TransportStatus; error?: string }
   | { type: 'transport/cursor'; sessionId: string; seq: number }
+  | { type: 'transport/resetCursor'; sessionId: string }
   | { type: 'transport/reconnectAttempt' }
   | { type: 'transport/terminated'; reason?: string }
   | { type: 'transport/needsResync'; needs: boolean }
@@ -314,6 +315,10 @@ export function reduce(state: ResearchStore, action: Action): ResearchStore {
           reconnectAttempts: action.status === 'online' ? 0 : state.transport.reconnectAttempts,
         },
       };
+    case 'transport/resetCursor':
+      return {...state, transport: {...state.transport, cursorBySession: {
+        ...state.transport.cursorBySession, [action.sessionId]: 0,
+      }}};
     case 'transport/cursor': {
       const current = state.transport.cursorBySession[action.sessionId] ?? 0;
       if (action.seq <= current) return state;         // 去重: 游标只前进
@@ -370,7 +375,8 @@ export function reduce(state: ResearchStore, action: Action): ResearchStore {
           ...state.entities,
           decisionsByRun: {
             ...state.entities.decisionsByRun,
-            [action.runId]: [...rows, action.decision],
+            [action.runId]: [...rows.filter(row => row.round !== action.decision.round), action.decision]
+              .sort((a, b) => a.round - b.round),
           },
         },
       };

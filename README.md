@@ -185,7 +185,7 @@ npm run build      # 产出 dist/ 并把 JS/CSS 发布到 src/web/assets/
 
 - 双击 `start.bat` 会自动判断：产物**缺失或比源码旧**（改了 `src/web/src/**`、样式或 `vite.config.ts` 却忘了构建）时自动重新构建；构建失败会明确报错并停止，不会启动一个页面打不开的服务；
 - 只想改后端：`start.bat --no-build` 跳过构建检查（最快）；
-- 改前端要即时生效：`start.bat dev` = 后端 8000 + vite 开发服务器 5173（`/api` 由 vite 反向代理到后端）；
+- `start.bat dev` 同时启动 FastAPI（8000）与 Vite（5173）。访问后端首页会跳转到 Vite，页面的 `/api` 请求由 Vite 转发到 FastAPI。
 - 服务端只提供构建产物，缺产物时首页返回 **503 + 构建指引**（不再返回引用 `/src/main.ts` 的源码模板）；
 - `setup_env.bat` 的第 [6/6] 步同样会构建（本机没有 npm 时只提示，不报错）。
 
@@ -319,10 +319,9 @@ Web 界面顶部「历史会话」→ 未完成会话点「继续」。CLI 是�
 程序入口已自动修复编码；若仍乱码，先执行 `chcp 65001`，或改用 Windows Terminal 运行。
 
 **12. 页面能打开，但按钮全都没反应 / 样式全丢**
-说明服务端退回提供了**未构建**的源码模板（缺少 `src/web/dist/index.html`）。执行
-`cd src/web && npm install && npm run build`（见「快速开始 4. 构建前端」），
-然后刷新页面。构建完成后 `src/server.py` 会优先提供 `dist/index.html` 与哈希化的
-`/assets/*`；`GET /` 的响应里若看到 `/src/main.ts` 就是没构建。
+普通启动时，检查浏览器网络面板里的 `GET /` 及其引用的 `/assets/*`。首页返回 503 表示缺少构建入口，资源返回 404 表示首页引用的文件缺失。重新运行 `start.bat` 可补齐缺失的入口。若资源文件缺失，请在 `src/web` 下执行 `npm run build` 后刷新。
+
+开发模式下，访问 8000 端口的首页会跳转到 5173。若跳转后无法打开页面，检查 Vite 窗口是否已启动。若页面打开但读不到数据，检查 FastAPI 是否在 8000 端口运行。
 
 ## 项目结构
 

@@ -17,8 +17,8 @@ export function buildUrl(path: string, params: Record<string, string | number> =
 export async function readJson(resp: Response): Promise<unknown> {
   try {
     return await resp.json();
-  } catch (err) {
-    return { detail: `响应不是 JSON (HTTP ${resp.status})` };
+  } catch {
+    throw apiError(resp.status, `响应不是 JSON (HTTP ${resp.status})`);
   }
 }
 
@@ -89,12 +89,10 @@ export function createResearchClient(deps: ResearchClientDeps = {}): ResearchCli
     const url = buildUrl(path, options.params ?? {}, base);
     const method = options.method ?? 'GET';
     const init: RequestInit = { method, signal: options.signal };
-    if (options.idempotencyKey) {
-      init.headers = { ...JSON_HEADERS, 'Idempotency-Key': options.idempotencyKey };
-    } else if (method !== 'GET' && !options.form) {
-      // 表单请求**不能**手写 Content-Type: multipart 的边界由浏览器生成。
-      init.headers = JSON_HEADERS;
-    }
+    const headers: Record<string, string> = {};
+    if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey;
+    if (method !== 'GET' && !options.form && options.body !== undefined) Object.assign(headers, JSON_HEADERS);
+    init.headers = headers;
     if (options.form) {
       init.body = options.form;
     } else if (options.body !== undefined) {
@@ -126,10 +124,14 @@ export function createResearchClient(deps: ResearchClientDeps = {}): ResearchCli
     const response = await raw(path, options);
     const payload = (await readJson(response)) as Record<string, unknown> | null;
     if (!response.ok) {
-      const detail = payload && typeof payload.detail === 'string'
-        ? payload.detail
-        : `HTTP ${response.status}`;
-      throw apiError(response.status, detail);
+      const detail = payload?.detail;
+      let message = typeof detail === 'string' ? detail : '';
+      if (Array.isArray(detail)) {
+        message = detail.map(row => [row?.loc?.join?.('.'), row?.msg].filter(Boolean).join(' · ')).filter(Boolean).join('\n');
+      } else if (detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string') {
+        message = detail.message;
+      }
+      throw apiError(response.status, message);
     }
     return payload as T;
   }
@@ -161,6 +163,8 @@ export const VERBS = {
   upload: 'DELETE',
   libraryScan: 'POST',
   libraryImport: 'POST',
+  libraryPickFolder: 'POST',
+  libraryReindex: 'POST',
   library: 'DELETE',
 } as const;
 
@@ -199,7 +203,8 @@ export const ENDPOINTS = {
     `/api/research/${encodeURIComponent(projectId)}/feedback`,
   fork: '/api/research/fork',
   artifacts: '/api/artifacts',
-  artifact: (name: string) => `/api/artifacts/${encodeURI(name)}`,
+  artifact: (name: string) => `/api/artifacts/${name.split('/').map(encodeURIComponent).join('/')}`,
+  artifactDownload: '/api/artifacts/download',
   uploads: '/api/uploads',
   upload: (attachmentId: string) =>
     `/api/uploads/${encodeURIComponent(attachmentId)}`,
@@ -210,6 +215,7 @@ export const ENDPOINTS = {
   libraryScan: '/api/library/scan',
   libraryImport: '/api/library/import',
   libraryPickFolder: '/api/library/pick-folder',
+  libraryReindex: (sourceSetId: string) => `/api/library/${encodeURIComponent(sourceSetId)}/reindex`,
   library: (sourceSetId: string) =>
     `/api/library/${encodeURIComponent(sourceSetId)}`,
 } as const;

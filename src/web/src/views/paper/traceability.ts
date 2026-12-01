@@ -169,9 +169,11 @@ export function renderPaperTraceability(manifest: DeliveryManifestView | null | 
   const rows = claimTraceRows(manifest);
   const head = '<div class="paper-head">' +
     `<div>交付等级: <b>${esc(manifest.delivery_level || '未知')}</b></div>` +
-    `<div>出版门槛: <span class="gate gate-${gateClass(manifest.delivery_gate_passed)}">` +
+      `<div>出版门槛: <span class="gate gate-${gateClass(manifest.publication_gate_passed)}">` +
+      `${esc(gateLabel(manifest.publication_gate_passed))}</span> · ` +
+      `交付门槛: <span class="gate gate-${gateClass(manifest.delivery_gate_passed)}">` +
     `${esc(gateLabel(manifest.delivery_gate_passed))}</span> · ` +
-    `研究门槛: <span class="gate gate-${gateClass(manifest.gate_passed)}">` +
+      `总体门槛: <span class="gate gate-${gateClass(manifest.gate_passed)}">` +
     `${esc(gateLabel(manifest.gate_passed))}</span> · ` +
     `理论门槛: <span class="gate gate-${gateClass(manifest.theory_gate_passed)}">` +
     `${esc(gateLabel(manifest.theory_gate_passed))}</span></div>` +
