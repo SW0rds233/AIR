@@ -11,7 +11,8 @@ from hashlib import sha256
 from itertools import combinations
 import json
 
-REVIEW_BATCH_VERSION = "grounded-review-batches/v2"
+REVIEW_BATCH_VERSION = "grounded-review-batches/v3"
+REVIEW_PROMPT_CHARS = 28000
 FRONT_MATTER_BLOCKS = {"title": "blk-manuscript-title", "abstract": "blk-manuscript-abstract"}
 
 
@@ -29,6 +30,7 @@ class ReviewBatch:
     segments: list[dict] = field(default_factory=list)
     history: list[dict] = field(default_factory=list)
     digests: list[dict] = field(default_factory=list)
+    material_page: int = 0
 
     @property
     def key(self):
@@ -37,7 +39,8 @@ class ReviewBatch:
     @property
     def scope(self):
         return {"kind": self.kind, "segments": self.segments,
-                "previous_issues": self.history, "consistency_digest": self.digests}
+                "previous_issues": self.history, "consistency_digest": self.digests,
+                **({"material_page": self.material_page} if self.material_page else {})}
 
 
 def review_block_text(block: dict) -> str:
