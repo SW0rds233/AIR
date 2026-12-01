@@ -16,8 +16,37 @@ from src.graph.research_graph import (
 )
 
 
-def test_default_review_revision_limit_is_three():
-    assert signature(TeamRun).parameters["max_review_revisions"].default == 3
+def test_default_review_revision_limit_comes_from_config():
+    from src import config
+
+    assert signature(TeamRun).parameters["max_review_revisions"].default is None
+    assert config.MAX_REVISIONS == 1
+
+
+def test_default_run_allows_one_revision_and_two_reviews():
+    run = TeamRun(project_id="p", problem_id="q", run_id="r", request="研究星网对渔业的影响")
+    assert run.max_review_revisions == 1
+    assert run.max_review_rounds == 2
+
+
+def test_review_capacity_blocks_the_third_review():
+    run = TeamRun.__new__(TeamRun)
+    run.max_review_revisions = 1
+    run.outcome = TeamRunOutcome(run_id="r")
+    state = TeamLoopState()
+
+    def add_review(index: int) -> None:
+        task = AgentTask(agent="review", objective=f"审阅 {index}")
+        state.results[task.task_id] = AgentResult(
+            task_id=task.task_id, agent="review", outcome=TaskOutcome.completed)
+        run.outcome.task_order.append(task.task_id)
+
+    add_review(0)
+    assert run._review_capacity_reason(state) == ""
+    add_review(1)
+    reason = run._review_capacity_reason(state)
+    assert "上限 2 次" in reason
+    assert "保留未解决问题" in reason
 
 
 def test_resume_rebuilds_revision_count_from_task_history():

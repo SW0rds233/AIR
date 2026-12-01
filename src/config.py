@@ -208,7 +208,10 @@ PDF_DOWNLOAD_LIMIT = int(os.getenv("PDF_DOWNLOAD_LIMIT", "30"))
 ARXIV_MAX_RESULTS = int(os.getenv("ARXIV_SEARCH_MAX_RESULTS", "50"))
 SEMANTIC_SCHOLAR_MAX_RESULTS = int(os.getenv("SEMANTIC_SCHOLAR_MAX_RESULTS", "50"))
 
-MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "3"))
+# 修订上限: 审阅未通过后允许"回炉重写"的次数。默认 1 次 —— 首审 + 修订后复审共 2 次审阅,
+# 既压缩审阅-修订耗时, 又留一次机会观察上一轮问题是否改善; 再多轮往返只会空转。
+# 真正的生效点是 `TeamRun(max_review_revisions=...)`; 审阅次数上限 = 本值 + 1。
+MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "1"))
 # 收敛检测: 连续 N 轮评分无提升则提前终止修订循环
 STAGNATION_LIMIT = int(os.getenv("STAGNATION_LIMIT", "2"))
 

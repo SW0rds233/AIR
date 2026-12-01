@@ -309,7 +309,7 @@ class TeamRun:
                  projection: Any | None = None,
                  llm_factory: Callable[[str], Any] | None = None,
                  max_rounds: int = 24,
-                 max_review_revisions: int = 3,
+                 max_review_revisions: int | None = None,
                  review_threshold: int = 80,
                  run_budget: RunBudget | None = None,
                  attachments: list[dict[str, Any]] | None = None,
@@ -352,6 +352,10 @@ class TeamRun:
             projection = TeamProjection(self.task_store.store, run_id=run_id)
         self.projection = projection
         self.max_rounds = max(1, max_rounds)
+        if max_review_revisions is None:
+            from src.config import MAX_REVISIONS
+
+            max_review_revisions = MAX_REVISIONS
         if int(max_review_revisions) < 0:
             raise ValueError("max_review_revisions must be non-negative")
         self.max_review_revisions = int(max_review_revisions)
@@ -526,6 +530,28 @@ class TeamRun:
                                          "task_details": [dict(row) for row in plan.tasks]})
         return brief
 
+    @property
+    def max_review_rounds(self) -> int:
+        """审阅次数上限 = 首审 + 每次修订后的复审。
+
+        与修订上限绑死: 只靠修订上限管不住"非修订产出新稿件又重新送审"这条路径,
+        它会额外消耗一轮审阅却不改变结论。
+        """
+        return int(self.max_review_revisions) + 1
+
+    def _review_capacity_reason(self, state: TeamLoopState) -> str:
+        """审阅次数用尽时的收尾理由 (空串 = 仍可送审)。
+
+        计的是**已执行的审阅任务数**(含无效审阅的恢复重试): 无条件的"再送审一次"是
+        本流程最贵的动作, 稿件没换版本时重复送审不会改变判定。
+        """
+        done = sum(1 for task_id in self.outcome.task_order
+                   if task_id in state.results and state.results[task_id].agent == "review")
+        if done < self.max_review_rounds:
+            return ""
+        return (f"审阅次数达到上限 {self.max_review_rounds} 次 (首审 1 次 + 修订后复审"
+                f" {self.max_review_revisions} 次)；当前稿件未再送审，保留未解决问题")
+
     def step(self) -> bool:
         """推进**一轮**主控循环; 返回是否应当继续 (`True` = 还有下一轮)。
 
@@ -569,6 +595,7 @@ class TeamRun:
             manuscript = self._latest_manuscript() or written
             final_review = _final_review_task(state.results, self.outcome.task_order, manuscript)
             review_retry, review_stop = _review_recovery(state, self.outcome.task_order, manuscript)
+            review_capacity = self._review_capacity_reason(state)
             research_pos = max((i for i, tid in enumerate(self.outcome.task_order)
                                 if tid in state.results and state.results[tid].agent in {
                                     "reasoning", "modeling", "evidence", "validation"}),
@@ -577,6 +604,9 @@ class TeamRun:
                                   for row in state.plan.tasks)
             if review_stop:
                 decision = SupervisorDecision(decision=DecisionKind.stop_with_report, reason=review_stop)
+            elif review_retry and review_capacity:
+                decision = SupervisorDecision(decision=DecisionKind.stop_with_report,
+                                              reason=review_capacity)
             elif review_retry:
                 decision = SupervisorDecision(decision=DecisionKind.dispatch, tasks=[review_retry],
                     reason="当前审阅无效，先完成一次有界恢复，不继续检索")
@@ -594,6 +624,9 @@ class TeamRun:
                         hints={"closing_synthesis": True},
                         acceptance_criteria=["区分已核验定理、定义、模型假设和未决问题；不得将待验证建议写成已执行结果"])],
                     reason="预留收尾轮次，停止扩展研究需求并综合已有成果")
+            elif final_review is not None and review_capacity:
+                decision = SupervisorDecision(decision=DecisionKind.stop_with_report,
+                                              reason=review_capacity)
             elif final_review is not None and state.rounds <= self.max_rounds:
                 planned_review = next((task for task in decision.tasks if task.agent == "review"), None)
                 decision = SupervisorDecision(
@@ -1166,6 +1199,7 @@ class TeamRun:
             "attachment_text": self.attachment_text,
             "max_rounds": self.max_rounds,
             "max_review_revisions": self.max_review_revisions,
+            "max_review_rounds": self.max_review_rounds,
             "review_threshold": self.review_threshold,
             "rounds": state.rounds,
             "review_revisions": state.review_revisions,

@@ -742,7 +742,7 @@ def _rewrite_manifest(package: Path, assessment, compile_status: str,
 
 def run_team_session(request: str, *, project_id: str = "", problem_id: str = "",
                      run_id: str = "", max_rounds: int = 24,
-                     max_review_revisions: int = 3,
+                     max_review_revisions: int | None = None,
                      source_set_ids: Iterable[str] = (),
                      source_policy: str = "user_kb",
                      emit=None, llm_factory=None) -> dict[str, Any]:

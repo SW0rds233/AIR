@@ -142,6 +142,7 @@ cp .env.example .env             # Windows: copy .env.example .env
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
 | `ARXIV_SEARCH_MAX_RESULTS` / `SEMANTIC_SCHOLAR_MAX_RESULTS` | 单次检索结果上限 | `50` / `50` |
+| `MAX_REVISIONS` | 审阅未通过后的修订上限（审阅次数上限 = 本值 + 1；默认修订 1 次 ⇒ 首审 + 1 次复审） | `1` |
 | `STAGNATION_LIMIT` | 连续 N 轮评分无提升则提前终止修订 | `2` |
 | `CROSSREF_EMAIL` | CrossRef 礼貌池联系邮箱 | 空 |
 | `PDF_DOWNLOAD_LIMIT` | PDF 下载篇数上限（调试可调低至 5~10 提速） | `30` |

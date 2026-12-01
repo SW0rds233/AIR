@@ -29,7 +29,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel
 
-from src.config import DATA_DIR, OUTPUT_DIR
+from src.config import DATA_DIR, MAX_REVISIONS, OUTPUT_DIR
 
 #: 所有研究请求共用团队会话引擎；此值用于标注会话类型。
 TEAM_ENGINE = "team"
@@ -193,7 +193,8 @@ def _build_team_app(session):
         source_set_ids=[str(request.get("source_set_id", "") or "")],
         source_policy=str(request.get("source_policy", "user_kb") or "user_kb"),
         max_rounds=int(request.get("max_rounds", 24) or 24),
-        max_review_revisions=int(request.get("max_review_revisions", 3)),
+        max_review_revisions=None if request.get("max_review_revisions") is None
+        else int(request["max_review_revisions"]),
         review_threshold=int(request.get("review_threshold", 80)),
         # 角色模型接线: 不注入的话整个团队只会跑规则模板
         llm_factory=_team_llm_factory,
@@ -247,7 +248,8 @@ class StartRequest(BaseModel):
     # 资料授权策略: user_kb=只用授权资料库; autonomous=只给方向自主检索; both=两者合并
     source_policy: str = "both"
     review_threshold: int = 80
-    max_review_revisions: int = 3
+    # 修订上限: 缺省留空 → 取 `config.MAX_REVISIONS` (默认 1 次, 对应最多 2 次审阅)
+    max_review_revisions: int | None = None
     # 上传的"问题说明"附件 (id 来自 POST /api/uploads kind=problem): 文本并入问题陈述
     attachment_ids: list[str] = []
 
@@ -547,7 +549,7 @@ def _normalized_input(req: StartRequest) -> dict:
         raise HTTPException(400, f"未知的资料授权策略: {policy} (可选: {sorted(allowed_policies)})")
     if not 0 <= req.review_threshold <= 100:
         raise HTTPException(400, "审阅通过分数须在 0–100 之间")
-    if req.max_review_revisions < 0:
+    if req.max_review_revisions is not None and req.max_review_revisions < 0:
         raise HTTPException(400, "max_review_revisions 不能为负数")
 
     # 附件: 只认属于本项目/本问题的问题说明附件 (A 的附件不得挂到 B), 文本按有界
@@ -593,7 +595,8 @@ def _normalized_input(req: StartRequest) -> dict:
         "source_set_kind": str(getattr(req, "source_set_kind", "") or "kb"),
         "source_policy": policy,
         "review_threshold": req.review_threshold,
-        "max_review_revisions": req.max_review_revisions,
+        "max_review_revisions": (req.max_review_revisions
+                                 if req.max_review_revisions is not None else MAX_REVISIONS),
     }
 
 
@@ -619,7 +622,7 @@ def _session_request(snapshot: dict) -> dict:
         "source_set_kind": snapshot["source_set_kind"],
         "source_policy": snapshot["source_policy"],
         "review_threshold": snapshot.get("review_threshold", 80),
-        "max_review_revisions": snapshot.get("max_review_revisions", 3),
+        "max_review_revisions": snapshot.get("max_review_revisions", MAX_REVISIONS),
         # 只读的规范化结果 (团队装配读它们; `StartRequest` 会忽略未声明字段)
         "run_id": snapshot["run_id"],
         "attachments": list(snapshot["attachments"]),
