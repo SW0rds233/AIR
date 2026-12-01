@@ -502,7 +502,7 @@ def _rule_verdict(claim: Any, obligation: ProofObligation,
     与引擎 `_act_rule_obligation` 逐条一致 (差异测试把守), 但**不写义务对象**:
     判定结果通过返回值交给调用方落盘, 因此"判定"与"记录"是分开的两件事。
     """
-    from src.research.schemas import EvidenceGrade, StudyDesign, SupportKindOfEvidence
+    from src.research.schemas import EvidenceGrade, StudyDesign
 
     study = claim.study
     kind = obligation.kind

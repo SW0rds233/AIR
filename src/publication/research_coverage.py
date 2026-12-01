@@ -8,7 +8,8 @@ from __future__ import annotations
 from typing import Any
 
 
-from src.research.questions import research_questions_from_brief
+#: 保留下方旧导入路径: 既有调用方与测试仍从本模块取该函数。
+from src.research.questions import research_questions_from_brief  # noqa: F401
 
 
 def plan_question_coverage(outline: list[dict], questions: list[dict]) -> list[dict]:

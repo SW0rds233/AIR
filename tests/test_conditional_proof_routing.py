@@ -52,8 +52,11 @@ def test_unbound_or_old_evidence_cannot_close_another_targets_rule():
     claim = Claim(id="target", version=2, statement="观测结论", claim_type="descriptive")
     duty = ProofObligation(kind="evidence_support", statement="来源支持", acceptance_method="rule",
                            claim_id=claim.id, claim_version=2)
+    # judged_support 要求判定者与可定位引文: 这里只考察绑定与版本, 故先给出合格的证据行。
     ev = SourceEvidence(title="Study", support="supports", credibility="high", existence_verified=True,
-                        peer_reviewed=True, claim_id="another", claim_version=2)
+                        peer_reviewed=True, claim_id="another", claim_version=2,
+                        reviewer="llm", support_evidence="观测结论的原文",
+                        location="abstract", excerpt="原文这样写: 观测结论的原文成立。")
     service = VerificationService()
     for claim_id, version in (("", 2), ("another", 2), (claim.id, 1), (claim.id, 2)):
         evidence = ev.model_copy(update={"claim_id": claim_id, "claim_version": version})

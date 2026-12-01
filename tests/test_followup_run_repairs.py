@@ -114,7 +114,10 @@ def test_evidence_recheck_closes_only_current_supported_obligation(version, rela
         'obligation': [obligation.model_dump(mode='json')], 'evidence': [{
             'id': 'ev', 'claim_id': claim.id, 'claim_version': version,
             'source_id': 'doc', 'support': relation, 'title': 'Source',
-            'credibility': 'high', 'existence_verified': True, 'peer_reviewed': True}]})
+            'credibility': 'high', 'existence_verified': True, 'peer_reviewed': True,
+            # judged_support 需要判定者与可定位引文; 本用例考察的是版本与关系, 不是规则词面匹配。
+            'reviewer': 'llm', 'support_evidence': 'A claim 的原文支持',
+            'location': 'abstract', 'excerpt': '原文摘录: A claim 的原文支持。'}]})
     result = ReasoningAgent().run(AgentTask(agent='reasoning', objective='recheck',
         hints={'claim_id': claim.id, 'evidence_support_only': True}), context, AgentRuntime())
     update = next(p for p in result.proposed_changes if p.kind == 'obligation')

@@ -71,7 +71,7 @@ def test_assessment_skips_when_evidence_model_missing():
     context = ContextPack(objects={'claim': [claim.model_dump(mode='json')]})
     judged = EvidenceAgent().assess_sources(
         AgentTask(agent='evidence', objective='test'), context, runtime, UsageRecord(), rows)
-    assert judged == rows
+    assert [{k: v for k, v in row.items() if k != 'content_quality'} for row in judged] == rows
     assert calls == []
 
 
@@ -92,7 +92,7 @@ def test_assessment_degrades_when_model_lookup_fails():
     context = ContextPack(objects={'claim': [claim.model_dump(mode='json')]})
     judged = EvidenceAgent().assess_sources(
         AgentTask(agent='evidence', objective='test'), context, runtime, UsageRecord(), rows)
-    assert judged == rows
+    assert [{k: v for k, v in row.items() if k != 'content_quality'} for row in judged] == rows
 
 
 def test_default_llm_timeout_keeps_reviewer_headroom_and_is_bounded():

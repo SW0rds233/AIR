@@ -390,7 +390,23 @@ class ReasoningAgent(AgentBase):
             # merging it cannot resurrect the redundant comparison.
             if _repeats_formal_conclusion(claim):
                 claim.update(lhs="", rhs="", relation="custom")
-            encoding_changed = existing and any(key in claim and claim[key] != existing.get(key)
+
+            def _changed(key: str) -> bool:
+                """候选与已登记记录的该字段是否真的不同。
+
+                「记录里没有」与「候选给的是空值」等价: 归一化补上的空列表/空串
+                （如 dependencies=[]）不算编码变更, 否则重复陈述会被当成新版本重新
+                登记并把核验状态清零。
+                """
+                if key not in claim:
+                    return False
+                value = claim.get(key)
+                old = existing.get(key)
+                if old is None and value in (None, "", [], {}):
+                    return False
+                return value != old
+
+            encoding_changed = existing and any(_changed(key)
                 for key in ("lhs", "rhs", "expr", "wrt", "direction", "relation", "variables", "variable_domains", "study", "formal_spec", "statement_role",
                             "claim_type", "mechanism_links", "premises", "dependencies", "evidence_requirements", "scope_conditions", "scope_population", "scope_region", "scope_period"))
             if existing and str(existing.get("statement") or "").strip() == statement and not encoding_changed:
