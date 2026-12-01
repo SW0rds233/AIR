@@ -395,7 +395,8 @@ class TeamRun:
         model = self.runtime._resolve_llm("supervisor")
         if model is None:
             return None
-        self._supervisor_task = AgentTask(agent="supervisor", objective="规划研究问题与依赖",
+        self._supervisor_task = AgentTask(agent="supervisor", kind="planning",
+                                         objective="规划研究问题与依赖",
                                          budget=task_budget_for("supervisor"))
         remaining = self.runtime.run_budget
         if remaining and remaining.total.max_seconds:

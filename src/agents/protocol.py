@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 from enum import Enum
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -1111,10 +1111,15 @@ class AgentTask(BaseModel):
     每次派工必须能回答: 要回答哪个子问题、预期获得什么新信息、依赖哪些结果、
     什么算完成、失败如何处理。因此 `objective`/`acceptance_criteria`/
     `depends_on` 不是可选说明, 而是契约字段。
+
+    `kind="planning"` 是本类唯一的例外: 它不派工, 只是主控自己调模型时的
+    预算与用量载体 (预算按任务记账, 主控的规划调用也要计入本次运行)。
     """
 
     task_id: str = Field(default_factory=lambda: new_id("task"))
     agent: str
+    #: dispatch = 交给子智能体执行; planning = 主控自己的模型调用 (不派工)。
+    kind: Literal["dispatch", "planning"] = "dispatch"
     objective: str
     #: 这条任务要回答的子问题 (可为空 = 直接服务于主问题)。
     subquestion: str = ""
@@ -1151,8 +1156,6 @@ class AgentTask(BaseModel):
         role = role_of(value)
         if not role:
             raise ValueError(f"未登记的角色: {value!r}")
-        if role == "supervisor":
-            raise ValueError("主控不承接派工任务 (supervisor 只派发)")
         return role
 
     @field_validator("subquestion", "objective")
@@ -1160,6 +1163,15 @@ class AgentTask(BaseModel):
     def _non_empty(cls, value: str) -> str:
         text = str(value or "").strip()
         return text
+
+    @model_validator(mode="after")
+    def _dispatch_target(self) -> AgentTask:
+        # 主控不承接派工 (supervisor 只派发); 它自己的模型调用用
+        # kind="planning" 记账, 不走派工这条契约。
+        if self.agent == "supervisor" and self.kind != "planning":
+            raise ValueError("主控不承接派工任务 (supervisor 只派发; "
+                             "主控自己的模型调用用 kind=\"planning\")")
+        return self
 
     @model_validator(mode="after")
     def _fill_keys(self) -> AgentTask:
@@ -1178,6 +1190,7 @@ class AgentTask(BaseModel):
         return {
             "task_id": self.task_id,
             "agent": self.agent,
+            "kind": self.kind,
             "objective": self.objective,
             "subquestion": self.subquestion,
             "expected_gain": self.expected_gain,
