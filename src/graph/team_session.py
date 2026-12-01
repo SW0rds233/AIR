@@ -420,6 +420,7 @@ class TeamSession:
               for gap in (manuscript_obj.gaps if manuscript_obj else [])],
         ]
         try:
+            from src.agents.task_budget import run_budget_limits
             package = export_package(
                 snapshot, spec, [decision.to_dict() for decision in self.team.outcome.decisions], manuscript_md,
                 manuscript_tex=tex_text if stopped else None,
@@ -431,6 +432,7 @@ class TeamSession:
                 delivery_level=assessment.level,
                 run_id=run_id or self.team.run_id,
                 usage=self.team.outcome.usage.to_dict(),
+                budget_limits=run_budget_limits(self.team.runtime.run_budget),
                 input_snapshot={"request": self.team.request,
                                 "problem_id": self.team.problem_id,
                                 "run_id": run_id or self.team.run_id,

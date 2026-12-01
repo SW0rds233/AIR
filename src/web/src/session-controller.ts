@@ -285,7 +285,8 @@ export function createSessionController(deps: SessionDeps): SessionController {
 
   // 结束 / 停止 / 删除
   function onDone(state: any) {
-    deps.setStatus('完成', 'done');
+    const accepted = state?.delivery_accepted === true || state?.delivery?.accepted === true;
+    deps.setStatus(state?.error ? '运行出错' : accepted ? '交付通过' : '本轮运行结束', state?.error ? 'error' : 'done');
     if (state && state.error) {
       deps.addMsg('错误: ' + state.error, 'msg-error');
     } else if (state) {
@@ -294,13 +295,14 @@ export function createSessionController(deps: SessionDeps): SessionController {
       const hasDelivery = Boolean(state.delivery_level || state.package_dir
         || state.snapshot_id || state.gate_passed !== undefined);
       if (hasDelivery) {
-        const lines = ['研究完成'];
+        const lines = [accepted ? '本轮运行结束，交付检查通过' : '本轮运行结束，产出仍需完善'];
         if (state.delivery_level) lines.push('交付级别: ' + state.delivery_level);
         if (state.gate_passed !== null && state.gate_passed !== undefined) {
           lines.push('交付门槛: ' + (state.gate_passed ? '通过' : '未通过'));
         }
         if (state.snapshot_id) lines.push('快照: ' + state.snapshot_id);
         if (state.package_dir) lines.push('交付包: ' + state.package_dir);
+        if (state.stop_reason) lines.push('停止原因: ' + state.stop_reason);
         deps.addMsg(lines.join('\n'), 'msg-done');
         if (state.project_id) {
           dispatch({ type: 'selection/patch', patch: { projectId: String(state.project_id) } });
@@ -308,20 +310,21 @@ export function createSessionController(deps: SessionDeps): SessionController {
         deps.switchTab('workbench');
         deps.refreshWorkbench();
       } else {
-        const parts = ['完成'];
+        const parts = ['本轮运行结束'];
         if (state.literature_notes_path) parts.push('文献综述总结: ' + basename(state.literature_notes_path));
         if (state.figure_count) parts.push('已生成图表: ' + state.figure_count + ' 张');
         if (state.review_score && state.review_score !== 'N/A') {
-          parts.push('审稿评分: ' + state.review_score + '/50，修改轮次: ' + state.revision_count);
+          parts.push('历史审阅记录: ' + state.review_score + '（以当前稿审阅状态为准）');
         }
         if (state.draft_path) parts.push('初稿: ' + basename(state.draft_path));
         if (state.paper_tex_path) parts.push('LaTeX: ' + basename(state.paper_tex_path));
+        if (state.stop_reason) parts.push('停止原因: ' + state.stop_reason);
         deps.addMsg(parts.join('\n'), 'msg-done');
         if (state.literature_notes_path) { deps.loadArtifact(artifactNameFromPath(state.literature_notes_path)); }
         else if (state.draft_path) { deps.loadArtifact(artifactNameFromPath(state.draft_path)); }
       }
     } else {
-      deps.addMsg('完成', 'msg-done');
+      deps.addMsg('本轮运行结束', 'msg-done');
     }
     finishRun();
     deps.refreshArtifacts();

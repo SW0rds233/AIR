@@ -25,7 +25,7 @@ from src.agents.protocol import (
     ResearchNeed,
     UsageRecord,
 )
-from src.agents.runtime import AgentRuntime, ToolSpec
+from src.agents.runtime import AgentRuntime, TaskCancelled, ToolSpec
 from src.agents.tools import latex_tool
 from src.agents.writer_plan import (
     build_paper_outline,
@@ -37,7 +37,10 @@ from src.agents.writer_plan import (
 )
 from src.publication.references import citation_suffix, research_citation_eligible
 from src.publication.claims import anchored_science_findings
-from src.publication.research_coverage import assess_research_coverage, research_questions_from_brief
+from src.publication.writing_checkpoints import (DraftInterrupted, WritingCheckpointService,
+                                                drafting_signature, checkpoint_progress)
+from src.publication.research_coverage import assess_research_coverage
+from src.research.questions import research_questions_from_brief
 from src.research.schemas import stable_id
 from src.publication.schemas import (
     Block,
@@ -165,8 +168,16 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             if manuscript is None:
                 return self.blocked(task, "局部修订未完成，保留已有稿件: " + parse_note,
                                     usage=usage, payload={"revision_of": packet.revision_of})
-        elif runtime.llm_available("writing") and not task.budget.exceeded_by(usage):
-            manuscript, parse_note = self._draft_with_llm(task, runtime, usage, packet)
+        elif runtime.llm_available("writing"):
+            try:
+                manuscript, parse_note = self._draft_with_llm(task, runtime, usage, packet)
+            except DraftInterrupted as error:
+                return self.partial(task, "写作中断，已保存完成章节，等待续写",
+                    usage=usage, unresolved=[str(error)],
+                    payload={"pending_resume": True, "deferred_kind": "checkpoint",
+                             "checkpoint_progress": error.progress, "recovery_required": str(error)})
+            if manuscript is None:
+                return self.blocked(task, "模型写作未完成，未替换为材料汇编: " + parse_note, usage=usage)
         if manuscript is None:
             manuscript, fallback_note = self.deterministic_manuscript(task, packet)
             if parse_note:
@@ -543,7 +554,14 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         baseline = build_paper_outline(packet)
         sources = _enrich_registered_sources(rank_sources(
             packet.sources, priority_ids=linked_source_ids(packet)))
-        if (task.budget.max_llm_calls
+        persistent = getattr(runtime, "writing_checkpoint_service", None)
+        checkpoints = (persistent(problem_id=task.problem_id, run_id=task.run_id)
+                       if persistent else WritingCheckpointService())
+        signature = drafting_signature(packet.model_copy(update={"sources": sources}))
+        draft = checkpoints.load(signature)
+        if task.budget.exceeded_by(usage):
+            raise DraftInterrupted("本次写作任务预算已耗尽，等待续写", checkpoint_progress(signature, draft))
+        if (not persistent and task.budget.max_llm_calls
                 and task.budget.max_llm_calls - usage.llm_calls < len(baseline) + 2):
             return self._draft_compact_with_llm(llm, packet, baseline, sources)
         basis = json.dumps(claim_basis(packet), ensure_ascii=False)
@@ -557,7 +575,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             f"当前问题: {[i.get('summary') for i in packet.review_issues[:16]]}\n"
             f"可用章节功能: {json.dumps(baseline, ensure_ascii=False)}")
         try:
-            raw, _ = extract_json(getattr(llm.invoke([
+            raw, _ = ({"sections": draft["outline"]}, "") if draft.get("outline") else extract_json(getattr(llm.invoke([
                 SystemMessage(content=self.SYSTEM),
                 HumanMessage(content=overview + "\n仅输出 JSON: {\"sections\": "
                                      "[{\"heading\":\"\",\"role\":\"\",\"purpose\":\"\"}]}。"
@@ -568,17 +586,23 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                                      "标题点明研究对象或待解释的关系。每节以 question_ids 标记其负责回答的已登记子问题；"
                                      "所有子问题及 needs 都必须有正文承接，不得将整项研究缩成一个定义或收支恒等式。"),
             ]), "content", ""))
-        except Exception as error:  # noqa: BLE001 - 保守大纲仍可继续写作
-            raw = None
-            outline_note = f"大纲调用失败，使用保守论证结构: {type(error).__name__}: {error}"
+        except TaskCancelled:
+            raise
+        except Exception as error:  # noqa: BLE001 - persist work, never masquerade as finished
+            raise DraftInterrupted(f"大纲调用未完成: {type(error).__name__}: {error}",
+                                   checkpoint_progress(signature, draft)) from error
         else:
             outline_note = ""
         outline = refine_outline(raw, baseline)
-        sections: list[dict[str, Any]] = []
-        section_unresolved: list[str] = []
+        sections: list[dict[str, Any]] = list(draft.get("sections") or [])
+        section_unresolved: list[str] = list(draft.get("unresolved") or [])
+        draft.update(outline=outline, sections=sections, unresolved=section_unresolved)
+        checkpoints.save(signature, draft)
         for index, plan in enumerate(outline, 1):
+            if index <= len(sections):
+                continue
             if task.budget.exceeded_by(usage):
-                return None, "写作预算在分节起草时用尽"
+                raise DraftInterrupted("本次写作任务预算用尽，完成章节已保存", checkpoint_progress(signature, draft))
             prior, issues = revision_section(packet, plan)
             material = _section_material(packet, str(plan["role"]), sources)
             previous = "已写内容（复用此前的符号与定义表）: " + json.dumps(
@@ -616,15 +640,19 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 raw_section, note = extract_json(getattr(llm.invoke([
                     SystemMessage(content=self.SYSTEM), HumanMessage(content=prompt),
                 ]), "content", ""))
-            except Exception as error:  # noqa: BLE001 - 不拼接半篇论文
-                return None, f"章节 {index} 起草失败: {type(error).__name__}: {error}"
+            except TaskCancelled:
+                raise
+            except Exception as error:  # noqa: BLE001 - completed sections remain resumable
+                raise DraftInterrupted(f"章节 {index} 起草失败: {type(error).__name__}: {error}",
+                                       checkpoint_progress(signature, draft)) from error
             rows = raw_section.get("blocks") if isinstance(raw_section, dict) else None
             blocks = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
             if not any(str(block.get("text") or "").strip() for block in blocks):
-                return None, f"章节 {index} 缺少可用正文: {note}"
+                raise DraftInterrupted(f"章节 {index} 缺少可用正文: {note}", checkpoint_progress(signature, draft))
             section_unresolved.extend(as_list_of_str(raw_section.get("unresolved"))[:6])
             sections.append({"heading": plan["heading"], "level": plan["level"],
                              "role": plan["role"], "question_ids": plan.get("question_ids", []), "blocks": blocks})
+            checkpoints.save(signature, draft)
 
         # Abstract the actual answer and its boundary, which commonly occur at
         # the end of results/discussion, after the method has been introduced.
@@ -635,7 +663,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                          else paragraphs[:1])
             synopsis.append(str(section["heading"]) + "：" + " ".join(clip(p, 400) for p in selection))
         try:
-            raw_meta, _ = extract_json(getattr(llm.invoke([
+            raw_meta, _ = (draft["meta"], "") if draft.get("meta") else extract_json(getattr(llm.invoke([
                 SystemMessage(content=self.SYSTEM), HumanMessage(content=(
                     f"研究问题: {packet.main_question or packet.original_request}\n"
                     "已写正文概览:\n" + "\n".join(synopsis) + "\n"
@@ -647,9 +675,14 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                     "只返回 JSON: {\"title\":\"\",\"abstract\":\"\","
                     "\"keywords\":[\"\"]}。")),
             ]), "content", ""))
-        except Exception:  # noqa: BLE001 - 用结构化保守摘要代替缺失元数据
-            raw_meta = None
+        except TaskCancelled:
+            raise
+        except Exception as error:  # noqa: BLE001 - all chapters are still recoverable
+            raise DraftInterrupted(f"摘要生成未完成: {type(error).__name__}: {error}",
+                                   checkpoint_progress(signature, draft)) from error
         meta = raw_meta if isinstance(raw_meta, dict) else {}
+        draft["meta"] = meta
+        checkpoints.save(signature, draft)
         abstract = str(meta.get("abstract") or "").strip()
         if not 70 <= len(abstract) <= 700 or _has_revision_changelog(abstract):
             abstract = _abstract_of(packet)
@@ -728,6 +761,8 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         """
         manuscript = Manuscript(
             title=_title_of(packet),
+            document_kind="research_memo",
+            research_questions=list(packet.research_questions),
             version=1,
             snapshot_id=packet.snapshot_id,
             input_versions=dict(packet.input_versions),
@@ -775,7 +810,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 if not source.get("locator"):
                     block.needs_check = True
                 evidence_section.blocks.append(block)
-        else:
+        if not evidence_section.blocks:
             evidence_section.blocks.append(Block(
                 role=BlockRole.limitation,
                 text="本次没有登记到可定位来源; 该状态如实记录, 不表示相关文献不存在。",
@@ -848,9 +883,13 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 needs_check=True,
             ))
         manuscript.sections.append(result_section)
+        result_section.question_ids = list(dict.fromkeys(q for c in packet.claims[:20]
+                                            for q in c.get("question_ids") or []))
 
         if packet.models:
             model_section = Section(heading="4 模型与假设", role="method")
+            model_section.question_ids = list(dict.fromkeys(q for m in packet.models[:10]
+                                               for q in m.get("question_ids") or []))
             claim_versions = {str(c["id"]): int(c.get("version") or 1) for c in packet.claims if c.get("id")}
             for model in packet.models[:10]:
                 variables = model.get("variables") or []
@@ -1016,6 +1055,18 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
     def _needs_from(self, manuscript: Manuscript, packet: WritingPacket,
                     problems: list[str]) -> list[ResearchNeed]:
         needs: list[ResearchNeed] = []
+        from src.kb.text_quality import source_text_issues
+        unreadable = {}
+        for source in packet.sources:
+            if source_text_issues(source):
+                unreadable[str(source.get("source_id") or source.get("id"))] = source
+        for source_id, source in unreadable.items():
+            needs.append(ResearchNeed(kind=NeedKind.reader_source,
+                statement=f"重新读取不可用原文：{source.get('title') or source_id}",
+                why="原文解码或提取异常，禁止带入论文和支持关系判断", blocking=True,
+                blocked_refs=[ObjectRef(id=source_id)],
+                hints={"source_id": source_id, "trigger_id": "unreadable:" + source_id},
+                acceptance=["取得可定位、可读的原文后重新判定支持范围；不能复原时保留未决"] ))
         # Retry only when the research inputs change, not each time an empty
         # answer is appended. A failed attempt stays an explicit delivery gap.
         import hashlib
@@ -1194,6 +1245,10 @@ def _enrich_registered_sources(sources: list[dict[str, Any]]) -> list[dict[str, 
                 _read_source(source_id, topic=topic, context_chars=1800), 2000)
         except Exception:  # noqa: BLE001 - 已登记摘录仍可用
             continue
+    from src.kb.text_quality import text_quality_issues
+    for row in enriched:
+        if text_quality_issues(row.get("_writer_excerpt") or ""):
+            row.pop("_writer_excerpt", None)
     return enriched
 
 
@@ -1272,6 +1327,8 @@ def _section_material(packet: WritingPacket, role: str,
 
 
 def _fallback_claim_text(claim: dict, basis: dict | None, *, limit: int) -> str:
+    if claim.get("status") not in {"supported", "refuted"} and claim.get("statement_role") != "definition":
+        return "待核验命题（尚未建立结论）：" + clip(str(claim.get("statement") or ""), limit)
     if not claim.get("formal_spec") or claim.get("status") != "supported":
         return clip(str(claim.get("statement") or ""), limit)
     for proof in (basis or {}).get("checked", []):
@@ -1831,7 +1888,8 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
     结果快照只带引用与摘要；正文留在产物文件里。
     """
     brief = (context.objects.get("brief") or [{}])[0]
-    evidence = context.objects.get("evidence") or []
+    from src.kb.text_quality import quarantine_source_text
+    evidence = [quarantine_source_text(row) for row in context.objects.get("evidence") or []]
     claims = context.objects.get("claim") or []
     models = context.objects.get("model") or []
     validations = context.objects.get("validation_plan") or []

@@ -27,6 +27,7 @@ def export_package(
     input_snapshot: dict | None = None,
     manuscript: Manuscript | None = None,
     publication: GateResult | None = None,
+    budget_limits: dict | None = None,
 ) -> Path:
     root = Path(base_dir) if base_dir else _default_root(snapshot)
     root.mkdir(parents=True, exist_ok=True)
@@ -104,7 +105,7 @@ def export_package(
         # 审阅者要能凭交付包复核"用了哪版资料、哪组假设、哪次验证"
         "source_set": _source_set(spec, snapshot),
         "model_config": _model_config(),
-        "budget_limits": _budget_limits(),
+        "budget_limits": dict(budget_limits) if budget_limits is not None else {"status": "not_recorded"},
         # 实际花费与预估分开记录
         "usage": dict(usage or {}),
         # R6: 不可变启动输入 (问题附件/资料集/策略/预算) —— 与"证据文献"分开记录,
@@ -253,17 +254,6 @@ def _model_config() -> dict:
             "prompt_version": f"digest:{digest}",
         }
     except Exception as e:  # noqa: BLE001 - 配置不可读不影响交付包导出
-        return {"error": type(e).__name__}
-
-
-def _budget_limits() -> dict:
-    """本次运行生效的资源上限 (与 usage 对照看出是否因预算停止)。"""
-    try:
-        from src.config import RESEARCH_MAX_COST_USD, RESEARCH_MAX_TOKENS, RESEARCH_MAX_WALL_SECONDS
-
-        return {"max_tokens": RESEARCH_MAX_TOKENS, "max_cost_usd": RESEARCH_MAX_COST_USD,
-                "max_wall_seconds": RESEARCH_MAX_WALL_SECONDS}
-    except Exception as e:  # noqa: BLE001
         return {"error": type(e).__name__}
 
 

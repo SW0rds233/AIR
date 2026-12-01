@@ -16,6 +16,8 @@ def manuscript_identity(row: dict) -> dict:
     # invalidate the review of a previously narrower manuscript.
     if row.get("research_questions"):
         content["research_questions"] = row["research_questions"]
+    if row.get("document_kind") and row["document_kind"] != "paper":
+        content["document_kind"] = row["document_kind"]
     for section, original in zip(content["sections"], row.get("sections", [])):
         if original.get("question_ids"):
             section["question_ids"] = original["question_ids"]

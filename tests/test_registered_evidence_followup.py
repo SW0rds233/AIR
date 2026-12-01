@@ -50,7 +50,10 @@ def test_claim_created_after_retrieval_reassesses_registered_excerpt(monkeypatch
     assert projected.location == "Table 1" and projected.support_reason == judge["reason"]
     duty = ProofObligation(kind="evidence_support", claim_id=claim["id"], statement="检验整条命题")
     assert not _rule_verdict(Claim.model_validate(claim), duty, [projected])[0]
-    assert next(p.payload for p in checked.proposed_changes if p.kind == "evidence_link")["relation"] == "background"
+    link = next(p.payload for p in checked.proposed_changes if p.kind == "evidence_link")
+    assert link["relation"] == "partially_supports"
+    assert link["support_scope"] == "parameter_assumption" and link["supported_target"] == condition
+    assert not link["condition_match"]  # Local parameter support cannot close the whole assertion.
     assert source["claim_id"] == ""
     ctx.objects["evidence"].append(proposal.payload)
     repeated = evidence._run(task, ctx, runtime, UsageRecord(), [])

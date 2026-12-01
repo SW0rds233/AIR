@@ -135,13 +135,9 @@ class StoreInspection:
 
     def identity(self) -> dict[str, str]:
         """统一身份四元组。"""
-        record = self.runtime_record()
+        record = self._latest_team_run() or self.runtime_record()
         run_id = str(record.get("run_id", "") or "")
         branch_id = str(record.get("branch_id", "") or "")
-        if not run_id:
-            latest = self._latest_team_run()
-            run_id = str(latest.get("run_id", "") or "")
-            branch_id = branch_id or str(latest.get("branch_id", "") or "")
         return {
             "project_id": self.spec.project_id,
             "problem_id": self.spec.problem_id,
@@ -168,6 +164,9 @@ class StoreInspection:
         的真实上限优先, 其次是运行记录里的, 最后是默认值 —— 工作台因此总是显示
         "动作 3/40" 而不是 "3/0"。
         """
+        team = self._team_budget_payload()
+        if team:
+            return team
         from src.research.budget import ResearchBudget
 
         defaults = ResearchBudget()
@@ -187,11 +186,51 @@ class StoreInspection:
             "done": bool(counters.get("done", record.get("done", False))),
         }
 
+    def _team_budget_payload(self) -> dict[str, Any]:
+        """Project the active team ledger, never the obsolete engine's defaults."""
+        record = self._latest_team_run()
+        if not record:
+            return {}
+        ledger = record.get("run_budget") or {}
+        total, allocated = ledger.get("total") or {}, ledger.get("allocated") or {}
+        reservations = list((ledger.get("reservations") or {}).values())
+        usage = [row.get("usage") or {} for row in (record.get("results") or {}).values()]
+        reserved = {key: sum(float(row.get(field) or 0) for row in reservations)
+                    for key, field in (("llm_calls", "max_llm_calls"), ("tool_calls", "max_tool_calls"),
+                                       ("tokens", "max_tokens"), ("cost_usd", "max_cost_usd"))}
+        def used(field, key):
+            if ledger:
+                return max(0, int(allocated.get(field) or 0) - int(reserved[key]))
+            return sum(int(row.get("total_tokens" if key == "tokens" else key) or 0) for row in usage)
+        unaccounted = ledger.get("unaccounted_usage") or {}
+        uncertain = bool(unaccounted or any(row.get("unknown_parts") for row in usage))
+        cost_unknown = uncertain or any(row.get("llm_calls") and row.get("cost_usd") is None for row in usage)
+        cost = (max(0, float(ledger.get("allocated_cost_usd") or 0) - reserved["cost_usd"])
+                if ledger else sum(float(row.get("cost_usd") or 0) for row in usage))
+        return {"kind": "team", "rounds_used": int(record.get("rounds") or 0),
+                "max_rounds": record.get("max_rounds"),
+                "done": bool(record.get("finished") or record.get("status") in {"completed", "partial", "failed", "cancelled"}),
+                "llm_calls_used": used("max_llm_calls", "llm_calls"),
+                "tool_calls_used": used("max_tool_calls", "tool_calls"),
+                "tokens_used": used("max_tokens", "tokens"),
+                "usage_uncertain": uncertain, "unaccounted_usage": unaccounted,
+                "usage_note": ("部分已发起的模型请求没有返回用量；预算占用包含未知用量的保守上界，不能当作精确消耗。"
+                               if uncertain else ""),
+                "cost_usd": None if cost_unknown else round(cost, 6),
+                "wall_seconds": record.get("elapsed_seconds"),
+                "max_tokens": total.get("max_tokens", 0), "max_cost_usd": total.get("max_cost_usd"),
+                "max_llm_calls": total.get("max_llm_calls", 0), "max_tool_calls": total.get("max_tool_calls", 0),
+                "max_wall_seconds": total.get("max_seconds", 0), "reserved": reserved}
+
     def decisions(self) -> list[dict]:
         record = self.runtime_record()
         return list(record.get("decisions", []) or [])
 
     def usage_summary(self) -> dict[str, Any]:
+        team = self._team_budget_payload()
+        if team:
+            return {**team, "llm_calls": team["llm_calls_used"], "tool_calls": team["tool_calls_used"],
+                    "tokens": team["tokens_used"]}
         record = self.runtime_record()
         counters = self.runtime_counters
         return {
@@ -210,7 +249,7 @@ class StoreInspection:
         }
 
     def stopped_reason(self) -> str:
-        record = self.runtime_record()
+        record = self._latest_team_run() or self.runtime_record()
         return str(record.get("stopped_reason", "") or "")
 
     # 摘要与指标
@@ -335,9 +374,7 @@ class StoreInspection:
             # R3: 证据归属必须逐命题 —— 用项目下全部证据统计会让 A 命题的证据
             # 把 B 命题的证据缺口"填掉"。这里只取属于本命题的证据。
             own_evidence = self.evidence_for_claim(claim)
-            supported_evidence = [e for e in own_evidence
-                                  if e.support in (SupportKindOfEvidence.supports,
-                                                   SupportKindOfEvidence.partially_supports)]
+            supported_evidence = [e for e in own_evidence if e.content_supports]
             # 已定论的命题只跳过**已有文献依据**的那些: "机器验证通过"不等于"有文献
             # 依据"。实测 (真实运行 liveauto): 命题 status=supported 且
             # validation_status=verified, 但证据条数为 **0**; 早期实现按 status 直接

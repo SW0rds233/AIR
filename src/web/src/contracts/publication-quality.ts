@@ -1,8 +1,11 @@
 /** Read-only publication checks returned by the workbench projection. */
 export interface PublicationQuality {
-  manuscript?: { version?: string | number | null; title?: string };
+  manuscript?: { version?: string | number | null; title?: string; document_kind?: 'paper' | 'research_memo' | null };
+  writing?: { state?: 'not_started' | 'incomplete' | 'completed'; completed?: number | null;
+    total?: number | null; metadata_completed?: boolean; checkpoint_available?: boolean };
   delivery?: { level?: string; accepted?: boolean; blocking?: unknown[] };
   review?: {
+    state?: 'not_started' | 'incomplete' | 'completed';
     score?: number | null; threshold?: number; current?: boolean | null;
     semantic_reviewed?: boolean; decision?: string; reviewed_version?: string | number | null;
     coverage?: { completed?: number; total?: number; status?: string; followup_plan_pending?: boolean };

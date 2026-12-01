@@ -19,13 +19,14 @@ function blockerText(value: unknown): string {
 
 export function renderPublicationQuality(data: {
   publication_quality?: PublicationQuality;
-  evidence?: Array<{ support?: string; stale?: boolean }>;
+  evidence?: Array<{ support?: string; stale?: boolean; support_scope?: string }>;
 }): string {
   const quality = data.publication_quality || {};
   const review = quality.review || {};
   const delivery = quality.delivery || {};
   const questions = quality.question_coverage || {};
   const manuscript = quality.manuscript || {};
+  const writing = quality.writing || {};
   const blockers = (delivery.blocking || []).map(blockerText).filter(Boolean);
   const stale = review.current === false && (count(review.score) || review.reviewed_version != null);
   const unreviewed = review.semantic_reviewed !== true;
@@ -34,18 +35,24 @@ export function renderPublicationQuality(data: {
       || (count(review.coverage.completed) && review.coverage.completed >= review.coverage.total));
   const accepted = delivery.accepted === true && review.current === true && !unreviewed && reviewComplete && !blockers.length;
   const assessed = typeof delivery.accepted === 'boolean';
-  const status = accepted ? '已通过交付检查' : stale ? '当前稿待复审'
+  const status = writing.state === 'incomplete' ? '写作未完成，保留已有进度'
+    : accepted ? '已通过交付检查' : stale ? '当前稿待复审'
     : assessed ? '尚未达到交付要求' : '交付状态待评估';
   const tone = accepted ? 'ready' : stale || assessed ? 'attention' : 'pending';
   const evidence = data.evidence || [];
-  const supports = evidence.filter(item => item.support === 'supports' && item.stale !== true).length;
-  const partial = evidence.filter(item => item.support === 'partially_supports' && item.stale !== true).length;
+  const supports = evidence.filter(item => item.support === 'supports' && item.stale !== true
+    && (!item.support_scope || item.support_scope === 'claim')).length;
+  const scoped = evidence.filter(item => ['mechanism_link', 'parameter_assumption'].includes(item.support_scope || '')
+    && ['supports', 'partially_supports'].includes(item.support || '') && item.stale !== true).length;
+  const partial = evidence.filter(item => item.stale !== true && (item.support === 'partially_supports'
+    || (item.support === 'supports' && ['mechanism_link', 'parameter_assumption'].includes(item.support_scope || '')))).length;
   const related = evidence.filter(item => ['background', 'context', 'relevant', 'related'].includes(item.support || '')).length;
   const mapped = count(questions.mapped) ? questions.mapped : questions.answered;
   const hasQuestionCount = count(mapped) && count(questions.total) && questions.total > 0;
   const questionLabel = questions.status === 'not_declared' ? '尚未检查'
     : hasQuestionCount ? `${mapped} / ${questions.total}` : questions.total === 0 ? '尚未声明' : '尚未检查';
-  const reviewLabel = stale ? '当前稿未复审' : unreviewed ? '待语义审阅'
+  const reviewLabel = review.state === 'incomplete' ? '审阅未完成'
+    : stale ? '当前稿未复审' : review.state === 'not_started' ? '尚未送审' : unreviewed ? '待语义审阅'
     : !reviewComplete ? '审阅未覆盖全文' : review.current === true ? '已审阅当前稿' : '版本匹配待确认';
   const score = count(review.score) ? review.score : null;
   const scoreText = stale && score !== null ? `历史稿评分 ${score}${count(review.threshold) ? ` / 门槛 ${review.threshold}` : ''}`
@@ -54,8 +61,11 @@ export function renderPublicationQuality(data: {
   const coverage = review.coverage;
   const reviewProgress = coverage && count(coverage.completed) && count(coverage.total)
     ? `${stale ? '历史稿' : ''}已审批次 ${coverage.completed} / ${coverage.total}${coverage.followup_plan_pending ? '；后续跨章节审阅待规划' : ''}` : '全文审阅覆盖尚未确认';
-  const next = stale ? '以当前稿重新审阅，确认修改后的论证与证据。'
-    : blockers.length ? blockers[0] : unreviewed ? '完成当前稿的语义审阅，再确认交付状态。'
+  const next = writing.state === 'incomplete' && writing.checkpoint_available
+    ? '从已保存章节继续写作，完成后再送审。'
+    : stale ? '以当前稿重新审阅，确认修改后的论证与证据。'
+    : blockers.length ? blockers[0] : review.state === 'incomplete' ? '恢复未完成的审阅批次，再确认交付状态。'
+    : unreviewed ? '完成当前稿的语义审阅，再确认交付状态。'
     : hasQuestionCount && mapped! < questions.total! ? '补齐尚未关联正文的研究问题，并核对论证是否回答问题。'
     : accepted ? '打开「论文与追溯」，检查最终正文、引用与可用产物。'
     : '核对全文审阅覆盖与交付检查结果。';
@@ -63,12 +73,15 @@ export function renderPublicationQuality(data: {
   return `<section class="publication-quality ${tone}" aria-labelledby="publication-quality-title">
     <div class="quality-heading"><div><span class="quality-eyebrow">论文交付检查</span>
       <h2 id="publication-quality-title">${status}</h2></div>
-      <span class="quality-version">${manuscript.version != null ? `当前稿 ${esc(manuscript.version)}` : '稿件版本未记录'}</span></div>
+      <span class="quality-version">${manuscript.document_kind === 'research_memo' ? '研究备忘录 · ' : ''}${manuscript.version != null ? `当前稿 ${esc(manuscript.version)}` : '稿件版本未记录'}</span></div>
+    ${writing.state === 'incomplete' ? `<p class="quality-explainer">${count(writing.completed) && count(writing.total)
+      ? `已保存章节 ${writing.completed} / ${writing.total}；${writing.metadata_completed ? '正文仍待完成' : '完整成稿仍待完成'}`
+      : '尚未形成完整稿件'}。${writing.checkpoint_available ? '已有检查点可供续写。' : ''}</p>` : ''}
     <p class="quality-explainer">${accepted ? '交付检查已通过；学术结论仍以正文论证、证据和适用边界为准。' : '任务完成、文献数量和历史评分，均不能单独证明论文已经可交付。'}</p>
     <div class="quality-metrics">
       <div><span class="quality-label">研究问题 · 已关联正文</span><strong>${questionLabel}</strong><small>结构关联不代表已论证充分</small></div>
       <div><span class="quality-label">当前稿审阅</span><strong class="quality-word">${reviewLabel}</strong><small>${esc(scoreText)}<br>${esc(reviewProgress)}</small></div>
-      <div><span class="quality-label">证据关系</span><strong>${supports}<span> 条支持 · ${partial} 条部分支持</span></strong><small>另有 ${related} 条相关或背景材料；共 ${evidence.length} 条记录</small></div>
+      <div><span class="quality-label">证据关系</span><strong>${supports}<span> 条支持 · ${partial} 条部分支持</span></strong><small>${scoped ? `其中 ${scoped} 条仅针对机制环节或参数；` : ''}另有 ${related} 条相关或背景材料；共 ${evidence.length} 条记录</small></div>
     </div>
     <div class="quality-next"><span class="quality-label">${accepted ? '交付前确认' : '下一步'}</span><p>${esc(next)}</p>
       <a href="#wb-feedback">${accepted ? '提出补充要求' : '调整研究要求'}</a></div>

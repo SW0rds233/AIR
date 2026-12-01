@@ -323,9 +323,24 @@ class ReasoningAgent(AgentBase):
         target_id = str(task.hints.get("claim_id") or "")
         root_id = str(task.hints.get("root_claim_id") or target_id)
         depth = int(task.hints.get("derivation_depth") or 0)
-        for candidate in claims[:3]:
+        from src.research.claim_bindings import bind_candidate_references
+        binding_candidates = [{**candidate, "id": candidate.get("id") or target_id}
+                              if target_id and (repair_encoding or repair_claim or rejected_candidate)
+                              else candidate for candidate in claims[:3]]
+        bound_candidates = bind_candidate_references(binding_candidates, known,
+            project_id=task.project_id, problem_id=task.problem_id)
+        for candidate in bound_candidates:
             claim = dict(candidate)
+            binding_id = claim.pop("_binding_id", "")
+            binding_error = claim.pop("_binding_error", "")
             statement = str(claim.get("statement") or "").strip()
+            if binding_error:
+                registration_errors.append(binding_error)
+                needs.append(ResearchNeed(kind=NeedKind.derivation, owner="reasoning",
+                    statement="修复候选命题的依赖身份", why=binding_error,
+                    acceptance=["仅引用已登记命题或当前批次的明确候选别名；缺少前提则列为未决，不删除引用掩盖问题"],
+                    hints={"rejected_candidate": claim, "trigger_id": f"claim-binding:{binding_id}"}, blocking=True))
+                continue
             if not statement or statement in seen_statements:
                 continue
             if rejected_candidate and statement != rejected_candidate.get("statement"):
@@ -367,7 +382,7 @@ class ReasoningAgent(AgentBase):
                 continue
             existing = known.get(requested_id) or next((row for row in known.values()
                 if str(row.get("statement") or "").strip() == statement), None)
-            object_id = str(existing["id"]) if existing else stable_id("clm", {
+            object_id = str(existing["id"]) if existing else binding_id or stable_id("clm", {
                 "project": task.project_id, "problem": task.problem_id, "statement": statement})
             claim["id"] = object_id
             version = int(existing.get("version") or 1) if existing else 1
@@ -377,7 +392,7 @@ class ReasoningAgent(AgentBase):
                 claim.update(lhs="", rhs="", relation="custom")
             encoding_changed = existing and any(key in claim and claim[key] != existing.get(key)
                 for key in ("lhs", "rhs", "expr", "wrt", "direction", "relation", "variables", "variable_domains", "study", "formal_spec", "statement_role",
-                            "claim_type", "mechanism_links", "premises", "evidence_requirements", "scope_conditions", "scope_population", "scope_region", "scope_period"))
+                            "claim_type", "mechanism_links", "premises", "dependencies", "evidence_requirements", "scope_conditions", "scope_population", "scope_region", "scope_period"))
             if existing and str(existing.get("statement") or "").strip() == statement and not encoding_changed:
                 # Repeated prose is not new scientific progress and must not reset proof state.
                 continue
@@ -454,6 +469,18 @@ class ReasoningAgent(AgentBase):
                            "derivation_depth": depth + int(object_id != target_id),
                            "trigger_id": f"reasoning-proof:{object_id}:v{claim.get('version', 1)}"},
                     blocking=True))
+        # A sibling may fail validation after aliases were planned. Remove its
+        # dependent proposals too, instead of committing a dangling graph edge.
+        while True:
+            available = set(known) | {p.object_id for p in changes if p.kind == "claim"}
+            dangling = [p for p in changes if p.kind == "claim"
+                        and set(p.payload.get("dependencies") or []) - available]
+            if not dangling:
+                break
+            for proposal in dangling:
+                changes.remove(proposal)
+                registration_errors.append(f"候选 {proposal.object_id} 的同批前提未通过登记，保留该推论为未决")
+                needs = [need for need in needs if need.hints.get("claim_id") != proposal.object_id]
         changes.extend(build_proposal(
             "gap",
             payload={"type": "unresolved_claim", "statement": c.get("statement", ""),
@@ -780,68 +807,20 @@ class ReasoningAgent(AgentBase):
 
     def fallback_claims(self, task: AgentTask, context: ContextPack,
                         strategy: str) -> tuple[list[dict[str, Any]], str]:
-        """规则路径: 不发明科学内容, 只把**已有**材料整理成可审查的候选结构。
+        """语义综合不可用时，仅报告资料状态，不生成新科学命题。
 
-        这是"综合"策略的确定性形态。规则层**判不出语义支持** (检索命中不等于支持,
-        文本相似也不等于支持), 因此这里:
-
-        - 有已判定为支持/部分支持的来源时, 生成"该子问题有来源支持"的候选并附定位;
-        - 只有候选材料 (关系未定) 时, 只返回覆盖说明，不把检索数量登记为科研命题;
-        - 什么都没有时返回空列表 (调用方据此如实报未决)。
+        已有支持和反驳仅适用于其登记的命题版本。无法进行语义综合时只返回
+        资料状态，不能把这些关系转移到任意新任务，也不把资料计数注册为命题。
         """
+        # A relation is bound to an existing claim/version, never to the next
+        # arbitrary task subject. Without synthesis we cannot manufacture a new
+        # scientific statement from counts or transfer a local support judgement.
         evidence = context.objects.get("evidence") or []
         if not evidence:
             return [], "规则路径没有证据可用, 未生成候选命题"
-        supporting = [e for e in evidence
-                      if str(e.get("relation", "")) in ("supports", "partially_supports")]
-        contradicting = [e for e in evidence
-                         if str(e.get("relation", "")) == "contradicts"]
-        locatable = [e for e in evidence if e.get("locator")]
-        subject = _statement_for(task, context)
-
-        claims: list[dict[str, Any]] = []
-        if supporting:
-            claims.append({
-                "statement": subject,
-                "claim_type": "descriptive",
-                "reasoning": [
-                    "规则综合: 以下可定位来源对该子问题给出支持关系",
-                    *[f"{clip(str(e.get('title', '')), 80)} @ {e.get('locator')}"
-                      for e in supporting[:5]],
-                ],
-                "premises": [clip(str(e.get("excerpt", "")), 200) for e in supporting[:5]],
-                "informal": True,
-                "support_refs": [str(e.get("source_id") or e.get("id") or "")
-                                 for e in supporting[:5]],
-                "needs_check": False,
-            })
-        elif locatable:
-            # 检索覆盖是过程状态，不是有关研究对象的科学命题。
-            if not contradicting:
-                return [], (f"已取得 {len(locatable)} 条可定位来源，但支持关系尚未判定；"
-                            "需核读原文并判定支持/冲突后再形成命题")
-        else:
-            if not contradicting:
-                return [], (f"已取得 {len(evidence)} 条材料，但均无可用定位；"
-                            "这些材料只能登记为检索覆盖，不能形成命题")
-        if contradicting:
-            claims.append({
-                "statement": f"关于「{clip(subject, 120)}」存在相反证据",
-                "claim_type": "descriptive",
-                "reasoning": [
-                    "规则综合: 以下来源与候选结论冲突, 需要可区分检验",
-                    *[f"{clip(str(e.get('title', '')), 80)} @ {e.get('locator')}"
-                      for e in contradicting[:5]],
-                ],
-                "premises": [clip(str(e.get("excerpt", "")), 200) for e in contradicting[:5]],
-                "informal": True,
-                "support_refs": [str(e.get("source_id") or e.get("id") or "")
-                                 for e in contradicting[:5]],
-                "needs_check": True,
-            })
-        note = (f"规则综合生成 {len(claims)} 条候选 (支持 {len(supporting)} / "
-                f"冲突 {len(contradicting)} / 可定位 {len(locatable)}); 未做形式化核验")
-        return claims, note
+        locatable = sum(bool(e.get("locator") or e.get("location")) for e in evidence)
+        return [], (f"已取得 {len(evidence)} 条材料，其中 {locatable} 条可定位；"
+                    "规则路径仅保留检索记录与已有支持关系，不能把它们改写为当前问题的新科学命题")
 
 
 def _formalisable_subject(context: ContextPack, task: AgentTask | None = None):
@@ -997,48 +976,14 @@ def _evidence_links_for(task: AgentTask, claim: Any,
     (检索命中不等于支持)。关系的来源是材料自己的 `relation` 字段, 这里不重新判语义
     —— 规则层判不出"这段文字支持这个论断", 编一个关系比不写更糟。
     """
-    from src.research.schemas import (
-        EvidenceLink,
-        ObjectRef,
-        SupportKindOfEvidence,
-        ValidationStatus,
-    )
-
-    valid = {kind.value for kind in SupportKindOfEvidence}
-    out: list[ChangeProposal] = []
+    from src.research.evidence_targets import evidence_link
+    out = []
     for row in (context.objects.get("evidence") or [])[:20]:
-        if row.get("claim_id") not in (None, "", claim.id):
-            continue
-        if row.get("claim_id") and row.get("claim_version", claim.version) != claim.version:
-            continue
-        source_id = str(row.get("source_id") or row.get("id") or "")
-        if not source_id:
-            continue
-        relation = str(row.get("relation") or "insufficient")
-        if row.get("support_scope", "claim") != "claim":
-            relation = "background"
-        if relation not in valid:
-            relation = "insufficient"
-        link = EvidenceLink(
-            claim_ref=ObjectRef(id=claim.id,
-                                version=int(getattr(claim, "version", 1) or 1)),
-            source_ref=ObjectRef(id=source_id,
-                                 version=int(row.get("version", 1) or 1)),
-            relation=SupportKindOfEvidence(relation),
-            excerpt=str(row.get("support_evidence") or row.get("excerpt") or "")[:300],
-            locator=str(row.get("locator", "") or row.get("location", "") or ""),
-            condition_match=relation in ("supports", "partially_supports"),
-            condition_notes=str(row.get("note", "") or ""),
-            review_status=(ValidationStatus.unchecked if relation == "insufficient"
-                           else ValidationStatus.verified),
-            reviewer="reasoning",
-        )
-        out.append(build_proposal(
-            "evidence_link", payload=link.model_dump(mode="json"),
-            object_id=link.id,
-            rationale=f"命题 {claim.id} ← 证据 {source_id} ({relation})",
-            input_versions={claim.id: int(getattr(claim, "version", 1) or 1)},
-        ))
+        link = evidence_link(claim.id, claim.version, row, reviewer="reasoning")
+        if link is not None:
+            out.append(build_proposal("evidence_link", payload=link.model_dump(mode="json"),
+                object_id=link.id, rationale=f"命题 {claim.id} ← 证据 {link.source_ref.id} ({link.support_scope})",
+                input_versions={claim.id: claim.version}))
     return out
 
 

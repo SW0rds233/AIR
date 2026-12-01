@@ -175,6 +175,10 @@ def _read_source(source_id: str, topic: str = "", context_chars: int = 1200,
         resolved = service.read(ref, context_chars=context_chars)
         locator = resolved.get("locator", "")
         text = str(resolved.get("text") or ref.excerpt or "")
+        from src.kb.text_quality import text_quality_issues
+        quality = text_quality_issues(text)
+        if quality:
+            return f"来源 {source_id} @ {locator}\n原文不可读，禁止作为支持引文：" + "；".join(quality)
         limitation = str(resolved.get("failure") or "")
         return f"来源 {source_id} @ {locator}\n{text[:context_chars]}\n核读限制: {limitation or '当前读取的是全文片段，仍须核对定理的全部条件'}"
     finally:

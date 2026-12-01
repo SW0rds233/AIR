@@ -8,7 +8,7 @@ from __future__ import annotations
 
 
 def research_questions(context):
-    from src.publication.research_coverage import research_questions_from_brief
+    from src.research.questions import research_questions_from_brief
 
     brief = (context.objects.get("brief") or [{}])[0]
     return research_questions_from_brief(brief)
@@ -69,6 +69,11 @@ def evidence_focus_targets(task, context, claims):
                 if key not in seen:
                     seen.add(key)
                     result.append(row)
+    requested = str(task.hints.get("target_statement") or "")
+    if requested:
+        # A follow-up is about one missing premise, not the original entire
+        # question. Reintroducing all targets here repeats the broad search.
+        return [row for row in result if row["statement"] == requested]
     return result[:12]
 
 

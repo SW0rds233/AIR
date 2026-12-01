@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Iterable, Sequence
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -29,6 +29,7 @@ from src.research.schemas import (
     new_id,
     stable_id,
 )
+from src.agents.task_budget import task_budget_for
 
 __all__ = [
     "DELIVERABLES",
@@ -79,6 +80,7 @@ class SubQuestion(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     owner: str = ""             # 建议承接角色
     priority: int = 0
+    purpose: Literal["research", "workflow"] = "research"
 
     @model_validator(mode="after")
     def _check_kind(self) -> SubQuestion:
@@ -90,7 +92,7 @@ class SubQuestion(BaseModel):
         return {"subquestion_id": self.subquestion_id, "statement": self.statement,
                 "kind": self.kind, "needs": list(self.needs),
                 "depends_on": list(self.depends_on), "owner": self.owner,
-                "priority": self.priority}
+                "priority": self.priority, "purpose": self.purpose}
 
 
 class ResearchBrief(BaseModel):
@@ -137,13 +139,16 @@ class ResearchBrief(BaseModel):
         return self
 
     def add_subquestion(self, statement: str, kind: str, *, owner: str = "",
-                        needs: Iterable[str] = (), priority: int = 0) -> SubQuestion:
+                        needs: Iterable[str] = (), priority: int = 0,
+                        purpose: Literal["research", "workflow"] = "research",
+                        depends_on: Iterable[str] = ()) -> SubQuestion:
         existing = next((s for s in self.subquestions
                          if s.statement == statement and s.kind == kind), None)
         if existing is not None:
             return existing
         sub = SubQuestion(statement=statement, kind=kind, owner=owner,
-                          needs=list(needs), priority=priority)
+                          needs=list(needs), priority=priority, purpose=purpose,
+                          depends_on=list(depends_on))
         self.subquestions.append(sub)
         return sub
 
@@ -440,12 +445,19 @@ class SupervisorAgent:
             brief.constraints = list(intent.get("constraints") or [])
             brief.success_conditions = list(intent.get("success_conditions") or [])
         if model_proposed:
+            proposed_by_key = {}
             for index, item in enumerate(model_proposed):
                 if item["owner"] == "figures" and not self.enable_figures:
                     continue
-                brief.add_subquestion(
+                sub = brief.add_subquestion(
                     statement=item["statement"], kind=item["kind"],
-                    owner=item["owner"], priority=index, needs=item["needs"])
+                    owner=item["owner"], priority=index, needs=item["needs"],
+                    purpose="workflow" if item["owner"] in {"writing", "review", "figures"} else "research")
+                proposed_by_key[item["key"]] = sub
+            for item in model_proposed:
+                if item["key"] in proposed_by_key:
+                    proposed_by_key[item["key"]].depends_on = [
+                        proposed_by_key[key].subquestion_id for key in item["depends_on"] if key in proposed_by_key]
             brief.basis = (brief.basis + "; 子问题由模型提议").strip("; ")
             substituted = getattr(self, "_last_substitutions", [])
             if substituted:
@@ -467,6 +479,7 @@ class SupervisorAgent:
             brief.add_subquestion(
                 statement="形式化研究对象、变量、量词、约束与适用条件",
                 kind="model_construction", owner="modeling", priority=2,
+                purpose="workflow",
                 needs=["说明数学对象及其与原题的对应关系",
                        "区分题目给定、文献支持与本研究引入的假设",
                        "列出变量的域、约束和仍未知的条件"],
@@ -477,6 +490,7 @@ class SupervisorAgent:
             brief.add_subquestion(
                 statement="收集支撑或反驳候选结论的可定位来源",
                 kind="literature_synthesis", owner="evidence", priority=9,
+                purpose="workflow",
                 needs=["逐条给出出处定位", "标注支持/冲突关系, 不靠标题相似声称支持"],
             )
         # 交付需要写作时, 写作与审阅各自成为子问题 (而不是藏在某一步里)。
@@ -487,12 +501,14 @@ class SupervisorAgent:
         if needs_writing:
             brief.add_subquestion(
                 statement="把结论与依据写成连贯稿件", kind="mechanism", owner="writing",
+                purpose="workflow",
                 priority=20, needs=["段落可回溯到来源或推导"])
         if needs_writing:
             # 独立审阅: 论文类交付必须过一遍独立检查, 而不是作者自评
             brief.add_subquestion(
                 statement="从原始任务与证据独立审阅稿件与图表",
                 kind="literature_synthesis", owner="review", priority=30,
+                purpose="workflow",
                 needs=["逐项给出问题、严重度与可核验的验收标准",
                        "科学问题与文字问题分开处理"])
         self._ensure_required_roles(brief, deliverables)
@@ -514,7 +530,7 @@ class SupervisorAgent:
                     continue
                 statement, kind, needs = spec
                 brief.add_subquestion(statement=statement, kind=kind, owner=role,
-                                      priority=priority, needs=list(needs))
+                                      priority=priority, needs=list(needs), purpose="workflow")
                 priority += 10
 
     # ---- 理解任务: 模型提议 (规则展开是降级路径) ----
@@ -526,7 +542,7 @@ class SupervisorAgent:
 1. 每个子问题必须带来新的信息, 不要把一个问题的不同说法拆成多条;
 2. 子问题类型只能取: literature_synthesis / existence_proof / mechanism /
    model_construction / case_comparison / data_availability / validation_plan;
-3. owner 只能取: evidence / modeling / reasoning / validation / writing / figures / review;
+3. owner 只能取: evidence / modeling / reasoning / validation；写作、绘图、审阅由交付流程安排，不作为科学问题;
 4. 需要已有定理、数据或案例支撑的子问题, 不得标成 existence_proof (那是给自足证明用的);
 5. 不要臆造用户没说过的约束、数据或结论。
 
@@ -536,7 +552,8 @@ class SupervisorAgent:
 {"objects": ["题面原词"], "variables": ["题面原词"],
  "constraints": ["题面原词"], "success_conditions": ["题面原词"],
  "subquestions": [{"statement": "要回答什么", "kind": "mechanism",
-  "owner": "modeling", "needs": ["什么算完成"]}]}"""
+  "key": "q1", "owner": "modeling", "needs": ["什么算完成"], "depends_on": []}]}。
+每题 key 唯一，depends_on 只引用本清单 key；按资料依赖决定先后。例如参数评估须等模型参数定义，验证设计须等候选模型或结论，不按角色机械排序。不得建立循环依赖。"""
 
     def _propose_subquestions(self, request: str, attachment_text: str,
                               kinds: list[str],
@@ -596,11 +613,21 @@ class SupervisorAgent:
                 substituted.append(f"{proposed_owner or '(空)'}→{owner}")
             needs = [str(n).strip() for n in (item.get("needs") or []) if str(n).strip()]
             valid.append({"statement": statement, "kind": kind, "owner": owner,
+                          "key": str(item.get("key") or f"q{len(valid) + 1}"),
+                          "depends_on": [str(key) for key in item.get("depends_on") or []]
+                          if isinstance(item.get("depends_on"), list) else [],
                           "needs": needs or ["给出可核查的结论或明确的未决说明"]})
             if len(valid) >= 8:               # 上限: 防止模型把任务拆得过碎
                 break
         if substituted:
             self._last_substitutions = substituted
+        from src.agents.task_planning import validate_dependencies
+        try:
+            if len({row["key"] for row in valid}) != len(valid):
+                return []
+            validate_dependencies({row["key"]: row["depends_on"] for row in valid})
+        except ValueError:
+            return []
         return valid
 
     # ---- 组队 ----
@@ -632,45 +659,35 @@ class SupervisorAgent:
                 run_id=identity["run_id"],
                 plan_version=plan_version,
                 input_refs=list(input_refs),
-                depends_on=[task_by_sub[d] for d in depends.get(sub.subquestion_id, [])
-                            if d in task_by_sub],
+                depends_on=[],
+                hints={"question_kind": sub.kind, "question_purpose": sub.purpose,
+                       "explicit_dependencies": sub.subquestion_id in depends or bool(sub.depends_on)},
                 acceptance_criteria=list(sub.needs),
-                budget=(budget.model_copy(deep=True) if budget else TaskBudget()),
+                budget=(budget.model_copy(deep=True) if budget else task_budget_for(sub.owner)),
                 source_set_ids=list(source_set_ids) or list(brief.source_set_ids),
                 source_policy=brief.source_policy,
                 on_failure="按缺口记录失败原因并交回主控重新规划",
             )
             plan.add_task(task)
             task_by_sub[sub.subquestion_id] = task.task_id
+        for sub in brief.subquestions:
+            if sub.subquestion_id not in task_by_sub:
+                continue
+            declared = depends.get(sub.subquestion_id, sub.depends_on)
+            unknown = [key for key in declared if key not in task_by_sub]
+            if unknown:
+                raise ValueError("研究问题依赖不存在或未启用: " + ", ".join(unknown))
+            task_id = task_by_sub[sub.subquestion_id]
+            plan.edges[task_id] = [task_by_sub[key] for key in declared]
+            next(row for row in plan.tasks if row["task_id"] == task_id)["depends_on"] = plan.edges[task_id]
         # 资料是下游的前提: 让同一子问题内"检索"先于"写作/审阅"由 plan 的依赖表达
         self._wire_default_dependencies(plan)
         return plan
 
     @staticmethod
     def _wire_default_dependencies(plan: TeamPlan) -> None:
-        """把研究成果依赖写入计划：推理先读资料与模型，写作等待研究结果，审阅等待稿件。"""
-        by_role: dict[str, list[str]] = {}
-        for record in plan.tasks:
-            by_role.setdefault(str(record.get("agent", "")), []).append(
-                str(record.get("task_id", "")))
-        prerequisites: dict[str, tuple[str, ...]] = {
-            "modeling": ("evidence",),
-            "writing": ("reasoning", "evidence", "modeling", "figures"),
-            "figures": ("reasoning", "evidence"),
-            "review": ("writing", "reasoning", "figures"),
-        }
-        if by_role.get("reasoning"):
-            prerequisites["reasoning"] = ("modeling", "evidence")
-        for role, needed in prerequisites.items():
-            for task_id in by_role.get(role, []):
-                extra = [t for src in needed for t in by_role.get(src, [])]
-                if not extra:
-                    continue
-                merged = list(dict.fromkeys([*plan.edges.get(task_id, []), *extra]))
-                plan.edges[task_id] = merged
-                for record in plan.tasks:
-                    if record.get("task_id") == task_id:
-                        record["depends_on"] = merged
+        from src.agents.task_planning import wire_default_dependencies
+        wire_default_dependencies(plan)
 
     # ---- 派工决策 ----
     def decide(self, *, brief: ResearchBrief, plan: TeamPlan,
@@ -830,13 +847,15 @@ class SupervisorAgent:
         if closing and not evidence_exhausted and not any(
             row["agent"] == "review" and row["task_id"] in closing for row in plan.tasks
         ):
-            checks = [need for need in open_needs if need.owner == "evidence" and need.hints.get("assess_registered")]
+            checks = [need for need in open_needs if need.owner == "evidence" and (
+                need.hints.get("assess_registered") or (need.hints.get("evidence_followup")
+                                                       and need.hints.get("evidence_pass") == 1))]
             checks = [task for task in needs_to_tasks(checks, brief=brief, plan_version=plan.version, limit=len(checks))
                       if task.idempotency_key not in known_keys and task.hints.get("need_assignment") not in known_keys]
             if checks:
                 return SupervisorDecision(decision=DecisionKind.dispatch,
                     tasks=checks[:min(self.max_tasks_per_round, evidence_slots)],
-                    reason="成稿前按已登记的命题版本复核现有材料")
+                    reason="成稿前完成已登记命题的证据复核与有界目标补检索")
 
         if closing and not any((need.owner == 'evidence' and metadata_repair(need.hints)
                                and metadata_slots > 0) or need.hints.get('repair_claim')
@@ -1047,9 +1066,8 @@ class SupervisorAgent:
                 continue
             # 主控派发的任务仍然要经运行时预留预算; 这里只做"全局已无余量"的初判
             if remaining is not None:
-                room = remaining.total.max_llm_calls - remaining.allocated.max_llm_calls
-                if remaining.total.max_llm_calls and room <= 0:
-                    skipped.append(f"{task_id}: 全局模型调用额度已用尽")
+                if remaining.exhausted_reasons():
+                    skipped.append(f"{task_id}: 运行总预算已耗尽 ({', '.join(remaining.exhausted_reasons())})")
                     continue
             out.append(task)
         return out, skipped
@@ -1174,7 +1192,7 @@ class SupervisorAgent:
                 input_refs=list(issue.affected_refs),
                 acceptance_criteria=list(issue.acceptance) or [
                     f"问题 {issue.issue_id} 有可核查的处置结论"],
-                budget=TaskBudget(),
+                budget=task_budget_for(owner),
                 on_failure="标注为未解决并交回主控",
             ))
         return tasks
@@ -1269,7 +1287,7 @@ def needs_to_tasks(needs: Iterable[ResearchNeed], *, brief: ResearchBrief,
             depends_on=[],
             acceptance_criteria=list(need.acceptance) or [
                 f"需求 {need.need_id} 被满足或有明确无法满足的说明"],
-            budget=TaskBudget(),
+            budget=task_budget_for(owner),
             hints={**dict(need.hints), "need_kind": need.kind.value,
                    "need_assignment": need.assignment_key(brief.project_id,
                                                           brief.problem_id)},

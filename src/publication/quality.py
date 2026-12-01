@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from src.publication.manuscript_state import manuscript_identity
-from src.publication.research_coverage import assess_research_coverage, research_questions_from_brief
+from src.publication.research_coverage import assess_research_coverage
+from src.research.questions import research_questions_from_brief
+from src.publication.review_status import review_state
 
 
 def publication_quality(manuscript: dict, run: dict) -> dict:
@@ -11,6 +13,12 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
     delivery = dict(run.get("delivery") or {})
     stored_review = delivery.get("review") or {}
     results = run.get("results") or {}
+    writers = [results[tid].get("payload") or {} for tid in run.get("task_order") or []
+               if tid in results and results[tid].get("agent") == "writing"]
+    writer = writers[-1] if writers else {}
+    writing_progress = writer.get("checkpoint_progress") or {}
+    writing_state = ("incomplete" if writer.get("pending_resume") or (writer and not writer.get("manuscript"))
+                     else "completed" if draft else "not_started")
     reviews = [results[tid].get("payload") or {} for tid in run.get("task_order") or []
                if tid in results and results[tid].get("agent") == "review"]
     attempt = reviews[-1] if reviews else stored_review.get("latest_attempt") or stored_review
@@ -27,6 +35,8 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
     questions = assess_research_coverage(draft, expected_questions=declared or None)
     if questions["scope_changed"] or questions["scope_untracked"]:
         current = False
+    state = "completed" if current else review_state(
+        {**attempt, "semantic_reviewed": False}, attempted=attempt_current)
     blocking = list(delivery.get("blocking") or [])
     if draft and not current:
         blocking.append("最新稿件尚未完成有效语义审阅")
@@ -42,9 +52,14 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
     if not accepted and level == "完整论文":
         level = "论文草稿（待复核）"
     return {
-        "manuscript": {"version": draft.get("version"), "title": draft.get("title") or ""},
+        "manuscript": {"version": draft.get("version"), "title": draft.get("title") or "",
+                       "document_kind": draft.get("document_kind")},
+        "writing": {"state": writing_state, "completed": writing_progress.get("completed"),
+                    "total": writing_progress.get("total"),
+                    "metadata_completed": writing_progress.get("metadata_completed"),
+                    "checkpoint_available": bool(writing_progress)},
         "delivery": {"level": level, "accepted": accepted, "blocking": list(dict.fromkeys(blocking))},
-        "review": {"score": semantic.get("score"),
+        "review": {"state": state, "score": semantic.get("score"),
                    "threshold": run.get("review_threshold", stored_review.get("threshold")),
                    "current": current if semantic else None, "semantic_reviewed": bool(current and semantic),
                    "decision": semantic.get("decision") if current else "unreviewed",

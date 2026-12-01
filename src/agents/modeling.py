@@ -186,8 +186,7 @@ class ModelingAgent(AgentBase):
                                 if row.get("id"))
         supporting_source_ids = {
             str(row.get(key)) for row in grounded_evidence
-            if str(row.get("relation") or row.get("support") or "")
-            in {"supports", "partially_supports"}
+            if _has_checked_support(row)
             for key in ("source_id", "id") if row.get(key)
         }
         from pathlib import PureWindowsPath
@@ -341,8 +340,8 @@ class ModelingAgent(AgentBase):
             evidence = [item for item in evidence
                         if mentions(anchors, f"{item.title} {item.excerpt}")]
         grounded_ids = {str(row.get("id")) for row in _model_grounding_evidence(context)
-                        if str(row.get("relation") or row.get("support") or "")
-                        in {"supports", "partially_supports"}}
+                        if _has_checked_support(row) and row.get("claim_id") == claim.id
+                        and row.get("claim_version", 1) == claim.version}
         evidence = [item for item in evidence if item.id in grounded_ids]
         if is_theoretical_claim(claim) or (is_formal_question(question) and not has_empirical_context(claim)):
             return None  # Mathematical encoding must not be selected by an empirical mechanism template.
@@ -488,10 +487,21 @@ def validate_model_payload(model: dict[str, Any], *,
     return problems
 
 
+def _has_checked_support(row):
+    from src.research.evidence import judged_support
+    from src.research.snapshot import _evidence_of
+    try:
+        return judged_support(_evidence_of(row))
+    except (ValueError, TypeError):
+        return False
+
+
 def _model_grounding_evidence(context: ContextPack) -> list[dict[str, Any]]:
+    from src.kb.text_quality import source_text_issues
     allowed = {"supports", "partially_supports", "background"}
     return [row for row in context.objects.get("evidence") or []
             if isinstance(row, dict)
+            and not source_text_issues(row)
             and str(row.get("relation") or row.get("support") or "") in allowed
             and str(row.get("excerpt") or "").strip()
             and str(row.get("locator") or row.get("location") or "").strip()

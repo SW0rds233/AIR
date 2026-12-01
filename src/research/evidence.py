@@ -207,7 +207,7 @@ def independent_supporters(evidence: list[SourceEvidence]) -> list[SourceEvidenc
     seen: set[str] = set()
     out: list[SourceEvidence] = []
     for item in evidence:
-        if item.support not in SUPPORTING_RELATIONS or item.support_scope != "claim":
+        if not judged_support(item) or item.support_scope != "claim":
             continue
         key = item.independence_key
         if not key or key in seen:
@@ -215,6 +215,14 @@ def independent_supporters(evidence: list[SourceEvidence]) -> list[SourceEvidenc
         seen.add(key)
         out.append(item)
     return out
+
+
+def judged_support(item: SourceEvidence) -> bool:
+    """A lexical candidate is not a checked quotation or a scientific premise."""
+    from src.kb.text_quality import source_text_issues
+    return (item.support in SUPPORTING_RELATIONS and item.reviewer in {"llm", "human"}
+            and not source_text_issues(item.model_dump(mode="json"))
+            and quote_is_locatable(item, item.support_evidence))
 
 
 
@@ -226,7 +234,7 @@ def grade_evidence(evidence: list[SourceEvidence]) -> EvidenceGrade:
     supporters = independent_supporters(evidence)
     if not supporters:
         # 有材料但关系未判定/不足: 不得当作支持
-        return EvidenceGrade.anecdotal if evidence else EvidenceGrade.unsupported
+        return EvidenceGrade.unsupported
     if any(e.study_design in _ID_DESIGNS for e in supporters):
         return EvidenceGrade.identification_based
     if len(supporters) >= 2:

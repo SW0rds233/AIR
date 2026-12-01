@@ -595,6 +595,9 @@ from src.publication.references import PublicationMetadata
 
 
 class SourceEvidence(PublicationMetadata):
+    content_quality: str = "unknown"
+    content_quality_notes: list[str] = Field(default_factory=list)
+    unreadable_text_hash: str = ""
     id: str = Field(default_factory=lambda: new_id("ev"))
     literature_id: str = ""
     version: int = 1
@@ -629,6 +632,7 @@ class SourceEvidence(PublicationMetadata):
     supported_link: str = ""
     condition_notes: list[str] = Field(default_factory=list)
     support_evidence: str = ""  # 审查理由所依据的原文片段
+    source_material_fingerprint: str = ""  # Exact excerpt + locator + reading level assessed.
     reviewer: str = ""          # 判定者 (rule / llm / human)
     # 3. 当前适用性
     reference_status: ReferenceStatus = ReferenceStatus.unchecked
@@ -653,7 +657,8 @@ class SourceEvidence(PublicationMetadata):
     @property
     def content_supports(self) -> bool:
         """兼容视图: 是否建立了支持关系 (不再是一个可直接赋 True 的字段)。"""
-        return self.support in SUPPORTING_RELATIONS and self.support_scope == "claim"
+        from src.research.evidence import judged_support
+        return judged_support(self) and self.support_scope == "claim"
 
     @property
     def support_strength(self) -> int:
@@ -683,6 +688,11 @@ class EvidenceLink(BaseModel):
     locator: str = ""
     condition_match: bool = False
     condition_notes: str = ""
+    support_scope: Literal["claim", "mechanism_link", "parameter_assumption"] = "claim"
+    supported_link: str = ""
+    supported_target: str = ""
+    scope_conditions: list[str] = Field(default_factory=list)
+    source_material_fingerprint: str = ""
     review_status: ValidationStatus = ValidationStatus.unchecked
     reviewer: str = ""
     created_at: str = Field(default_factory=utcnow)

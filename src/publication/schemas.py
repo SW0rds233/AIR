@@ -115,6 +115,7 @@ class Manuscript(BaseModel):
     manuscript_id: str = Field(default_factory=lambda: new_id("ms"))
     version: int = 1
     title: str = ""
+    document_kind: str = "paper"
     abstract: str = ""
     keywords: list[str] = Field(default_factory=list)
     research_questions: list[dict[str, Any]] = Field(default_factory=list)
@@ -163,6 +164,7 @@ class Manuscript(BaseModel):
         return {
             "manuscript_id": self.manuscript_id, "version": self.version,
             "title": self.title, "abstract": self.abstract,
+            "document_kind": self.document_kind,
             "keywords": list(self.keywords),
             "research_questions": list(self.research_questions),
             "sections": [s.to_dict() for s in self.sections],
