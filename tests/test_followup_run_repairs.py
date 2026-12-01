@@ -78,11 +78,29 @@ def test_omitted_or_empty_topic_uses_task_library_and_is_recorded():
             # 新契约: 显式 topic 必须属于已授权资料库; 越权请求被拒绝而不是越库查询.
             denied = loop._execute({'name': 'search_local_kb',
                                     'args': {'query': 'x', 'topic': 'explicit'}}, grant=None)
-            assert '未授权' in str(denied.result)
+            assert denied.status == 'blocked' and not denied.evidential
+            assert '未授权' in denied.error
             assert denied.arguments['topic'] == 'explicit'
             return self.completed(task, 'checked')
     Probe().run(AgentTask(agent='evidence', objective='search', source_set_ids=['bound']),
                 ContextPack(), AgentRuntime())
+
+
+def test_model_can_only_read_granted_libraries_and_cannot_import_local_paths():
+    from src.agents.base import authorized_source_sets
+    from src.agents.evidence import EvidenceAgent
+    from src.agents.protocol import AgentTask, ContextPack, grant_for
+    from src.agents.runtime import AgentRuntime
+
+    task = AgentTask(agent="evidence", objective="read", source_policy="user_kb",
+                     source_set_ids=["allowed", "outside"])
+    context = ContextPack(grant=grant_for(task, authorized_source_sets=["allowed"]))
+    assert authorized_source_sets(task, context) == ["allowed"]
+    task.source_policy = "both"
+    task.session_id = "session"
+    assert authorized_source_sets(task, context) == ["allowed"]
+    tools = EvidenceAgent().tools(task, context, AgentRuntime())
+    assert {spec.name for spec in tools} == {"search_local_kb", "read_source"}
 
 
 def test_review_quota_failure_requires_recovery_without_auto_retry(monkeypatch):
@@ -156,7 +174,7 @@ def test_same_review_issue_stops_after_two_attempts():
 def test_round_preserves_unselected_needs_and_rechecks_new_evidence():
     from types import SimpleNamespace
     from src.agents.protocol import AgentTask, AgentResult, ChangeProposal, ResearchNeed, NeedKind, TaskOutcome, ContextPack
-    from src.agents.supervisor import ResearchBrief, TeamPlan, SupervisorAgent, SupervisorDecision, DecisionKind
+    from src.agents.supervisor import ResearchBrief, TeamPlan, SupervisorDecision, DecisionKind
     from src.graph.research_graph import TeamRun, TeamRunOutcome, TeamLoopState
     brief = ResearchBrief(project_id='p', problem_id='q', main_question='Research')
     need = ResearchNeed(kind=NeedKind.more_sources, statement='first')

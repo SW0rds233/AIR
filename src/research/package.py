@@ -44,7 +44,10 @@ def export_package(
     _write_json(root / "claims.json", [c.model_dump(mode="json") for c in snapshot.claims])
     _write_json(root / "assumptions.json", [a.model_dump(mode="json") for a in snapshot.assumptions])
     _write_json(root / "obligations.json", [o.model_dump(mode="json") for o in snapshot.obligations])
-    _write_json(root / "evidence.json", [e.model_dump(mode="json") for e in snapshot.evidence])
+    # Keep the stored field and expose the same locator used by progress and the manifest.
+    _write_json(root / "evidence.json", [
+        {**e.model_dump(mode="json"), "locator": e.location} for e in snapshot.evidence
+    ])
     _write_json(root / "evidence_links.json",
                 [e.model_dump(mode="json") for e in snapshot.evidence_links])
     _write_json(root / "routes.json", [r.model_dump(mode="json") for r in snapshot.routes])
@@ -134,7 +137,15 @@ def _traceability(snapshot: ResearchSnapshot, manuscript_md: str,
                if text.strip() and item["anchor"] not in text]
     unlabeled: list[str] = []
     orphan_refs: list[str] = []
+    citations = []
     if manuscript is not None:
+        from src.publication.references import cited_reference_rows
+        for row in cited_reference_rows(manuscript, (item.model_dump(mode="json")
+                                                    for item in snapshot.evidence)):
+            citations.append({"index": row["index"], "source_id": row["source_id"],
+                              "evidence_id": row.get("id"), "evidence_version": row.get("version"),
+                              "locator": row["locator"], "cited_by_blocks": row["cited_by_blocks"],
+                              **({"version_mismatch": row["version_mismatch"]} if row.get("version_mismatch") else {})})
         known = {claim.id for claim in snapshot.claims}
         for block in manuscript.all_blocks():
             refs = [ref.id for kind, ref in zip(block.ref_kinds, block.refs)
@@ -150,7 +161,7 @@ def _traceability(snapshot: ResearchSnapshot, manuscript_md: str,
         "status": "unverifiable" if not core else "passed" if ok else "failed",
         "unmapped_claims": unmapped, "missing_anchors": missing,
         "unlabeled_blocks": unlabeled, "orphan_claim_refs": sorted(set(orphan_refs)),
-        "core_claims": len(core), "total_claims": len(snapshot.claims),
+        "core_claims": len(core), "total_claims": len(snapshot.claims), "citations": citations,
         "note": (f"登记了 {len(snapshot.claims)} 条候选命题，但没有已确定的核心结论，"
                  "目前无法核验正文结论映射" if not core else
                  "真实正文的核心结论已反查到冻结快照对象" if ok else

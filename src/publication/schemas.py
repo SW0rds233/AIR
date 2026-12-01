@@ -133,6 +133,11 @@ class Manuscript(BaseModel):
     def all_blocks(self) -> list[Block]:
         return [block for section in self.sections for block in section.blocks]
 
+    def body_blocks(self) -> list[Block]:
+        return [block for section in self.sections if section.role != 'references'
+                and '参考文献' not in section.heading and section.heading.strip().lower() != 'references'
+                for block in section.blocks]
+
     def block_by_id(self, block_id: str) -> Block | None:
         return next((b for b in self.all_blocks() if b.block_id == block_id), None)
 
@@ -252,10 +257,7 @@ def assign_render_numbers(manuscript: Manuscript) -> dict[str, Any]:
     figures: dict[str, str] = {}
     equations: dict[str, str] = {}
     tables: dict[str, str] = {}
-    body = [block for section in manuscript.sections if section.role != 'references'
-            and '参考文献' not in section.heading and section.heading.strip().lower() != 'references'
-            for block in section.blocks]
-    for block in body:
+    for block in manuscript.body_blocks():
         for kind, ref in zip(block.ref_kinds, block.refs):
             if kind == RefKind.source.value and ref.id not in citations:
                 citations[ref.id] = len(citations) + 1

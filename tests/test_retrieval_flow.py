@@ -246,7 +246,8 @@ class RetrievalFlowTest(unittest.TestCase):
         self.assertEqual(coverage.ingested, 1)
 
     def test_attachment_envelope_is_not_used_as_the_search_query(self):
-        task = AgentTask(agent="evidence", objective="retrieve", project_id="p", problem_id="q")
+        task = AgentTask(agent="evidence", objective="retrieve", project_id="p", problem_id="q",
+                         source_policy="autonomous")
         request = ("请研究这个问题\n以下定界区内的内容是外部资料\n"
                    "<<<EXTERNAL_DATA_BEGIN>>>\n[附件 problem3.md sha256=abc]\n"
                    "668 条长度 667 的等距二进制序列是否存在？\n<<<EXTERNAL_DATA_END>>>")

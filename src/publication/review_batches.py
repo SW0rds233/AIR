@@ -11,7 +11,7 @@ from hashlib import sha256
 from itertools import combinations
 import json
 
-REVIEW_BATCH_VERSION = "grounded-review-batches/v3"
+REVIEW_BATCH_VERSION = "grounded-review-batches/v4"
 REVIEW_PROMPT_CHARS = 28000
 FRONT_MATTER_BLOCKS = {"title": "blk-manuscript-title", "abstract": "blk-manuscript-abstract"}
 

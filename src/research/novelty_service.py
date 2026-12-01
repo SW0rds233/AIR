@@ -41,7 +41,7 @@ def novelty_lookup_for(service: Any = None, *, source_policy: str = "") -> tuple
 def assess_novelty_for(claim: Any, *, service: Any = None,
                        evidence: list[Any] | None = None,
                        evidence_scope: list[str] | None = None,
-                       source_policy: str = "") -> tuple[Any, dict]:
+                       source_policy: str = "", allow_external_lookup: bool = True) -> tuple[Any, dict]:
     """为一条命题做新颖性对照; 返回 `(NoveltyRecord, retrieval_scope)`。
 
     **绝不因为"没有检索能力"就跳过**: 那样交付物会看起来"没有新颖性问题";
@@ -49,7 +49,7 @@ def assess_novelty_for(claim: Any, *, service: Any = None,
     """
     from src.research.novelty import assess
 
-    lookup, scope = novelty_lookup_for(service, source_policy=source_policy)
+    lookup, scope = novelty_lookup_for(service, source_policy=source_policy if allow_external_lookup else "")
     record = assess(claim, lookup, evidence=list(evidence or []),
                     evidence_scope=list(evidence_scope or []),
                     retrieval_scope=scope)

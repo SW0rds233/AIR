@@ -378,25 +378,28 @@ class TeamSession:
         compile_status = "not_attempted"
         compile_log = ""
         stopped = self.team.outcome.status in {"stopped", "interrupted"}
+        snapshot = _snapshot_from_store(store, self.team)
+        references = []
         if manuscript_obj is not None:
             from src.publication.render_latex import render_latex
+            from src.publication.references import cited_reference_rows, format_reference
 
+            references = cited_reference_rows(manuscript_obj, (row.model_dump(mode="json")
+                                              for row in snapshot.evidence))
             tex_text = render_latex(manuscript_obj,
-                                    references=_reference_labels(store),
+                                    references={row["source_id"]: format_reference(row)
+                                                for row in references if row.get("title")},
                                     figures=figure_paths)
         assessment = assess_delivery(
             store, project_id=self.team.project_id, problem_id=self.team.problem_id,
             run_id=run_id or self.team.run_id, manuscript_md=manuscript_md,
-            references=_reference_rows(store, manuscript_obj),
+            references=references, snapshot=snapshot,
             blocks=manuscript_obj.all_blocks() if manuscript_obj else [],
             latex_source=tex_text,
             compile_status="deferred" if not tex_text else "not_attempted",
             on_skip=lambda payload: self.team.runtime.emit(
                 "snapshot_export_incomplete", payload))
         self.delivery = assessment
-        snapshot = _snapshot_from_store(store, self.team)
-        if snapshot is None:                          # pragma: no cover - 契约保证
-            raise ExportError("无法组装研究快照")
         # **冻结快照必须落盘**: 交付包目录名就是快照 id, 而 `fork`/历史对比/`load_snapshot`
         # 都从对象库里按 id 取快照 —— 只写目录不写库时, 派生接口会报"未找到可派生的快照"
         #, 界面又因为目录存在而显示"已冻结"。冻结的唯一入口在 `research/snapshot.py`
@@ -463,7 +466,7 @@ class TeamSession:
             self.delivery = assess_delivery(
                 store, project_id=self.team.project_id,
                 problem_id=self.team.problem_id, run_id=run_id or self.team.run_id,
-                manuscript_md=manuscript_md, references=_reference_rows(store, manuscript_obj),
+                manuscript_md=manuscript_md, references=references, snapshot=snapshot,
                 blocks=manuscript_obj.all_blocks() if manuscript_obj else [],
                 latex_source=tex_text,
                 compile_status=compile_status,
@@ -664,33 +667,6 @@ def _copy_figure_assets(package: Path, sources: dict[str, Path],
     manifest["figure_warnings"] = warnings
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
                              encoding="utf-8")
-
-
-def _evidence_rows(store) -> list[dict[str, Any]]:
-    try:
-        return list(store.list_latest("evidence") or [])
-    except Exception:  # noqa: BLE001 - 读不出来按"没有来源"处理 (门槛会如实报缺)
-        return []
-
-
-def _reference_labels(store) -> dict[str, str]:
-    """`{来源对象 id: 参考文献条目文本}` —— 只由**已登记来源**拼出, 不编造。"""
-    labels: dict[str, str] = {}
-    from src.publication.references import format_reference
-    for row in _evidence_rows(store):
-        source_id = str(row.get("id") or "")
-        if not source_id:
-            continue
-        labels[source_id] = format_reference(row)
-    return labels
-
-
-def _reference_rows(store, manuscript=None) -> list[dict[str, Any]]:
-    """交付门槛要的文献表形态 (编号在渲染时分配, 这里只给条目)。"""
-    if manuscript is None:
-        return []
-    from src.publication.references import cited_reference_rows
-    return cited_reference_rows(manuscript, _evidence_rows(store))
 
 
 def _record_delivery_verdict(package: Path, delivery: dict, **run_fields: Any) -> None:

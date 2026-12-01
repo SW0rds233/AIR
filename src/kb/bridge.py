@@ -48,6 +48,10 @@ _DOC_TYPE_TO_SOURCE = {
 _BACKGROUND_CARDS = {CardType.method, CardType.dataset, CardType.other}
 
 
+class SearchBudgetExhausted(Exception):
+    """The agent could not dispatch an external search within its task budget."""
+
+
 def _credibility(value: str) -> Credibility:
     try:
         return Credibility(value)
@@ -68,7 +72,7 @@ def ref_to_evidence(service: KnowledgeService, ref: SourceRef,
 
     # 回到原文取完整上下文: 摘要不能替代完整条件
     read = service.read(ref) if service.available else {}
-    excerpt = (read.get("text") or ref.excerpt or "")[:2000]
+    excerpt = read.get("text") or ""
     locator = read.get("locator") or ref.locator
 
     item = SourceEvidence(
@@ -96,9 +100,9 @@ def ref_to_evidence(service: KnowledgeService, ref: SourceRef,
         source_id=ref.source_id,
         chunk_id=ref.chunk_id,
         location=locator,
-        page=int(read.get("page") or ref.page or 0),
+        page=int(read.get("page", 0) or 0),
         char_start=int(read.get("char_start", ref.char_start if ref.char_start is not None else -1)),
-        char_end=int(ref.char_end if ref.char_end is not None else -1),
+        char_end=int(read.get("char_end", -1)),
         original_record_hash=_record_key(ref, resolved),
         retrieved_at=ref.retrieved_at,
         # 三件事分开: 召回 ≠ 支持
@@ -281,7 +285,6 @@ def _harvest_external(queries: list[str], policy: SourcePolicy, coverage: Retrie
     if fn is None:
         coverage.failures.append("外部检索能力不可用 (工具未安装或配置缺失)")
         return []
-    coverage.engines = list(_EXTERNAL_ENGINES)
     fetched: dict[str, dict] = {}
     from src.kb.store import KBStore, default_db_path
 
@@ -304,6 +307,9 @@ def _harvest_external(queries: list[str], policy: SourcePolicy, coverage: Retrie
             # Fetch a wider candidate pool, then rank locally before the
             # per-query ingestion and full-text budget is applied.
             papers = fn(query, min(max(int(per_query) * 3, int(per_query)), 30)) or []
+        except SearchBudgetExhausted:
+            coverage.uncovered.append(f"查询「{query}」未执行外检：任务工具调用额度已用完")
+            continue
         except Exception as e:  # noqa: BLE001 - 单条检索式失败不影响其余
             coverage.failures.append(f"检索式「{query}」失败: {type(e).__name__}: {e}")
             continue
@@ -317,6 +323,10 @@ def _harvest_external(queries: list[str], policy: SourcePolicy, coverage: Retrie
                   and not paper.get("retracted")]
         query_errors = [str(paper.get("error")) for paper in papers
                         if isinstance(paper, dict) and paper.get("error")]
+        failed_engines = {paper.get("source") for paper in papers if isinstance(paper, dict) and paper.get("error")}
+        for name in _EXTERNAL_ENGINES:
+            if name not in failed_engines and name not in coverage.engines:
+                coverage.engines.append(name)
         if not query_errors and network_allowed():
             successful_queries[query] = len(usable)
         coverage.failures.extend(query_errors)
@@ -370,11 +380,12 @@ def _harvest_external(queries: list[str], policy: SourcePolicy, coverage: Retrie
         coverage.ingested += len(report["ingested"])
         coverage.duplicates += len(report["merged"])
         coverage.failures.extend(str(e) for e in report.get("errors", []))
-        ids = {row["title"]: row["doc_id"] for row in [*report["ingested"], *report["merged"]]}
+        from src.kb.identity import build_identity, candidate_keys
         service = KnowledgeService(topic, store=store)
         items = []
         for paper in papers:
-            ref = service.document_ref(ids.get(paper.get("title"), ""))
+            doc_id = store.find_by_identity(candidate_keys(build_identity(paper)))
+            ref = service.document_ref(doc_id) if doc_id else None
             item = ref_to_evidence(service, ref) if ref else _paper_evidence(paper)
             item.retrieval_queries = list(paper.get("_retrieval_queries") or [])
             items.append(item)
@@ -500,6 +511,7 @@ def gather_sources(
     per_query: int = 4,
     terminology: dict[str, list[str]] | None = None,
     extra_queries: list[str] | None = None,
+    additional_topics: list[str] | None = None,
     search_fn: Callable[[str, int], list[dict]] | None = None,
     ingest: bool = True,
 ) -> tuple[list[SourceEvidence], RetrievalCoverage]:
@@ -533,104 +545,82 @@ def gather_sources(
                                           topic=external_topic or topic, search_fn=search_fn,
                                           per_query=per_query, ingest=ingest)
 
-    refs: list[SourceRef] = []
-    # 自主检索刚入库的资料, 与用户资料库走同一条检索路径 (这就是"合并"的含义)
-    owned_service = service is None
-    service = service if service is not None else _open_service(topic)
-    # Autonomous studies may reuse their own session library or a legacy
-    # research cache, but never an unrelated manually named source library.
+    from src.rag.relevance_filter import is_off_domain, mentions, resolve_domain
     from src.utils.conversation_layout import session_id_from_topic
 
-    if (policy is SourcePolicy.autonomous
-            and not (topic.startswith(("shared-", "research-"))
-                     or session_id_from_topic(topic))):
-        service_for_search = None
+    field_terms = resolve_domain(_claim_goal(claim) or (contract.goal if contract else topic))
+    topics = [topic]
+    if policy is SourcePolicy.autonomous:
+        topics = [key for key in (external_topic or topic,) if key.startswith(("shared-", "research-"))
+                  or session_id_from_topic(key)]
     else:
-        service_for_search = service
-    if service_for_search is not None:
-        from src.rag.relevance_filter import is_off_domain, mentions, resolve_domain
+        topics.extend(additional_topics or [])
+        if policy is SourcePolicy.both:
+            topics.append(external_topic)
+    # Callers may supply an already-open library without a separate topic argument.
+    if service is not None and not topic and policy is not SourcePolicy.autonomous:
+        topics.insert(0, service.topic)
 
-        field_terms = resolve_domain(_claim_goal(claim) or
-                                     (contract.goal if contract else topic))
+    def reading_quality(item):
+        return (bool(item.excerpt) and not _navigation_excerpt(item.excerpt),
+                {"fulltext": 2, "abstract": 1}.get(item.content_level, 0))
+
+    def collect_library(library):
+        refs = []
+        provenance: dict[str, list[str]] = {}
         for query in queries:
-            outcome = service.search(RetrievalRequest(
-                query=query, claim_id=claim.id if claim else "", gap_type=gap_type,
-                max_results=k))
-            _record_library_search(coverage, service, query, outcome)
+            outcome = library.search(RetrievalRequest(query=query, claim_id=claim.id if claim else "",
+                                                       gap_type=gap_type, max_results=k))
+            _record_library_search(coverage, library, query, outcome)
             coverage.failures.extend(str(f) for f in outcome.failures)
-            if outcome.searched:
-                coverage.executed = True
-            else:
-                coverage.uncovered.append(f"资料库检索未执行: {query}")
-            if field_terms.is_empty():
-                refs.extend(outcome.refs)
-            else:
-                kept = [ref for ref in outcome.refs
-                        if mentions(field_terms.in_domain,
-                                    f"{ref.title} {ref.excerpt}")
+            kept = outcome.refs
+            if not field_terms.is_empty():
+                kept = [ref for ref in kept if mentions(field_terms.in_domain, f"{ref.title} {ref.excerpt}")
                         and not is_off_domain(ref.title, field_terms)]
                 if len(kept) < len(outcome.refs):
-                    coverage.uncovered.append(
-                        f"查询「{query}」排除 {len(outcome.refs) - len(kept)} 条跨领域已入库资料")
-                refs.extend(kept)
-        if not refs and not external_items:
-            coverage.uncovered.append("在所授权资料内没有命中 (不等于不存在)")
-    elif policy is SourcePolicy.autonomous and not external_items:
-        coverage.uncovered.append("没有可用的用户资料库, 本次只用自主检索结果")
-    elif not external_items:
-        uncovered_note = "没有可用的用户资料库 (未绑定或为空)"
-        if uncovered_note not in coverage.uncovered:
-            coverage.uncovered.append(uncovered_note)
+                    coverage.uncovered.append(f"查询「{query}」排除 {len(outcome.refs) - len(kept)} 条跨领域已入库资料")
+            refs.extend(kept)
+            for doc_id in dict.fromkeys(ref.source_id for ref in kept):
+                provenance.setdefault(doc_id, []).append(query)
+        best = {}
+        seen = set()
+        for ref in refs:
+            key = (ref.source_id, ref.chunk_id, ref.locator, ref.excerpt)
+            if key in seen:
+                continue
+            seen.add(key)
+            item = ref_to_evidence(library, ref, claim)
+            previous = best.get(ref.source_id)
+            if previous is None or reading_quality(item) > reading_quality(previous):
+                item.retrieval_queries = provenance[ref.source_id]
+                best[ref.source_id] = item
+        coverage.duplicates += len(refs) - len(best)
+        return list(best.values())
 
-    # In "both" mode the bound manual library and this session's machine
-    # library are separate. Search the latter as well, including when the
-    # external engine returned no new hits during a later retrieval step.
-    if policy is SourcePolicy.both and external_topic and external_topic != topic:
-        session_service = _open_service(external_topic)
-        if session_service is not None:
-            try:
-                for query in queries:
-                    outcome = session_service.search(RetrievalRequest(
-                        query=query, claim_id=claim.id if claim else "",
-                        gap_type=gap_type, max_results=k))
-                    _record_library_search(coverage, session_service, query, outcome)
-                    coverage.failures.extend(str(f) for f in outcome.failures)
-                    external_items.extend(ref_to_evidence(session_service, ref, claim)
-                                          for ref in outcome.refs)
-            finally:
-                if session_service.store is not None:
-                    session_service.store.close()
-
-    merged: list[SourceRef] = []
-    seen: set[str] = set()
-    # Prefer a substantive hit before collapsing passages into one document.
-    # Keep original retrieval order within each group; do not invent relevance.
-    for ref in sorted(refs, key=lambda item: _navigation_excerpt(item.excerpt)):
-        resolved = service.resolve(ref) if service is not None and service.available else {}
-        key = _record_key(ref, resolved)
-        if key in seen:
-            coverage.duplicates += 1
+    items = []
+    for key in dict.fromkeys(key for key in topics if key):
+        library = service if service is not None and key == service.topic else _open_service(key)
+        if library is None:
+            coverage.uncovered.append(f"资料库「{key}」不可用")
             continue
-        seen.add(key)
-        merged.append(ref)
-        if resolved.get("has_fulltext"):
-            coverage.fulltext_available += 1
-        else:
-            coverage.abstract_only += 1
-
-    items = [ref_to_evidence(service, ref, claim) for ref in merged] if service is not None else []
-    items.extend(external_items)
+        try:
+            items.extend(collect_library(library))
+        finally:
+            if library is not service and library.store is not None:
+                library.store.close()
     unique: dict[str, SourceEvidence] = {}
-    for item in items:
+    for item in [*items, *external_items]:
         key = f"doi:{item.doi.lower()}" if item.doi else item.source_id or item.literature_id
         previous = unique.get(key)
-        quality = lambda evidence: (not _navigation_excerpt(evidence.excerpt), evidence.content_level == 'fulltext')
-        if previous is None or quality(item) > quality(previous):
-            if previous is not None:
-                item.retrieval_queries = list(dict.fromkeys([*previous.retrieval_queries, *item.retrieval_queries]))
+        if previous is None:
             unique[key] = item
-        elif item.retrieval_queries:
-            previous.retrieval_queries = list(dict.fromkeys([*previous.retrieval_queries, *item.retrieval_queries]))
+            continue
+        provenance = list(dict.fromkeys([*previous.retrieval_queries, *item.retrieval_queries]))
+        if reading_quality(item) > reading_quality(previous):
+            unique[key] = item
+        unique[key].retrieval_queries = provenance
+    if not unique and coverage.executed:
+        coverage.uncovered.append("在本次所检索的资料范围内没有命中")
     items = list(unique.values())
     coverage.fulltext_available = sum(item.content_level == "fulltext" for item in items)
     coverage.abstract_only = sum(item.content_level == "abstract" for item in items)
@@ -640,8 +630,6 @@ def gather_sources(
         f"可用来源去重后 {len(items)} 条 (全文 {coverage.fulltext_available}, "
         f"仅摘要 {coverage.abstract_only})")
     coverage.finished_at = utcnow()
-    if owned_service and service is not None and service.store is not None:
-        service.store.close()
     return detect_contradictions(items), coverage
 
 

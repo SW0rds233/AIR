@@ -74,6 +74,7 @@ def publisher_authors(html, doi, *, url=''):
     choices = sorted(groups.values(), key=lambda names: not all(re.fullmatch(r'[\u4e00-\u9fff\s·]+', n) for n in names))
     for names in choices:
         authors = []
+        has_cjk_names = any(re.search(r'[\u4e00-\u9fff]', name) for name in names)
         for name in dict.fromkeys(names):
             if re.fullmatch(r'[\u4e00-\u9fff\s·]+', name):
                 authors.append({'family':re.sub(r'\s+', '', name)})
@@ -88,6 +89,8 @@ def publisher_authors(html, doi, *, url=''):
                     authors.append({'family':name})
                 elif parts[0].isupper():
                     authors.append({'family':parts[0], 'given':' '.join(parts[1:])})
+                elif has_cjk_names:
+                    authors.append({'name':name})
                 else:
                     authors.append({'family':parts[-1], 'given':' '.join(parts[:-1])})
         result = {'authors':', '.join(names), 'author_metadata':json.dumps(authors, ensure_ascii=False),

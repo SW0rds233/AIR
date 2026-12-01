@@ -20,7 +20,7 @@ def context():
                           "affected_refs": [{"id": "blk-vars"}]}]})
 
 
-def run_review(monkeypatch, issues, checks):
+def run_review(monkeypatch, issues, checks, ctx=None):
     agent = ReviewAgent()
     output = {"issues": issues, "previous_issue_checks": checks,
               "category_scores": {"readability": 75, "fidelity": 85, "science": 82,
@@ -28,7 +28,7 @@ def run_review(monkeypatch, issues, checks):
               "category_notes": {"readability": "调整表格解释的重叠段。"}}
     monkeypatch.setattr(agent, "tool_loop", lambda *args, **kwargs: (json.dumps(output), []))
     return agent._run(AgentTask(task_id="review", agent="review", objective="复核稿件"),
-                      context(), SimpleNamespace(llm_available=lambda *_: True), UsageRecord(), [])
+                      ctx or context(), SimpleNamespace(llm_available=lambda *_: True), UsageRecord(), [])
 
 
 def test_review_can_quote_numbered_published_table_and_cells():
@@ -83,6 +83,39 @@ def test_current_issue_scope_survives_history_exceeding_projection_limit():
              "_submitted_at": f"00:{i:02d}"} for i in range(43)]
     store = SimpleNamespace(list_latest=lambda *_: list(rows), latest_version=lambda *_: 1)
     assert {r["id"] for r in latest_review_issues(object_rows(store, "review_issue"))} == {"40", "41", "42"}
+
+
+def test_an_existing_but_unrelated_block_cannot_clear_a_major_issue(monkeypatch):
+    result = run_review(monkeypatch, [], [{"issue_id": "old", "status": "resolved",
+        "block_ids": ["blk-results"], "reason": "结果段已有比较说明。"}])
+    assert not result.payload["accepted"]
+    assert not any(change.payload["status"] == "resolved" for change in result.proposed_changes)
+
+
+def test_rechecked_unresolved_finding_returns_to_writer_without_a_duplicate_issue(monkeypatch):
+    ctx = context()
+    ctx.objects["review_issue"][0]["severity"] = "blocking"
+    check = {"issue_id": "old", "status": "unresolved", "block_ids": ["blk-vars"],
+             "quoted_text": "表 1 说明变量。", "reason": "同一变量的两处说明仍然重复。"}
+    result = run_review(monkeypatch, [], [check], ctx=ctx)
+    assert result.payload["semantic_reviewed"] and not result.payload["accepted"]
+    assert [issue.issue_id for issue in result.issues] == ["old"]
+    assert result.issues[0].quoted_text == check["quoted_text"]
+    assert any("old" in need.hints.get("review_issue_ids", []) for need in result.followup_needs)
+
+
+def test_recheck_receives_original_quote_and_current_passage_in_both_review_paths():
+    from src.agents.review import _batch_review_pages
+    from src.publication.review_batches import ReviewBatch
+
+    ctx = context()
+    issue = ctx.objects["review_issue"][0]
+    issue["quoted_text"] = "早期原稿把变量和单位并作一栏。"
+    assert issue["quoted_text"] in _review_prompt(ctx)
+    batch = ReviewBatch("history", history=[issue], digests=[{"block_id": "blk-vars",
+        "quoted_text": "下表说明变量。", "statement": "有变量定义。"}])
+    (_, prompt), = _batch_review_pages(ctx, batch, system_chars=len(ReviewAgent.SYSTEM))
+    assert "| X | 米 |" in prompt
 
 
 def test_open_major_survives_many_more_recently_closed_findings():

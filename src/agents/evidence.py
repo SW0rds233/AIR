@@ -10,6 +10,7 @@ from typing import Any
 
 from src.agents.base import (
     AgentBase,
+    authorized_source_sets,
     build_proposal,
     clip,
     context_summary,
@@ -97,7 +98,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         related = [str(row.get("statement") or row.get("mechanism") or row.get("name") or "")
                    for kind in ("claim", "model") for row in context.objects.get(kind) or []]
         links = list(dict.fromkeys(row["statement"] for row in focus_targets))
-        if runtime.llm_available("evidence") and not task.budget.exceeded_by(usage):
+        if runtime.llm_available("evidence") and not task.budget.exceeded_by(usage, include_tools=False):
             from langchain_core.messages import HumanMessage, SystemMessage
 
             try:
@@ -294,14 +295,14 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
 
     def _research(self, task, context, runtime, usage, tools):
         query = _query_of(task, context)
-        policy = task.source_policy or "user_kb"
+        policy = _source_policy(task, context)
         retrieval_plan = self.plan_retrieval(task, context, runtime, usage)
         topic = _topic_of(task, context, retrieval_plan)
 
         # 1. 有 LLM 时: 先让工具循环补外部检索与阅读 (它在授权范围内自行决定查询)
         llm_note = ""
         observations: list[Any] = []
-        if runtime.llm_available() and not task.budget.exceeded_by(usage):
+        if runtime.llm_available("evidence") and not task.budget.exceeded_by(usage):
             from langchain_core.messages import HumanMessage, SystemMessage
 
             prompt = (
@@ -316,7 +317,6 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     task, runtime, tools, usage,
                     [SystemMessage(content=self.SYSTEM), HumanMessage(content=prompt)],
                     grant=context.grant)
-                usage.tool_calls += len(observations)
                 llm_note = clip(text, 600)
             except Exception as e:  # noqa: BLE001 - 工具循环失败不阻断确定性检索
                 runtime.emit("evidence_loop_failed",
@@ -324,10 +324,6 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                 llm_note = f"工具循环不可用 ({e}); 已改用确定性检索路径"
 
         # 2. 确定性检索: 与 LLM 路径共用同一入库与去重实现 (这就是"合并"的含义)
-        # 新颖性对照在**检索之前**算: 它不依赖本次检索结果, 而且"没有检索能力/没比过"
-        # 本身就是要写进交付物的结论 —— 放在检索之后会让"检索受阻"的运行连一条
-        # `unchecked` 记录都没有, 交付物于是看起来没有新颖性问题。
-        novelty_changes = self._novelty_records(task, context, [])
         selected_queries, search_cache = _observed_searches(observations, policy)
         if policy in {"both", "autonomous"}:
             search_cache = {**runtime.search_cache, **search_cache}
@@ -359,7 +355,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     blocking=False)],
                 usage=usage,
                 summary="资料范围不可用",
-                changes=novelty_changes,
+                changes=self._novelty_records(task, context, []),
             )
 
         evidence_items, coverage, unresolved = collected
@@ -367,13 +363,14 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         reader_needs = _unreadable_source_needs(evidence_items)
         evidence_items = [quarantine_source_text(row) for row in evidence_items]
         evidence_items = _inherit_registered_bibliography(evidence_items, context)
+        novelty_changes = self._novelty_records(task, context, evidence_items)
         runtime.emit("evidence_retrieval", {
             "task_id": task.task_id, "agent": self.role,
             **_coverage_dict(coverage), "sources": len(evidence_items),
         })
         if not evidence_items and not coverage.executed:
             return self.blocked(
-                task, coverage.uncovered[0] if coverage.uncovered else "检索未执行",
+                task, next(iter([*coverage.failures, *coverage.uncovered]), "检索未执行"),
                 needs=[ResearchNeed(
                     kind=NeedKind.more_sources,
                     statement="检索未执行 (资料库不可用或为空)",
@@ -381,6 +378,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     acceptance=["检索真的执行过, 或明确说明为何无法检索"],
                     blocking=False)],
                 usage=usage,
+                payload={"coverage": _coverage_dict(coverage), "retrieval_plan": retrieval_plan},
                 changes=novelty_changes)
 
         evidence_items = self.assess_sources(task, context, runtime, usage, evidence_items)
@@ -539,10 +537,10 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         """Recheck the cited record itself instead of retrieving the same bad cache."""
         from src.agents.citation_repair import metadata_repair
         metadata_only = metadata_repair(task.hints)
-        if metadata_only and task.source_policy not in {'both', 'autonomous'}:
+        if metadata_only and _source_policy(task, context) not in {'both', 'autonomous'}:
             return self.partial(task, '当前资料策略不允许在线书目核查',
                                 unresolved=['保留已有资料；未执行外部元数据请求'], usage=usage)
-        if (task.source_policy not in {'both', 'autonomous'}
+        if (_source_policy(task, context) not in {'both', 'autonomous'}
                 or task.hints.get('root_cause_kind') != 'citation'
                 or task.hints.get('repair_action') not in {'verify_source', '', None}
                 or not (metadata_only or re.search(r'作者|署名|元数据|书目', task.objective))):
@@ -621,13 +619,13 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         assessed = 0
         calls = 0
         for index, row in enumerate(ordered):
-            if source_text_issues(row) or not row.get("excerpt") or index >= 12 or calls >= 16 or task.budget.exceeded_by(usage):
+            if row.get("_semantic_rejected") or source_text_issues(row) or not row.get("excerpt") or index >= 12 or calls >= 16 or task.budget.exceeded_by(usage, include_tools=False):
                 result.append(row)
                 continue
             chosen = None
             chosen_claim = None
             for claim in targets:
-                if calls >= 16 or task.budget.exceeded_by(usage) or not runtime.llm_available(stage):
+                if calls >= 16 or task.budget.exceeded_by(usage, include_tools=False) or not runtime.llm_available(stage):
                     break
                 raw = {key: value for key, value in row.items()
                        if key in SourceEvidence.model_fields}
@@ -687,32 +685,44 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             parsed_policy = SourcePolicy(policy)
         except ValueError:
             parsed_policy = SourcePolicy.user_kb
+        source_sets = authorized_source_sets(task, context)
+        if context.grant is not None and not context.grant.allows_read("tools:search"):
+            parsed_policy = SourcePolicy.user_kb
+        if context.grant is not None and parsed_policy == SourcePolicy.user_kb:
+            topic = next(iter(source_sets), "")
         service = KnowledgeService(topic, create_if_missing=False) if topic else None
         usable = bool(service and service.usable)
-        if not usable and parsed_policy == SourcePolicy.user_kb:
+        additional_topics = [source for source in source_sets if source != topic]
+        if not usable and not additional_topics and parsed_policy == SourcePolicy.user_kb:
             if service is not None and service.store is not None:
                 service.store.close()
             return None
 
         claim = Claim(statement=query or task.objective, study=_study_from(context))
         try:
+            usage = usage if usage is not None else UsageRecord()
             def observed_or_search(query_text: str, limit: int) -> list[dict]:
                 if search_cache and query_text in search_cache:
                     papers = search_cache[query_text]
                 else:
+                    if task.budget.tool_calls_exhausted(usage):
+                        raise bridge.SearchBudgetExhausted
                     default = bridge._default_search_fn()
                     if default is None:
                         raise RuntimeError("外部检索能力不可用")
+                    usage.tool_calls += 1
                     papers = default(query_text, min(max(limit, 12), 30))
-                return self.select_related(papers, query_text, task, context, runtime, usage or UsageRecord())
+                return self.select_related(papers, query_text, task, context, runtime, usage)
 
             items, coverage = bridge.gather_sources(
                 service if usable else None, None, topic=topic, policy=parsed_policy,
                 external_topic=(conversation_topic(task.session_id)
                                 if task.session_id and parsed_policy in (SourcePolicy.autonomous, SourcePolicy.both)
                                 else ""),
-                claim=claim, k=self.per_query, max_queries=self.max_queries,
-                per_query=self.per_query, extra_queries=selected_queries,
+                claim=claim, k=self.per_query,
+                max_queries=(1 if task.hints.get("root_cause_kind") == "citation"
+                             and task.hints.get("query") else self.max_queries),
+                per_query=self.per_query, extra_queries=selected_queries, additional_topics=additional_topics,
                 search_fn=observed_or_search)
         except Exception as e:  # noqa: BLE001 - 检索失败如实上报, 不静默成功
             runtime.emit("evidence_retrieval_failed",
@@ -739,8 +749,10 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         import json
         rows = [{k: v for k, v in paper.items() if k != "_relevance_verified"}
                 for paper in papers if isinstance(paper, dict)]
-        if not rows or not runtime.llm_available("evidence") or task.budget.exceeded_by(usage):
-            return rows
+        errors = [row for row in rows if row.get("error")]
+        rows = [row for row in rows if not row.get("error")]
+        if not rows or not runtime.llm_available("evidence") or task.budget.exceeded_by(usage, include_tools=False):
+            return rows + errors
         from langchain_core.messages import HumanMessage, SystemMessage
         try:
             response = runtime.llm(task, usage, stage="evidence").invoke([
@@ -772,10 +784,10 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                 runtime.emit("retrieval_selection", {"task_id": task.task_id, "query": query,
                                                     "candidates": len(rows), "selected": len(picked)})
                 return picked + [{**row, "_semantic_rejected": True} for i, row in enumerate(rows)
-                                 if i not in selected_indices]
+                                 if i not in selected_indices] + errors
         except Exception as exc:
             runtime.emit("retrieval_selection_failed", {"task_id": task.task_id, "reason": str(exc)})
-        return rows
+        return rows + errors
 
     # ---- 需求 ----
     @staticmethod
@@ -839,10 +851,8 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             try:
                 record, scope = assess_novelty_for(
                     claim, service=service, evidence=evidence,
-                    evidence_scope=[str(s.get("source_set_id", ""))
-                                    for s in context.sources
-                                    if s.get("source_set_id")],
-                    source_policy=task.source_policy or "user_kb")
+                    evidence_scope=authorized_source_sets(task, context),
+                    source_policy=task.source_policy or "user_kb", allow_external_lookup=False)
             except Exception:  # noqa: BLE001 - 对照失败不得吞掉检索成果
                 continue
             # **确定性 id 必须写进记录本身**, 不只是存储键: 否则对象库里的键是
@@ -1008,6 +1018,7 @@ def _evidence_row(item: Any) -> dict[str, Any]:
         "source_material_fingerprint": getattr(item, "source_material_fingerprint", ""),
         "content_quality": getattr(item, "content_quality", "unknown"),
         "content_quality_notes": list(getattr(item, "content_quality_notes", []) or []),
+        "unreadable_text_hash": getattr(item, "unreadable_text_hash", ""),
         "relation": relation if isinstance(relation, str) else "insufficient",
         "claim_id": getattr(item, "claim_id", ""),
         "support": relation,
@@ -1029,6 +1040,8 @@ def _evidence_row(item: Any) -> dict[str, Any]:
         "venue": getattr(item, "venue", ""), "doi": getattr(item, "doi", ""),
         "url": getattr(item, "url", ""), "retrieved_at": getattr(item, "retrieved_at", ""),
         "file_hash": getattr(item, "file_hash", ""),
+        "chunk_id": getattr(item, "chunk_id", ""),
+        "original_record_hash": getattr(item, "original_record_hash", ""),
         "content_level": getattr(item, "content_level", "unknown"),
         "source_set_id": getattr(item, "source_set_id", ""),
         "retrieval_queries": list(getattr(item, "retrieval_queries", []) or []),
@@ -1042,6 +1055,7 @@ def _coverage_dict(coverage: Any) -> dict[str, Any]:
         "policy": str(getattr(getattr(coverage, "policy", None), "value", "") or ""),
         "executed": bool(getattr(coverage, "executed", False)),
         "queries": list(getattr(coverage, "queries", []) or []),
+        "engines": list(getattr(coverage, "engines", []) or []),
         "library_searches": list(getattr(coverage, "library_searches", []) or []),
         "hits": int(getattr(coverage, "hits", 0) or 0),
         "ingested": int(getattr(coverage, "ingested", 0) or 0),
@@ -1065,22 +1079,19 @@ def _parse_claim(row: dict[str, Any]):
         return None
 
 
+def _source_policy(task: AgentTask, context: ContextPack) -> str:
+    if context.grant is not None and not context.grant.allows_read("tools:search"):
+        return "user_kb"
+    return task.source_policy or "user_kb"
+
+
 def _topic_of(task: AgentTask, context: ContextPack,
               retrieval_plan: dict[str, Any] | None = None) -> str:
-    if task.session_id and task.source_policy == "autonomous":
-        from src.utils.conversation_layout import conversation_topic
-        return conversation_topic(task.session_id)
-    if task.source_set_ids:
-        return str(task.source_set_ids[0])
-    for row in context.sources:
-        candidate = str(row.get("source_set_id", "") or "")
-        if candidate:
-            return candidate
-    # In a web conversation, autonomous retrieval writes to this conversation's
-    # library.  With no selected user library, local reads must use the same ID.
-    if task.session_id and task.source_policy == "both":
-        from src.utils.conversation_layout import conversation_topic
-        return conversation_topic(task.session_id)
+    source_sets = authorized_source_sets(task, context)
+    if source_sets:
+        return source_sets[0]
+    if _source_policy(task, context) == "user_kb":
+        return ""
     # Unbound autonomous studies in the same recognised field share one KB.
     # Unknown fields stay project-scoped rather than risking cross-field pollution.
     from src.rag.relevance_filter import resolve_domain

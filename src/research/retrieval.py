@@ -17,21 +17,15 @@ def search_prior_work(
     limit: int = 5,
 ) -> list[NoveltyComparisonRow]:
     if search_fn is None:
-        try:
-            from src.tools.search_tools import search_all_sources
+        from src.tools.search_tools import search_all_sources
 
-            search_fn = search_all_sources
-        except Exception:  # noqa: BLE001
-            return []
+        search_fn = getattr(search_all_sources, "func", search_all_sources)
     query = claim.statement
     if claim.lhs and claim.rhs:
         query = f"{claim.lhs} {claim.relation.value} {claim.rhs}"
-    try:
-        results = search_fn(query, limit)
-    except Exception:  # noqa: BLE001
-        return []
+    results = search_fn(query, limit) or []
     rows: list[NoveltyComparisonRow] = []
-    for paper in (results or [])[:limit]:
+    for paper in [row for row in results if row.get("title") and not row.get("error")][:limit]:
         rows.append(NoveltyComparisonRow(
             result=paper.get("title", ""),
             premises=paper.get("abstract", "")[:200],

@@ -11,6 +11,7 @@ from typing import Any
 from src.agents.base import (
     AgentBase,
     as_list_of_str,
+    authorized_source_sets,
     clip,
     extract_json,
     record_artifact,
@@ -170,7 +171,8 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                                     usage=usage, payload={"revision_of": packet.revision_of})
         elif runtime.llm_available("writing"):
             try:
-                manuscript, parse_note = self._draft_with_llm(task, runtime, usage, packet)
+                manuscript, parse_note = self._draft_with_llm(
+                    task, runtime, usage, packet, authorized_source_sets(task, context))
             except DraftInterrupted as error:
                 return self.partial(task, "写作中断，已保存完成章节，等待续写",
                     usage=usage, unresolved=[str(error)],
@@ -453,8 +455,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                         for ref in issue.get('affected_refs') or [] if isinstance(ref, dict)}
         priority_ids.update(ref.id for block in targets for kind, ref in zip(block.ref_kinds, block.refs) if kind == 'source')
         sources = rank_sources(packet.sources, limit=12, priority_ids=priority_ids)
-        source_ids = {str(s.get("source_id") or s.get("id")) for s in sources
-                      if research_citation_eligible(s)}
+        source_ids = _source_versions(s for s in sources if research_citation_eligible(s))
         material = _section_material(packet, "revision", sources)
         current_claims = {c["id"]: int(c.get("version") or 1) for c in packet.claims if c.get("id")}
         reviewed_claims = {}
@@ -544,7 +545,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
     # ---- LLM 起草 ----
     def _draft_with_llm(self, task: AgentTask, runtime: AgentRuntime,
                                    usage: UsageRecord,
-                                   packet: WritingPacket) -> tuple[Manuscript | None, str]:
+                                   packet: WritingPacket, source_set_ids=()) -> tuple[Manuscript | None, str]:
         """Plan, write bounded sections, then abstract the actual paper."""
         import json
 
@@ -553,7 +554,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         llm = runtime.llm(task, usage, stage="writing")
         baseline = build_paper_outline(packet)
         sources = _enrich_registered_sources(rank_sources(
-            packet.sources, priority_ids=linked_source_ids(packet)))
+            packet.sources, priority_ids=linked_source_ids(packet)), source_set_ids)
         persistent = getattr(runtime, "writing_checkpoint_service", None)
         checkpoints = (persistent(problem_id=task.problem_id, run_id=task.run_id)
                        if persistent else WritingCheckpointService())
@@ -834,7 +835,8 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                                   ObjectRef(id=claim_id,
                                             version=int(claim.get("version", 1) or 1)))
                 for ref_id in as_list_of_str(claim.get("support_refs")):
-                    block.add_ref(RefKind.source.value, ObjectRef(id=ref_id))
+                    block.add_ref(RefKind.source.value, ObjectRef(id=ref_id,
+                                  version=packet.input_versions.get(ref_id, 1)))
                 reasoning = as_list_of_str(claim.get("reasoning"))
                 result_section.blocks.append(block)
                 if reasoning:
@@ -870,7 +872,8 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                         source_id = str(source.get("source_id") or source.get("id") or "")
                         if source_id and any(_theorem_matches_source(name, _source_text(source))
                                              for name in theorem_names if name):
-                            proof.add_ref(RefKind.source.value, ObjectRef(id=source_id))
+                            proof.add_ref(RefKind.source.value,
+                                          ObjectRef(id=source_id, version=int(source.get("version") or 1)))
                     if record.get("id"):
                         proof.add_ref(RefKind.verification.value,
                                       ObjectRef(id=str(record["id"]),
@@ -929,12 +932,10 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 for assumption in assumptions:
                     if isinstance(assumption, dict):
                         source_ids.update(as_list_of_str(assumption.get("source_ids")))
-                available_sources = {
-                    str(row.get("source_id") or row.get("id") or "")
-                    for row in packet.sources
-                }
-                for source_id in sorted(source_ids & available_sources):
-                    block.add_ref(RefKind.source.value, ObjectRef(id=source_id))
+                available_sources = _source_versions(packet.sources)
+                for source_id in sorted(source_ids & available_sources.keys()):
+                    block.add_ref(RefKind.source.value,
+                                  ObjectRef(id=source_id, version=available_sources[source_id]))
             manuscript.sections.append(model_section)
 
         if packet.validations:
@@ -1229,26 +1230,38 @@ def _prior_section_brief(section: dict[str, Any]) -> str:
     return "\n".join(paragraphs[:10])[:8500]
 
 
-def _enrich_registered_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Read bounded local context for registered full-text sources once per draft."""
-    from src.agents.tools import _read_source
+def _enrich_registered_sources(sources: list[dict[str, Any]], source_set_ids) -> list[dict[str, Any]]:
+    """Keep the registered quote and fetch its context from an authorized library."""
+    from src.kb.service import KnowledgeService, SourceRef
+    from src.kb.text_quality import text_quality_issues
 
-    enriched = [dict(row) for row in sources]
-    for row in enriched[:4]:
+    enriched = [{k: v for k, v in row.items() if k != "_writer_context"} for row in sources]
+    reads = 0
+    for row in enriched:
         topic = str(row.get("source_set_id") or "")
         source_id = str(row.get("source_id") or row.get("id") or "")
-        if not topic or not source_id or str(row.get("content_level") or "").lower() not in {
-                "full", "fulltext", "full_text"}:
+        excerpt = str(row.get("excerpt") or "")
+        chunk_id = str(row.get("chunk_id") or "")
+        if (topic not in source_set_ids or not source_id or not (chunk_id or excerpt)
+                or str(row.get("content_level") or "").lower() not in {"full", "fulltext", "full_text"}):
             continue
+        if reads == 4:
+            break
+        reads += 1
         try:
-            row["_writer_excerpt"] = clip(
-                _read_source(source_id, topic=topic, context_chars=1800), 2000)
+            service = KnowledgeService(topic, create_if_missing=False)
+            try:
+                ref = SourceRef(source_id=source_id, chunk_id=chunk_id, excerpt=excerpt, topic=topic)
+                passage = service.read(ref, context_chars=1800)
+            finally:
+                if service.store is not None:
+                    service.store.close()
         except Exception:  # noqa: BLE001 - 已登记摘录仍可用
             continue
-    from src.kb.text_quality import text_quality_issues
-    for row in enriched:
-        if text_quality_issues(row.get("_writer_excerpt") or ""):
-            row.pop("_writer_excerpt", None)
+        text, locator = passage.get("text"), passage.get("locator")
+        if (text and locator and not passage.get("failure") and not text_quality_issues(text)
+                and (not excerpt or "".join(excerpt.split()) in "".join(text.split()))):
+            row["_writer_context"] = {"text": text, "locator": locator}
     return enriched
 
 
@@ -1261,7 +1274,7 @@ def _section_material(packet: WritingPacket, role: str,
     source_rows = []
     for row in sources[:take]:
         source_id = str(row.get("source_id") or row.get("id") or "")
-        excerpt = clip(str(row.get("_writer_excerpt") or row.get("excerpt") or ""), 2000)
+        excerpt = clip(str(row.get("excerpt") or ""), 2000)
         source_rows.append({
             "ref_id": source_id, "title": row.get("title"),
             "authors": row.get("authors"), "year": row.get("year"),
@@ -1274,8 +1287,9 @@ def _section_material(packet: WritingPacket, role: str,
             "citation_boundary": "关系评价只针对对应 claim_id/scope；引用当前句须由摘录直接支持，背景或类比不等于经验效应",
             "publication_status": row.get("publication_status"),
             "publication_verified_by": row.get("publication_verified_by"),
-            "locator": row.get("locator"), "relevance": row.get("relevance_reason"),
+            "locator": row.get("locator") or row.get("location"), "relevance": row.get("relevance_reason"),
             "excerpt": excerpt,
+            **({"surrounding_passage": row["_writer_context"]} if row.get("_writer_context") else {}),
         })
     pieces = []
     if role in {"result", "conclusion", "revision"}:
@@ -1608,6 +1622,11 @@ def _keywords_of(packet: WritingPacket) -> list[str]:
     return [topic] if topic else []
 
 
+def _source_versions(sources):
+    return {str(row.get("source_id") or row["id"]): int(row.get("version") or 1)
+            for row in sources if row.get("source_id") or row.get("id")}
+
+
 def _manuscript_from_payload(payload: dict[str, Any],
                              packet: WritingPacket) -> Manuscript | None:
     sections_payload = payload.get("sections")
@@ -1619,6 +1638,7 @@ def _manuscript_from_payload(payload: dict[str, Any],
                             research_questions=list(packet.research_questions),
                             snapshot_id=packet.snapshot_id,
                             input_versions=dict(packet.input_versions))
+    source_versions = _source_versions(packet.sources)
     ref_kinds = {
         **{str(row.get("id", "")): RefKind.claim.value
            for row in packet.claims if row.get("id")},
@@ -1670,7 +1690,8 @@ def _manuscript_from_payload(payload: dict[str, Any],
                         "blocking": False,
                     })
                     continue
-                version = claim_versions.get(ref_id, packet.input_versions.get(ref_id, 1))
+                version = (source_versions[ref_id] if kind == RefKind.source.value
+                           else claim_versions.get(ref_id, packet.input_versions.get(ref_id, 1)))
                 block.add_ref(kind, ObjectRef(id=ref_id, version=version))
             section.blocks.append(block)
         if section.blocks:
@@ -1777,7 +1798,7 @@ def revision_section_targets(manuscript: Manuscript, issues: list[dict[str, Any]
 
 
 def apply_block_patch(manuscript: Manuscript, patches: Any, allowed: set[str], *,
-                      source_ids: set[str] | None = None, claim_versions=None,
+                      source_ids: dict[str, int] | set[str] | None = None, claim_versions=None,
                       verifications=(), review_issues=()) -> Manuscript:
     if not isinstance(patches, list) or not patches:
         raise ValueError("修订须包含已定位正文块列表")
@@ -1821,11 +1842,15 @@ def apply_block_patch(manuscript: Manuscript, patches: Any, allowed: set[str], *
         block = blocks[block_id]
         before = block.to_dict()
         if "source_ids" in patch:
+            versions = (source_ids if isinstance(source_ids, dict) else
+                        {ref.id: ref.version for kind, ref in zip(block.ref_kinds, block.refs) if kind == "source"})
             kept = [(kind, ref) for kind, ref in zip(block.ref_kinds, block.refs) if kind != "source"]
             block.ref_kinds = [kind for kind, _ in kept]
             block.refs = [ref for _, ref in kept]
             for source_id in dict.fromkeys(requested):
-                block.add_ref("source", ObjectRef(id=source_id))
+                version = versions.get(source_id, 1)
+                block.add_ref("source", ObjectRef(id=source_id, version=version))
+                block.input_versions[source_id] = version
         for field in ("text", "math", "heading", "data"):
             if field in patch:
                 setattr(block, field, patch[field])
@@ -1943,8 +1968,8 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
         revision_of=str(prior.get("manuscript_id") or prior.get("id") or ""),
         unresolved=[u for u in unresolved if u],
         snapshot_id=str(brief.get("snapshot_id") or ""),
-        input_versions={str(row.get("id", "")): int(row.get("version", 1) or 1)
-                        for row in [*claims, *models] if row.get("id")},
+        input_versions={**_source_versions(evidence), **{
+            str(row["id"]): int(row.get("version") or 1) for row in [*claims, *models] if row.get("id")}},
     )
 
 
