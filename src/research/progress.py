@@ -132,6 +132,25 @@ def write_run_progress(store: Any, *, project_id: str, problem_id: str,
         if result.payload.get("semantic_reviewed"):
             _atomic_text(root / "review-report.json",
                          json.dumps(dict(result.payload), ensure_ascii=False, indent=2))
+    if task.agent == "writing" and result.payload.get("checkpoint_progress"):
+        progress = dict(result.payload["checkpoint_progress"])
+        progress["state"] = "incomplete"
+        _atomic_text(root / "writing-progress.json", json.dumps(progress, ensure_ascii=False, indent=2))
+        from src.publication.writing_checkpoints import WritingCheckpointService
+        draft = WritingCheckpointService(store, problem_id=problem_id, run_id=run_id).load(progress["signature"])
+        if draft:
+            _atomic_text(root / "writing-sections.json", json.dumps({
+                "note": "可续写的章节检查点，尚非最终论文或通过审阅的成果", **draft}, ensure_ascii=False, indent=2))
+    elif task.agent == "writing" and result.payload.get("manuscript"):
+        from src.publication.manuscript_state import manuscript_identity
+        draft = result.payload["manuscript"]
+        sections = [s for s in draft.get("sections") or [] if s.get("role") != "references"]
+        _atomic_text(root / "writing-progress.json", json.dumps({
+            "state": "completed", "completed": len(sections), "total": len(sections),
+            "metadata_completed": True, "document_kind": draft.get("document_kind", "paper"),
+            "manuscript": manuscript_identity(draft), "semantic_reviewed": False}, ensure_ascii=False, indent=2))
+        _atomic_text(root / "writing-sections.json", json.dumps({
+            "note": "稿件已组装，权威正文见 manuscript.json；尚需独立审阅", "sections": sections}, ensure_ascii=False, indent=2))
     if (root / "review-report.json").is_file():
         try:
             report["review"] = json.loads((root / "review-report.json").read_text("utf-8"))

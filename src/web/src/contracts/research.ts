@@ -70,6 +70,7 @@ export interface EvidenceRow {
   locator: string;
   page?: number;
   support: string;
+  support_scope?: 'claim' | 'mechanism_link' | 'parameter_assumption';
   excerpt: string;
   /** P1-4: 含视觉异常片段的来源标"需核对", 不作为强证据。 */
   notes?: string;

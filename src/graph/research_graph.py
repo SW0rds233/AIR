@@ -22,6 +22,7 @@ from src.agents.protocol import (
 from src.agents.registry import describe_team
 from src.agents.citation_repair import metadata_repair
 from src.utils.network_budget import EVIDENCE_MODEL_LIMIT
+from src.agents.task_budget import task_budget_for
 from src.agents.runtime import AgentRuntime, CancelToken, InProcessExecutor
 from src.agents.supervisor import (
     DecisionKind,
@@ -107,9 +108,13 @@ def _review_recovery(state, task_order, manuscript):
     writer, last, _ = _review_positions(state.results, task_order)
     if last < 0 or state.results[task_order[last]].payload.get("semantic_reviewed"):
         return None, ""
+    latest = state.results[task_order[last]].payload
+    if latest.get("recovery_blocked"):
+        return None, str(latest.get("recovery_required") or "审阅服务不可用，需要外部恢复后继续")
     from src.publication.manuscript_state import manuscript_identity
     identity = manuscript_identity(manuscript)
-    failed = [state.results[tid] for index, tid in enumerate(task_order) if tid in state.results
+    last_positions = {tid: index for index, tid in enumerate(task_order)}
+    failed = [state.results[tid] for tid, index in last_positions.items() if tid in state.results
               and state.results[tid].agent == "review" and not state.results[tid].pending_resume
               and not state.results[tid].payload.get("semantic_reviewed")
               and (state.results[tid].payload.get("reviewed_manuscript", {}).get("content_hash") == identity["content_hash"]
@@ -325,6 +330,11 @@ class TeamRun:
         self.session_id = session_id
         self.request = request
         self.cancel = cancel or CancelToken()
+        self._elapsed_base = 0.0
+        self._clock_started = None
+        if run_budget is None and (runtime is None or runtime.run_budget is None):
+            from src.agents.task_budget import run_budget_from_env
+            run_budget = run_budget_from_env()
         self.runtime = runtime or AgentRuntime(sink=sink, cancel=self.cancel,
                                                llm_factory=llm_factory,
                                                run_budget=run_budget)
@@ -385,9 +395,35 @@ class TeamRun:
         model = self.runtime._resolve_llm("supervisor")
         if model is None:
             return None
-        from src.bootstrap import metered_llm
+        self._supervisor_task = AgentTask(agent="supervisor", objective="规划研究问题与依赖",
+                                         budget=task_budget_for("supervisor"))
+        remaining = self.runtime.run_budget
+        if remaining and remaining.total.max_seconds:
+            self._supervisor_task.budget.max_wall_seconds = min(
+                self._supervisor_task.budget.max_wall_seconds, remaining.total.max_seconds)
+        try:
+            self.runtime.reserve_budget(self._supervisor_task)
+        except ValueError as error:
+            self.runtime.emit("task_budget_blocked", {"agent": "supervisor", "reason": str(error)})
+            return None
+        return self.runtime.llm(self._supervisor_task, self._supervisor_usage, stage="supervisor")
 
-        return metered_llm(model, self._supervisor_usage)
+    def _elapsed_seconds(self) -> float:
+        started = getattr(self, "_clock_started", None)
+        return getattr(self, "_elapsed_base", 0.) + (time.monotonic() - started if started is not None else 0.)
+
+    def _start_clock(self) -> None:
+        if getattr(self, "_clock_started", None) is None:
+            self._clock_started = time.monotonic()
+
+    def _budget_exhausted(self) -> str:
+        budget = getattr(getattr(self, "runtime", None), "run_budget", None)
+        if budget is None:
+            return ""
+        reasons = budget.exhausted_reasons()
+        if budget.total.max_seconds and self._elapsed_seconds() >= budget.total.max_seconds:
+            reasons.append("max_seconds")
+        return "运行总预算已耗尽: " + ", ".join(reasons) if reasons else ""
 
     def close(self) -> None:
         if self._owns_task_store:
@@ -484,13 +520,20 @@ class TeamRun:
         并且要在 interrupt/续跑时**不重复生成计划**(重复生成会换掉任务身份,
         依赖边与幂等键都会失效 —— 这正是 M1 修过的缺陷)。
         """
+        self._start_clock()
         if self.loop.brief is not None and self.loop.plan is not None:
             return self.loop.brief
-        brief = self.supervisor.brief(
-            self.request, project_id=self.project_id, problem_id=self.problem_id,
-            attachments=self.attachments, attachment_text=self.attachment_text,
-            source_set_ids=self.source_set_ids, source_policy=self.source_policy,
-            autonomous_retrieval=self.autonomous_retrieval)
+        try:
+            brief = self.supervisor.brief(
+                self.request, project_id=self.project_id, problem_id=self.problem_id,
+                attachments=self.attachments, attachment_text=self.attachment_text,
+                source_set_ids=self.source_set_ids, source_policy=self.source_policy,
+                autonomous_retrieval=self.autonomous_retrieval)
+        finally:
+            if self.runtime.run_budget and getattr(self, "_supervisor_task", None):
+                planning_budget = self.runtime._task_network_budgets.get(self._supervisor_task.task_id)
+                self.runtime.run_budget.settle(self._supervisor_task.task_id, self._supervisor_usage,
+                    model_attempts=planning_budget.model_attempts if planning_budget else None)
         self.loop.brief = brief
         self.outcome.brief = brief
         plan = self.supervisor.plan(brief, version=1,
@@ -542,10 +585,10 @@ class TeamRun:
     def _review_capacity_reason(self, state: TeamLoopState) -> str:
         """审阅次数用尽时的收尾理由 (空串 = 仍可送审)。
 
-        计的是**已执行的审阅任务数**(含无效审阅的恢复重试): 无条件的"再送审一次"是
-        本流程最贵的动作, 稿件没换版本时重复送审不会改变判定。
+        计的是**不同的已执行审阅任务数**(含新建的无效审阅恢复任务)。同一任务的
+        检查点续跑不占用修订后复审名额；续跑仍受恢复次数和共享预算限制。
         """
-        done = sum(1 for task_id in self.outcome.task_order
+        done = sum(1 for task_id in set(self.outcome.task_order)
                    if task_id in state.results and state.results[task_id].agent == "review")
         if done < self.max_review_rounds:
             return ""
@@ -565,6 +608,10 @@ class TeamRun:
             return False
         self.prepare()
         state = self.loop
+        budget_stop = self._budget_exhausted()
+        if budget_stop:
+            self._finish(state, budget_stop, status=TaskStatus.partial.value)
+            return False
         state.review_revisions = max(
             state.review_revisions, _review_revisions_from_history(state.plan, state.results))
         state.rounds += 1
@@ -712,7 +759,7 @@ class TeamRun:
                     self.runtime.emit("run_stopped", {"reason": state.stop_reason})
                     return False
                 if result.pending_resume:
-                    if self._recover_network_task(task,result,state):
+                    if self._recover_checkpoint_task(task, result, state) or self._recover_network_task(task,result,state):
                         return True
                     if self.cancel.cancelled:
                         self._finish(state,self.cancel.reason or '用户停止',status='stopped')
@@ -723,9 +770,13 @@ class TeamRun:
                                  status=TaskStatus.partial.value)
                     return False
                 if task.agent == "review" and result.payload.get("recovery_required"):
-                    self._finish(state, str(result.payload["recovery_required"]),
-                                 status=TaskStatus.partial.value)
-                    return False
+                    if result.payload.get("recovery_blocked"):
+                        self._finish(state, str(result.payload["recovery_required"]),
+                                     status=TaskStatus.partial.value)
+                        return False
+                    # The next decision applies the existing two-attempt review
+                    # limit; finishing here made that recovery path unreachable.
+                    break
                 if task.agent == "evidence":
                     self._recheck_evidence(task, result, state)
             # 只有依据对象的版本变化，才允许重试失败任务。
@@ -792,6 +843,8 @@ class TeamRun:
     def _finish(self, state: TeamLoopState, stop_reason: str,
                 status: str = "") -> None:
         """收尾: 落定状态、未决报告与用量, 并发出 `run_finished`。"""
+        self._elapsed_base = self._elapsed_seconds()
+        self._clock_started = None
         if status:
             self.outcome.status = status
         if not stop_reason:
@@ -836,7 +889,7 @@ class TeamRun:
         """用交付门槛复核"主控说可以交付"这件事 (失败即降级, 并给出理由)。"""
         from src.research.delivery import apply_review_gate, assess_delivery, delivery_stop_reason
         from src.research.snapshot import manuscript_markdown
-        from src.publication.research_coverage import research_questions_from_brief
+        from src.research.questions import research_questions_from_brief
 
         store = self.task_store.store
         try:
@@ -934,6 +987,15 @@ class TeamRun:
             task.source_policy = self.source_policy
         if task.agent == "review":
             task.hints["review_threshold"] = self.review_threshold
+        if "max_wall_seconds" not in task.budget.model_fields_set:
+            task.budget.max_wall_seconds = task_budget_for(task.agent).max_wall_seconds
+        run_budget = getattr(getattr(self, "runtime", None), "run_budget", None)
+        if run_budget and run_budget.total.max_seconds:
+            remaining_seconds = run_budget.total.max_seconds - self._elapsed_seconds()
+            if remaining_seconds <= 0:
+                return AgentResult(task_id=task.task_id, agent=task.agent, outcome=TaskOutcome.blocked,
+                                   failure_reason="运行总墙钟预算已耗尽", payload={"budget_exhausted": True})
+            task.budget.max_wall_seconds = min(task.budget.max_wall_seconds, remaining_seconds)
         context = self._build_context(task, results)
         network = self._network_state()
         if task.agent == "evidence" and network is not None:
@@ -1201,6 +1263,9 @@ class TeamRun:
             "max_review_revisions": self.max_review_revisions,
             "max_review_rounds": self.max_review_rounds,
             "review_threshold": self.review_threshold,
+            "run_budget": self.runtime.run_budget.to_dict() if self.runtime.run_budget else None,
+            "elapsed_seconds": round(self._elapsed_seconds(), 3),
+            "supervisor_usage": self._supervisor_usage.to_dict(),
             "rounds": state.rounds,
             "review_revisions": state.review_revisions,
             "network_recoveries": state.network_recoveries,
@@ -1363,6 +1428,41 @@ class TeamRun:
                          status=TaskStatus.partial.value)
         return self.outcome
 
+    def _recover_checkpoint_task(self, task, result, state) -> bool:
+        """Continue saved publication work, bounded by progress and real run limits."""
+        if (task.agent not in {"writing", "review"} or self.cancel.cancelled
+                or state.rounds >= self.max_rounds or self._budget_exhausted()
+                or result.payload.get("deferred_kind") == "budget"):
+            return False
+        progress = result.payload.get("checkpoint_progress") or result.payload.get("review_coverage") or {}
+        signature = str(progress.get("signature") or "")
+        try:
+            completed, total = int(progress.get("completed", -1)), int(progress.get("total", 0))
+        except (TypeError, ValueError):
+            return False
+        if not signature or completed < 0 or total < 1:
+            return False
+        row = next((row for row in state.plan.tasks if row.get("task_id") == task.task_id), None)
+        if row is None:
+            return False
+        previous = (row.get("hints") or {}).get("checkpoint_resume") or {}
+        attempts = int(previous.get("attempts", 0)) + 1
+        advanced = previous.get("signature") != signature or completed > int(previous.get("completed", -1))
+        stalled = 0 if advanced else int(previous.get("stalled", 0)) + 1
+        if attempts > total + 2 or stalled >= 2:
+            result.payload["deferred_reason"] = "分段任务续跑未取得新进展，保留检查点与未完成原因，停止重复调用"
+            self.runtime.emit("checkpoint_resume_stalled", {"task_id": task.task_id, "completed": completed,
+                                                          "total": total, "attempts": attempts})
+            return False
+        row["hints"] = {**(row.get("hints") or {}), "checkpoint_resume": {
+            "signature": signature, "completed": completed, "attempts": attempts, "stalled": stalled}}
+        row["attempt"] = int(row.get("attempt", 1)) + 1
+        state.pending_retries.add(assignment_key(state.brief, task.agent, task.objective))
+        self.save_state()
+        self.runtime.emit("checkpoint_task_retry_scheduled", {"task_id": task.task_id, "agent": task.agent,
+            "completed": completed, "total": total, "attempt": row["attempt"]})
+        return True
+
     def _recover_network_task(self, task, result, state) -> bool:
         """Reopen the same task once per interruption kind within the run budget."""
         kind = result.payload.get("deferred_kind")
@@ -1463,6 +1563,12 @@ class TeamRun:
         if restored is None:
             return False
         self.loop = restored
+        self._elapsed_base = max(0., float(payload.get("elapsed_seconds") or 0.))
+        self._clock_started = None
+        if isinstance(payload.get("run_budget"), dict):
+            self.runtime.run_budget = RunBudget.model_validate(payload["run_budget"])
+        if isinstance(payload.get("supervisor_usage"), dict):
+            self._supervisor_usage = UsageRecord.model_validate(payload["supervisor_usage"])
         self.max_review_revisions = int(payload.get(
             "max_review_revisions", self.max_review_revisions))
         self.review_threshold = int(payload.get("review_threshold", self.review_threshold))

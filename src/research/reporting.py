@@ -117,6 +117,7 @@ def evidence_payload(evidence) -> list[dict]:
             "id": e.id, "title": e.title, "source_id": e.source_id,
             "locator": e.location, "page": e.page,
             "support": e.support.value, "support_reason": e.support_reason,
+            "support_scope": e.support_scope,
             "reviewer": e.reviewer, "source_kind": e.source_kind.value,
             "credibility": e.credibility.value,
             "existence_verified": e.existence_verified,

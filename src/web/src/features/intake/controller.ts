@@ -1,6 +1,6 @@
 /** 统一输入与附件接入控制器。 */
 
-import { byId, checked, scrollToBottom, setDisabled, setHtml, setVal, val } from '../../dom';
+import { byId, scrollToBottom, setDisabled, setHtml, setVal, val } from '../../dom';
 import {
   problemAttachmentIds, summarizeResults, validateFiles,
   type AttachmentView, type UploadKind,
@@ -85,8 +85,11 @@ export interface IntakeController {
   bindUploads(): void;
 }
 
-function splitList(s: any) {
-  return (s || '').split(/[,，、;；]+/).map((x: any) => x.trim()).filter(Boolean);
+function reviewRevisionLimit(): number | null {
+  const raw = val('maxrev', '').trim();
+  if (!raw) return null;
+  const value = Number(raw);
+  return Number.isInteger(value) ? Math.max(0, Math.min(10, value)) : null;
 }
 
 /** 唯一状态里的只读取值 (本模块不另存副本)。 */
@@ -304,14 +307,9 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     const payload: Record<string, any> = {
       request: request,
       topic: topic,
-      keywords: splitList(val('keywords')),
-      subtopics: splitList(val('subtopics')),
-      max_revisions: parseInt(val('maxrev')) || 3,
-      skip_retrieval: checked('skipret'),
+      max_review_revisions: reviewRevisionLimit(),
       project_id: pid,
       problem_id: probid,
-      max_actions: parseInt(val('maxactions')) || 40,
-      max_tool_calls: parseInt(val('maxtools')) || 60,
       // R0: 资料源绑定随请求发出; 服务端在确认研究前校验可用性
       source_set_id: (byId<HTMLSelectElement>('sourceset') && val('sourceset')) || '',
       // 附件: "补充问题说明"的附件文本由服务端并入问题陈述 (带 sha256 溯源)
@@ -418,12 +416,11 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     const payload: Record<string, any> = {
       request: request,
       topic: val('topic').trim() || request,
-      keywords: splitList(val('keywords')),
-      subtopics: splitList(val('subtopics')),
+      max_review_revisions: reviewRevisionLimit(),
       project_id: pid,
       problem_id: probid,
-      max_actions: parseInt(val('maxactions')) || 40,
-      max_tool_calls: parseInt(val('maxtools')) || 60,
+      source_policy: val('sourcepolicy', 'both') || 'both',
+      source_set_id: val('sourceset'),
       resume: true,
     };
     startSession(api, payload).then(({status, body}) => {

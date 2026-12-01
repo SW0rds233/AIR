@@ -122,7 +122,8 @@ def ref_to_evidence(service: KnowledgeService, ref: SourceRef,
         item.location = "abstract " + item.location
     from src.kb.report_metadata import recover_report_metadata
     recovered = recover_report_metadata(item.model_dump(mode='json'))
-    item = SourceEvidence.model_validate(recovered)
+    from src.kb.text_quality import quarantine_source_text
+    item = SourceEvidence.model_validate(quarantine_source_text(recovered))
     return item
 
 
@@ -249,7 +250,7 @@ def _paper_evidence(paper: dict, *, topic: str = "") -> SourceEvidence:
     from src.publication.references import BIBLIO_FIELDS
     excerpt = str(paper.get("abstract") or "")[:2000]
     source_id = stable_id("lit", _paper_key(paper))
-    return SourceEvidence(
+    item = SourceEvidence(
         id=source_id, source_id=source_id, literature_id=_paper_key(paper),
         title=str(paper.get("title") or ""), authors=str(paper.get("authors") or ""),
         year=str(paper.get("year") or ""), venue=str(paper.get("venue") or ""),
@@ -262,6 +263,8 @@ def _paper_evidence(paper: dict, *, topic: str = "") -> SourceEvidence:
         retrieved_at=utcnow(), retrieval_queries=list(paper.get("_retrieval_queries") or []),
         support_reason="外部检索候选材料，支持关系尚未判定",
         notes="未入库；只读到摘要/书目信息，不能核对完整定理条件")
+    from src.kb.text_quality import quarantine_source_text
+    return SourceEvidence.model_validate(quarantine_source_text(item.model_dump(mode="json")))
 
 
 def _harvest_external(queries: list[str], policy: SourcePolicy, coverage: RetrievalCoverage,

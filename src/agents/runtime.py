@@ -566,6 +566,10 @@ class AgentRuntime:
         return ReviewCheckpointService(store=self.research_store,
                                        problem_id=problem_id, run_id=run_id)
 
+    def writing_checkpoint_service(self, *, problem_id: str = "", run_id: str = ""):
+        from src.publication.writing_checkpoints import WritingCheckpointService
+        return WritingCheckpointService(store=self.research_store, problem_id=problem_id, run_id=run_id)
+
     def _resolve_llm(self, stage: str) -> Any:
         """解析某个角色的模型 (缓存); 工厂返回 None 或抛错都如实记为该角色无模型。"""
         key = str(stage or "")
@@ -749,6 +753,8 @@ class AgentRuntime:
                                   **diagnostics,
                                   "problems": problems + list(result.payload.get("candidate_problems") or []),
                                   "usage": result.usage.to_dict()})
+        if self.run_budget is not None and hasattr(self.run_budget, "settle"):
+            self.run_budget.settle(task.task_id, result.usage, model_attempts=result.payload.get("model_attempts"))
         return result
 
 
@@ -826,7 +832,12 @@ class InProcessExecutor:
             return AgentResult(task_id=task.task_id, agent=role,
                                outcome=TaskOutcome.cancelled,
                                failure_reason=self.runtime.cancel.reason or "运行已停止")
-        note = self.runtime.reserve_budget(task)
+        try:
+            note = self.runtime.reserve_budget(task)
+        except ValueError as error:
+            self.runtime.emit("task_budget_blocked", {"task_id": task.task_id, "reason": str(error)})
+            return AgentResult(task_id=task.task_id, agent=role, outcome=TaskOutcome.blocked,
+                               failure_reason=str(error), payload={"budget_exhausted": True})
         grant = self.runtime.issue_grant(task)
         pack = context or ContextPack(task_id=task.task_id, agent=role, grant=grant)
         if pack.grant is None:

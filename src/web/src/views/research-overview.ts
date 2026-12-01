@@ -207,8 +207,15 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
     ['受阻义务', objects.obligations_blocked, 'blocked'],
     ['证据条目', objects.evidence, ''],
     ['验证记录', objects.verifications, ''],
-    ['动作/上限', (budget.actions_used || 0) + '/' + (budget.max_actions || 0), ''],
+    [budget.kind === 'team' ? '调度轮次/上限' : '动作/上限', budget.kind === 'team'
+      ? `${budget.rounds_used ?? '未记录'}/${budget.max_rounds ?? '未记录'}`
+      : `${budget.actions_used ?? '未记录'}/${budget.max_actions ?? '未记录'}`, ''],
   ];
+  if (budget.kind === 'team') {
+    stats.push(['模型调用/尝试', budget.llm_calls_used ?? '未记录', ''],
+      [budget.usage_uncertain ? '预算占用 token（含未知上界）' : '已用 token / 上限', `${budget.tokens_used ?? '未记录'} / ${budget.max_tokens || '不限'}`, ''],
+      ['活跃耗时 / 上限（秒）', `${budget.wall_seconds == null ? '未记录' : Math.round(budget.wall_seconds)} / ${budget.max_wall_seconds || '不限'}`, '']);
+  }
   parts.push(
     '<details class="wb-disclosure" data-disclosure="research-method"><summary>研究方法与运行统计<span>模型、预算与活动记录</span></summary>' +
     renderCapabilityCard(d) +
@@ -219,7 +226,7 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
     stats.map(([k, v, cls]) =>
       '<div class="stat"><div class="k">' + k + '</div><div class="v ' + cls + '">' +
       (v === undefined || v === null ? 0 : v) + '</div></div>').join('') +
-    '</div></div></details>'
+    '</div>' + (budget.usage_note ? '<p class="wb-note">' + wbEsc(budget.usage_note) + '</p>' : '') + '</div></details>'
   );
 
   // 当前动作与缺口
@@ -319,6 +326,8 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
           (e.excerpt ? '<div class="wb-note">' + wbEsc(e.excerpt.slice(0, 160)) + '</div>' : '') + '</td>' +
         '<td class="mono">' + wbEsc(e.locator || (e.page ? 'p' + e.page : '无定位')) + '</td>' +
         '<td>' + wbEsc(supportRelationLabel(e.support)) +
+          (e.support_scope === 'mechanism_link' ? '<div class="wb-note">仅针对机制环节</div>'
+            : e.support_scope === 'parameter_assumption' ? '<div class="wb-note">仅针对参数依据</div>' : '') +
           (e.reviewer ? '<div class="wb-note">判定者: ' + wbEsc(e.reviewer) + '</div>' : '') + '</td>' +
         '<td>' + wbEsc(e.support_reason || '-') + '</td>' +
         '<td>' + wbEsc(e.credibility) +

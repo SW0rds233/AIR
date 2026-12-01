@@ -392,6 +392,10 @@ class ResearchCommitService:
         for (kind, _), link in list(writes.items()):
             if kind != "evidence_link" or link.get("relation") != "contradicts":
                 continue
+            if link.get("support_scope", "claim") != "claim":
+                # A counterexample to one empirical premise does not refute an
+                # algebraic conditional. Route its interpretation to reasoning.
+                continue
             if link.get("review_status") != "verified":
                 continue
             claim_ref, source_ref = link.get("claim_ref") or {}, link.get("source_ref") or {}

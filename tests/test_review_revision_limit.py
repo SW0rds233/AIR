@@ -49,6 +49,24 @@ def test_review_capacity_blocks_the_third_review():
     assert "保留未解决问题" in reason
 
 
+def test_review_checkpoint_resume_preserves_capacity_for_revised_manuscript():
+    run = TeamRun.__new__(TeamRun)
+    run.max_review_revisions = 1
+    run.outcome = TeamRunOutcome(run_id="r")
+    state = TeamLoopState()
+    task = AgentTask(agent="review", objective="首审的检查点续跑")
+    state.results[task.task_id] = AgentResult(
+        task_id=task.task_id, agent="review", outcome=TaskOutcome.completed)
+    run.outcome.task_order = [task.task_id, task.task_id, task.task_id]
+    assert run._review_capacity_reason(state) == ""
+
+    revision_review = AgentTask(agent="review", objective="修订后复审")
+    state.results[revision_review.task_id] = AgentResult(
+        task_id=revision_review.task_id, agent="review", outcome=TaskOutcome.completed)
+    run.outcome.task_order.append(revision_review.task_id)
+    assert "上限 2 次" in run._review_capacity_reason(state)
+
+
 def test_resume_rebuilds_revision_count_from_task_history():
     brief = ResearchBrief(project_id="p", problem_id="q", main_question="研究问题")
     plan = TeamPlan(brief_id=brief.brief_id)

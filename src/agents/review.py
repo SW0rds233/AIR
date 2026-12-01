@@ -227,6 +227,7 @@ class ReviewAgent(AgentBase):
         content = plan_content_batches(_review_view(context), max_chars=limit)
         responses, completed, reused, failed, errors = [], [], [], [], []
         recovery_reason = ""
+        recovery_blocked = False
         pending = list(content)
         followups_built = False
         planned = [batch.key for batch in content]
@@ -267,6 +268,7 @@ class ReviewAgent(AgentBase):
                         or result.payload.get("grounding_conflicts") or problems):
                     errors.extend(list(result.unresolved) + problems or ["批次语义核查未完成"])
                     recovery_reason = str(result.payload.get("recovery_required") or "")
+                    recovery_blocked = bool(result.payload.get("recovery_blocked"))
                     failed.append(batch.key)
                     break
                 # Historical closure belongs exclusively to the dedicated history pass.
@@ -303,7 +305,8 @@ class ReviewAgent(AgentBase):
             result.followup_needs = [need for need in result.followup_needs if need.kind == NeedKind.review]
             if recovery_reason:
                 result.payload["recovery_required"] = recovery_reason
-                if "配额" in recovery_reason:
+                if recovery_blocked:
+                    result.payload.update(recovery_blocked=True, pending_resume=False)
                     result.followup_needs = []
         return result
 
@@ -481,8 +484,17 @@ class ReviewAgent(AgentBase):
             parse_note, flags=re.IGNORECASE))
         if quota_exhausted:
             judgement["recovery_required"] = "审阅服务配额耗尽，请补充配额或切换审阅模型后继续"
+            judgement["recovery_blocked"] = True
+        if _coverage is not None and _coverage.get("status") != "complete" and not quota_exhausted:
+            judgement.update(pending_resume=True, deferred_kind="checkpoint",
+                             deferred_reason="分批审阅尚未覆盖全文，保留检查点继续",
+                             checkpoint_progress={key: _coverage.get(key) for key in ("signature", "completed", "total")})
 
         changes = _issue_updates(issues, context, task, checks, semantic_reviewed, judgement["reviewed_manuscript"])
+        if judgement.get("pending_resume"):
+            # Publishing partial issues changes the next review's material hash
+            # and invalidates the very checkpoints being resumed.
+            changes = []
         if judgement["accepted"] and not _batch:
             unaccounted = [change.payload["issue_id"] for change in changes
                            if change.payload.get("severity") in {"blocking", "major"}

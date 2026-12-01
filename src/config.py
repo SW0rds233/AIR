@@ -219,8 +219,6 @@ SEMANTIC_SCHOLAR_MAX_RESULTS = int(os.getenv("SEMANTIC_SCHOLAR_MAX_RESULTS", "50
 # 既压缩审阅-修订耗时, 又留一次机会观察上一轮问题是否改善; 再多轮往返只会空转。
 # 真正的生效点是 `TeamRun(max_review_revisions=...)`; 审阅次数上限 = 本值 + 1。
 MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "1"))
-# 收敛检测: 连续 N 轮评分无提升则提前终止修订循环
-STAGNATION_LIMIT = int(os.getenv("STAGNATION_LIMIT", "2"))
 
 HTTP_CONNECT_TIMEOUT = int(os.getenv("HTTP_CONNECT_TIMEOUT", "10"))
 HTTP_READ_TIMEOUT = int(os.getenv("HTTP_READ_TIMEOUT", "30"))
@@ -236,6 +234,12 @@ HTTP_429_BACKOFF_BASE = float(os.getenv("HTTP_429_BACKOFF_BASE", "4"))
 # 近一倍余量; 900s 会让失控调用叠加重试拖到 45 分钟 (实测一次 2178s)。
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "300"))
 LLM_MAX_RETRIES = 0  # Compatibility name; retries belong to the shared task budget.
+
+# 每次任务执行窗口，不是整轮研究的总时长。写作/审阅可保存检查点后续跑；
+# 不通过把单次模型等待抬高到大于窗口来替代恢复。
+TASK_MAX_WALL_SECONDS = float(os.getenv("TASK_MAX_WALL_SECONDS", "600"))
+WRITING_TASK_MAX_WALL_SECONDS = float(os.getenv("WRITING_TASK_MAX_WALL_SECONDS", str(TASK_MAX_WALL_SECONDS)))
+REVIEW_TASK_MAX_WALL_SECONDS = float(os.getenv("REVIEW_TASK_MAX_WALL_SECONDS", str(TASK_MAX_WALL_SECONDS)))
 
 # ===== 理论研究模式的资源预算 =====
 # 除动作/工具调用次数外, 还要限制模型 token、费用与墙钟时间; 任一超限即**停止并导出

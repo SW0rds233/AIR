@@ -287,12 +287,21 @@ class TaskBudget(BaseModel):
 
 
 class RunBudget(BaseModel):
-    """一次 run 的全局额度; 向任务分配额度时**就地**扣减。"""
+    """Run ledger: actual settled usage plus active reservations, never zero-as-unlimited grants."""
 
     total: TaskBudget = Field(default_factory=TaskBudget)
     allocated: TaskBudget = Field(default_factory=TaskBudget)
     allocated_cost_usd: float = 0.0
     allocations: list[str] = Field(default_factory=list)   # task_id 列表
+    reservations: dict[str, TaskBudget] = Field(default_factory=dict)
+    unaccounted_usage: dict[str, str] = Field(default_factory=dict)
+
+    def exhausted_reasons(self) -> list[str]:
+        reasons = [key for key in ("max_llm_calls", "max_tool_calls", "max_tokens")
+                   if getattr(self.total, key) and getattr(self.allocated, key) >= getattr(self.total, key)]
+        if self.total.max_cost_usd is not None and self.allocated_cost_usd >= self.total.max_cost_usd:
+            reasons.append("max_cost_usd")
+        return reasons
 
     def allocate(self, request: TaskBudget, task_id: str = "") -> tuple[TaskBudget, str]:
         """按全局余额裁剪一次任务的申请额度。
@@ -301,7 +310,14 @@ class RunBudget(BaseModel):
         决策日志, 而不是让任务悄悄拿到更少的额度。
         """
         notes: list[str] = []
+        if task_id and task_id in self.reservations:
+            return self.reservations[task_id].model_copy(deep=True), "复用尚未结算的任务预留"
+        exhausted = self.exhausted_reasons()
+        if exhausted:
+            raise ValueError("运行总预算已耗尽: " + ", ".join(exhausted))
         grant = request.model_copy(deep=True)
+        grant.reserved = False
+        grant.reserved_at = ""
 
         def _cap_int(limit: int, used: int, total: int) -> int:
             if not total:
@@ -334,7 +350,25 @@ class RunBudget(BaseModel):
             self.allocated_cost_usd = round(self.allocated_cost_usd + grant.max_cost_usd, 6)
         if task_id:
             self.allocations.append(task_id)
+            self.reservations[task_id] = grant.reserve()
         return grant.reserve(), "; ".join(notes)
+
+    def settle(self, task_id: str, usage: UsageRecord, *, model_attempts: int | None = None) -> None:
+        """Release unused capacity once, then debit actual usage of this attempt."""
+        grant = self.reservations.pop(task_id, None)
+        if grant is None:
+            return
+        attempts = max(usage.llm_calls, int(model_attempts or 0))
+        unknown = attempts > usage.llm_calls or bool(usage.unknown_parts)
+        actual_tokens = max(usage.total_tokens, grant.max_tokens) if attempts and unknown else usage.total_tokens
+        if attempts and unknown:
+            self.unaccounted_usage[task_id] = "部分调用没有用量回执；保留有限 token/费用预留上界，不按零计费"
+        for key, used in (("max_llm_calls", attempts), ("max_tool_calls", usage.tool_calls),
+                          ("max_tokens", actual_tokens)):
+            setattr(self.allocated, key, max(0, getattr(self.allocated, key) - getattr(grant, key)) + used)
+        cost = (max(usage.cost_usd or 0, grant.max_cost_usd or 0) if attempts and (unknown or usage.cost_usd is None)
+                else usage.cost_usd or 0)
+        self.allocated_cost_usd = round(max(0., self.allocated_cost_usd - (grant.max_cost_usd or 0)) + cost, 6)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -342,6 +376,8 @@ class RunBudget(BaseModel):
             "allocated": self.allocated.to_dict(),
             "allocated_cost_usd": self.allocated_cost_usd,
             "allocations": list(self.allocations),
+            "reservations": {key: value.to_dict() for key, value in self.reservations.items()},
+            "unaccounted_usage": dict(self.unaccounted_usage),
         }
 
 

@@ -536,11 +536,10 @@ def _rule_verdict(claim: Any, obligation: ProofObligation,
         return False, "", {"detail": "缺少情景参数、取值范围及依据"}
 
     if kind == "evidence_support":
+        from src.research.evidence import judged_support
         supporters = [e for e in evidence
                       if e.claim_id == claim.id and e.claim_version == claim.version
-                      and getattr(e, "support_scope", "claim") == "claim" and getattr(e, "support", None) in (
-                          SupportKindOfEvidence.supports,
-                          SupportKindOfEvidence.partially_supports)]
+                      and getattr(e, "support_scope", "claim") == "claim" and judged_support(e)]
         design = study.design
         has_own_estimate = bool(claim.effect_estimate) and design in (
             StudyDesign.rct, StudyDesign.did, StudyDesign.iv, StudyDesign.rdd,

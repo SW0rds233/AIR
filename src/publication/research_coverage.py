@@ -5,32 +5,10 @@ decide whether its argument, sources and result actually answer the question.
 """
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 
 
-def research_questions_from_brief(brief: dict) -> list[dict]:
-    questions, seen = [], set()
-    for row in brief.get("subquestions") or []:
-        if not isinstance(row, dict):
-            continue
-        statement = str(row.get("statement") or "").strip()
-        if not statement or row.get("kind") in {"writing", "review", "formatting", "figure"}:
-            continue
-        key = str(row.get("question_id") or row.get("subquestion_id") or
-                  "rq-" + hashlib.sha256(statement.encode("utf-8")).hexdigest()[:12])
-        if key in seen:
-            continue
-        seen.add(key)
-        questions.append({"question_id": key, "statement": statement,
-                          "kind": str(row.get("kind") or "mechanism"),
-                          "needs": [str(n) for n in row.get("needs") or [] if n]})
-    if not questions:
-        statement = str(brief.get("main_question") or brief.get("original_request") or "").strip()
-        if statement:
-            questions.append({"question_id": "rq-" + hashlib.sha256(statement.encode("utf-8")).hexdigest()[:12],
-                              "statement": statement, "kind": "research", "needs": []})
-    return questions
+from src.research.questions import research_questions_from_brief
 
 
 def plan_question_coverage(outline: list[dict], questions: list[dict]) -> list[dict]:

@@ -64,7 +64,8 @@ def research_citation_eligible(source: dict[str, Any]) -> bool:
     """A verified publication still needs a usable relation to this research."""
     relation = source.get("relation") or source.get("support") or ""
     relation = getattr(relation, "value", relation)
-    return citation_eligible(source) and str(relation) != "insufficient"
+    from src.kb.text_quality import source_text_issues
+    return citation_eligible(source) and str(relation) != "insufficient" and not source_text_issues(source)
 
 
 def _author_rows(source):

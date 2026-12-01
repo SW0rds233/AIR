@@ -37,8 +37,10 @@ def apply_review_gate(delivery: dict[str, Any], review: dict[str, Any]) -> dict[
     """Keep the independent review verdict when publication reassesses a delivery."""
     result = dict(delivery)
     review = dict(review)
+    from src.publication.review_status import review_state
+    review["state"] = review_state(review)
     if review.get("semantic_reviewed") is False or review.get("decision") == "unreviewed":
-        review.update(score=0, accepted=False, current=False)
+        review.update(score=None, accepted=False, current=False)
         if result.get('level') in {'研究备忘录','条件性研究报告','论文草稿'}:
             result['level'] += '（未审阅）'
     result["review"] = dict(review)
@@ -111,7 +113,8 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
     from src.publication.schemas import Manuscript
     from src.publication.references import cited_reference_rows
     row = latest_manuscript_row(store, problem_id=problem_id)
-    from src.publication.research_coverage import assess_research_coverage, research_questions_from_brief
+    from src.publication.research_coverage import assess_research_coverage
+    from src.research.questions import research_questions_from_brief
     if research_questions is None:
         runs = [r for r in store.list_latest("team_run") or [] if r.get("problem_id") == problem_id]
         latest = max(runs, key=lambda r: str(r.get("saved_at") or "")) if runs else {}
@@ -133,6 +136,11 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
         manuscript_md, snapshot, references=list(references),
         compile_status=compile_status, blocks=blocks, checklist=checklist,
         latex_source=latex_source)
+    draft_payload = row.get("manuscript", row)
+    is_memo = draft_payload.get("document_kind") == "research_memo"
+    if is_memo:
+        publication.passed = False
+        publication.reasons.append("当前产物为研究备忘录，尚未形成论文正文")
     if question_coverage["status"] == "incomplete":
         publication.passed = False
         publication.reasons.extend(
@@ -153,6 +161,8 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
                 publication.reasons.append(reason)
                 publication.passed = False
     level = classify_deliverable(theory, delivery, publication)
+    if is_memo:
+        level = "研究备忘录"
     assessment = DeliveryAssessment(
         level=level,
         accepted=bool(theory.passed and delivery.passed and publication.passed),

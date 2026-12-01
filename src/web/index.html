@@ -41,7 +41,7 @@
 </header>
 
 <details class="adv">
-  <summary>高级选项（精确主题 / 项目与预算 / 审阅门槛 · 可选）</summary>
+  <summary>高级选项（精确主题 / 项目标识 / 修订与审阅门槛 · 可选）</summary>
   <!--
     统一入口 (本轮迁移): 这里**不再有运行模式选择器**。
     用户只描述研究, 由服务端决定用什么研究引擎; `mode` 只作为后端返回值用于显示。
@@ -49,11 +49,8 @@
   -->
   <div class="adv-row" id="topicrow">
     <input type="text" id="topic" aria-label="精确主题" placeholder="精确主题（可选）">
-    <input type="text" id="keywords" aria-label="检索关键词，逗号分隔" placeholder="关键词，逗号分隔（可选）">
-    <input type="text" id="subtopics" aria-label="子主题，逗号分隔" placeholder="子主题，逗号分隔（可选）">
-    <input type="number" id="maxrev" value="3" min="1" max="10" style="width:80px" title="最大修订轮次">
-    <label for="maxrev">轮次</label>
-    <label><input type="checkbox" id="skipret"> 跳过检索(复用缓存)</label>
+    <label for="maxrev">审阅后修订上限</label>
+    <input type="number" id="maxrev" min="0" max="10" placeholder="默认" style="width:80px" title="留空使用服务端配置（默认 1 次）；0 表示只审阅、不安排审阅后修订">
   </div>
   <div class="adv-row" id="projectrow">
     <label>研究项目
@@ -61,13 +58,6 @@
     </label>
     <label>问题
       <input type="text" id="probid" placeholder="problem">
-    </label>
-    <label>动作上限
-      <input type="number" id="maxactions" value="40" min="1" max="500" style="width:90px"
-             title="最大研究动作数">
-    </label>
-    <label>工具调用上限
-      <input type="number" id="maxtools" value="60" min="1" max="500" style="width:90px">
     </label>
     <button class="ghost" id="btn-copy-projid">复制项目 ID</button>
   </div>

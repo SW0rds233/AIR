@@ -116,7 +116,8 @@ def test_unjudged_retrieval_coverage_is_not_registered_as_a_scientific_claim():
 
     context.objects["evidence"][0]["relation"] = "contradicts"
     claims, _ = ReasoningAgent().fallback_claims(task, context, "synthesis")
-    assert any("相反证据" in claim["statement"] for claim in claims)
+    assert claims == []  # An unbound relation cannot become a new scientific assertion.
+    assert context.objects["evidence"][0]["relation"] == "contradicts"
 
 
 def test_review_sees_only_the_current_manuscript_version():
@@ -140,14 +141,14 @@ def test_compilation_reassessment_keeps_review_block_and_manifest(tmp_path):
     review = {"decision": "revise", "accepted": False, "current": True, "score": 65}
     delivery = apply_review_gate({"accepted": True, "blocking": [], "level": "论文草稿"}, review)
     assert delivery["accepted"] is False
-    assert delivery["review"] == review
+    assert delivery["review"] == {**review, "state": "completed"}
     assert any("独立审阅" in reason for reason in delivery["blocking"])
 
     (tmp_path / "manifest.json").write_text("{}", encoding="utf-8")
     _record_delivery_verdict(tmp_path, delivery)
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["delivery_accepted"] is False
-    assert manifest["review"] == review
+    assert manifest["review"] == delivery["review"]
     assert manifest["delivery_blocking"] == delivery["blocking"]
 
     approved = apply_review_gate({"accepted": True, "blocking": []},

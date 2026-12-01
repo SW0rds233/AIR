@@ -216,19 +216,23 @@ def build_argument(snapshot: ResearchSnapshot, claim: Claim) -> Argument:
             ))
 
     # 证据引用: 只列属于本命题的证据 (逐命题归属)
-    links = [lk for lk in snapshot.evidence_links if lk.claim_ref.id == claim.id]
+    links = [lk for lk in snapshot.evidence_links if lk.claim_ref.id == claim.id
+             and lk.claim_ref.version == claim.version]
     linked_ids = {lk.source_ref.id for lk in links}
     for item in snapshot.evidence:
         if item.claim_id != claim.id and item.id not in linked_ids:
             continue
         relation = item.support
+        scope, target, conditions = item.support_scope, item.supported_link or item.supported_target, item.condition_notes
         for link in links:
             if link.source_ref.id == item.id:
                 relation = link.relation
+                scope, target, conditions = link.support_scope, link.supported_link or link.supported_target, link.scope_conditions
                 break
         argument.evidence_refs.append({
             "id": item.id, "title": item.title or item.literature_id,
             "locator": item.location, "relation": relation.value,
+            "support_scope": scope, "supported_target": target, "scope_conditions": conditions,
             "existence_verified": bool(item.existence_verified),
         })
 

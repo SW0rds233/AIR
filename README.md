@@ -40,7 +40,9 @@
   目录与清理范围见 [`docs/会话资料存储.md`](docs/会话资料存储.md)；检索式的领域扩展见 `src/rag/domain_terms/<领域>.md`。
 - **审阅与过程可见**：审阅阈值在每次请求中设置（百分制，默认 80），原则性学术问题直接打回；每轮任务的计划、研究对象、稿件草稿与审阅意见逐步保存于 `outputs/research/<project_id>/<run_id>/progress/`，可在当前运行的文件页查看。
 
-离线（无 LLM）时团队走**确定性实现**：检索走 KB/外部检索并留下覆盖记录、综合按已登记证据关系生成候选、写作渲染已登记结果并保留完整追溯；判定层仍为零 LLM。
+当前模块职责、状态与恢复规则以 [系统架构与研究契约](docs/architecture.md) 为准；配置以 [运行配置](docs/runtime-configuration.md) 为准。历史合并计划和运行审查是背景记录，不替代这两份现行说明。
+
+显式离线时不调用模型或外网，只能整理已登记对象与工具结果，形成标注清楚的**研究备忘录**。模型调用中断时保存阶段进度，按相同输入续跑；不能丢弃已写章节并用材料汇编冒充论文。判定层保持确定性执行。
 
 ### 研究判定层与交付门槛（**所有**研究共用, 无一例外）
 
@@ -49,7 +51,7 @@
 - **缺口驱动的研究循环**：控制器按「当前缺什么」选择动作（定向检索 / 读原文 / 判定证据关系 / 建模 / 证明规划 / 工具核验 / 找反例 / 新颖性比较 / 换路 / 生成实验规格 / 部分交付）；同输入动作不重复执行，缺新鲜方法时真实换路并保留失败原因
 - **知识闭环**：`KnowledgeService` 统一 `search / read / resolve`，所有召回分支都返回可回到原文的定位；检索命中不建立支持关系，需显式判定支持/反对/部分/背景/不足
 - **受限验证**：SymPy / Z3 / stats / Lean 子进程执行，白名单表达式、超时与资源限制；`unknown / timeout / unsupported / unavailable` 一律保持未决，绝不当成通过或“命题为假”
-- **两道交付门槛**：研究有效性门槛（依赖闭合、无循环、反例已处理、验证未过期、因果结论需识别设计+CI+范围+混淆+证据）+ 论文表达门槛（结论↔正文映射、条件不得删去、未执行实验不得写成结果），并给出三种交付级别（研究备忘录 / 条件性研究报告 / 论文草稿）
+- **交付门槛**：研究有效性、论文表达、出版完备三项检查，以及针对当前稿件的独立语义审阅。可区分研究备忘录、条件性研究报告、论文草稿与完整论文；任务结束、资料数量和数学编码核验均不单独代表论文通过。
 - **判定类问题的命题化**：题面含计数/设计约束（如“v 个对象、每块 k 个、每对共现 λ 次”）时，自动抽取参数并套用**经典必要条件**（计数整除 / Fisher 不等式 / Bruck–Ryser–Chowla）判定存在性；判定必须落成**命题 + 必要性义务 + 可复核证书**（每条记录所用定理、定理陈述、输入数值与结论），**仅“存在一条被违反的必要条件”才允许关闭义务**；“必要条件全满足但存在性未定”一律保持未决、不升级交付等级。检索词表放在 `src/rag/domain_terms/`；设计存在性判定器仍含相应领域规则，形式化入口和约束忠实度检查按题目结构判定。
 - **实验/仿真建议**：`ExperimentSpec` 生成 + 规格校验，只到 `spec_validated`；未执行不得作为证据
 - **运行操作三分离**：`start` / `resume` / `fork`（`POST /api/research/fork` 从快照派生新问题，明确标注哪些结论需重算、不复用旧验证）
@@ -121,8 +123,6 @@ cp .env.example .env             # Windows: copy .env.example .env
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
 | `THEORY_LLM` | `0` = 离线（不调用任何模型、不联网检索，只走规则层与受限工具） | `1` |
-| `THEORY_PROPOSER` | `0` = 停用语义提议，退回确定性打分 | `1` |
-| `THEORY_PROPOSER_MAX_CALLS` | 单次运行提议调用上限 | `20` |
 
 **跨模型审阅（推荐开启）**
 
@@ -143,7 +143,6 @@ cp .env.example .env             # Windows: copy .env.example .env
 |------|------|--------|
 | `ARXIV_SEARCH_MAX_RESULTS` / `SEMANTIC_SCHOLAR_MAX_RESULTS` | 单次检索结果上限 | `50` / `50` |
 | `MAX_REVISIONS` | 审阅未通过后的修订上限（审阅次数上限 = 本值 + 1；默认修订 1 次 ⇒ 首审 + 1 次复审） | `1` |
-| `STAGNATION_LIMIT` | 连续 N 轮评分无提升则提前终止修订 | `2` |
 | `CROSSREF_EMAIL` | CrossRef 礼貌池联系邮箱 | 空 |
 | `PDF_DOWNLOAD_LIMIT` | PDF 下载篇数上限（调试可调低至 5~10 提速） | `30` |
 | `OPENALEX_API_KEY` | OpenAlex API Key（注册后额度更高，避免 429） | 空 |
@@ -164,15 +163,19 @@ cp .env.example .env             # Windows: copy .env.example .env
 | `HTTP_MAX_RETRIES` | 最大重试次数（3 = 首次 + 2 次重试） | `3` |
 | `HTTP_BACKOFF_BASE` / `HTTP_429_BACKOFF_BASE` | 网络错误 / 429 限流退避基值（秒） | `2` / `4` |
 | `HTTP_CIRCUIT_BREAKER_THRESHOLD` / `HTTP_CIRCUIT_BREAKER_COOLDOWN` | 断路器：连续失败 N 次后暂停 M 秒 | `5` / `60` |
-| `LLM_TIMEOUT` / `LLM_MAX_RETRIES` | LLM 单次调用超时（秒）/ 重试次数 | `900` / `2` |
+| `LLM_TIMEOUT` | 单次模型请求上限，仍受任务及运行剩余时间约束 | `300` 秒 |
+| `LLM_MAX_RETRIES` | SDK 层兼容配置，固定为 0；重试由共享网络预算管理，避免多层叠加 | `0` |
+| `TASK_MAX_WALL_SECONDS` | 单次任务执行窗口；写作、审阅可以从检查点续跑 | `600` 秒 |
+| `WRITING_TASK_MAX_WALL_SECONDS` / `REVIEW_TASK_MAX_WALL_SECONDS` | 可选角色执行窗口；未设置时沿用任务窗口 | 未设置 |
+| `RESEARCH_MAX_TOKENS` / `RESEARCH_MAX_COST_USD` / `RESEARCH_MAX_WALL_SECONDS` | 整轮 token、费用及累计活跃研究时间上限；恢复不重置已用量 | `0` 表示不限 |
+
+`review_threshold` 和 `max_review_revisions` 是请求参数；未指定修订次数时使用 `MAX_REVISIONS`（默认 1），显式指定 0 表示不自动修订，仍须审阅已有完整稿件。旧的 `STAGNATION_LIMIT`、`THEORY_PROPOSER*` 不再作为当前团队图的配置入口。
 
 ### 4. 构建前端（新克隆的仓库必须做一次）
 
 仓库包含 `tests/` 与 `evals/`；本机缓存不入库。`src/web/dist/` 不入库，新克隆仓库需按下述步骤构建前端。
 
-Web 界面已迁到 Vite + TypeScript（计划书 §2 F4）。**构建产物 `src/web/dist/` 不入库**，
-而 `src/server.py` 优先提供它；缺少时页面会退回源码模板（引用 `/src/main.ts`），
-浏览器里没有任何脚本、按钮全部没反应。所以首次运行前需要构建一次：
+Web 界面使用 Vite + TypeScript。**构建产物 `src/web/dist/` 不入库**，服务端只提供有效构建产物；缺失时返回 503 和构建指引，不返回无法直接运行的 TypeScript 模板。首次运行前需要构建一次：
 
 ```bash
 cd src/web
