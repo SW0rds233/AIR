@@ -1,0 +1,84 @@
+/** Paper readiness is a backend decision, never a percentage inferred from activity. */
+import type { PublicationQuality } from '../contracts/publication-quality';
+
+function esc(value: unknown): string {
+  return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function count(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function blockerText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!value || typeof value !== 'object') return '';
+  const item = value as Record<string, unknown>;
+  return String(item.message || item.detail || item.reason || item.description || item.code || '');
+}
+
+export function renderPublicationQuality(data: {
+  publication_quality?: PublicationQuality;
+  evidence?: Array<{ support?: string; stale?: boolean }>;
+}): string {
+  const quality = data.publication_quality || {};
+  const review = quality.review || {};
+  const delivery = quality.delivery || {};
+  const questions = quality.question_coverage || {};
+  const manuscript = quality.manuscript || {};
+  const blockers = (delivery.blocking || []).map(blockerText).filter(Boolean);
+  const stale = review.current === false && (count(review.score) || review.reviewed_version != null);
+  const unreviewed = review.semantic_reviewed !== true;
+  const reviewComplete = review.coverage?.status !== 'incomplete' && review.coverage?.followup_plan_pending !== true
+    && (!review.coverage || !count(review.coverage.total)
+      || (count(review.coverage.completed) && review.coverage.completed >= review.coverage.total));
+  const accepted = delivery.accepted === true && review.current === true && !unreviewed && reviewComplete && !blockers.length;
+  const assessed = typeof delivery.accepted === 'boolean';
+  const status = accepted ? '已通过交付检查' : stale ? '当前稿待复审'
+    : assessed ? '尚未达到交付要求' : '交付状态待评估';
+  const tone = accepted ? 'ready' : stale || assessed ? 'attention' : 'pending';
+  const evidence = data.evidence || [];
+  const supports = evidence.filter(item => item.support === 'supports' && item.stale !== true).length;
+  const partial = evidence.filter(item => item.support === 'partially_supports' && item.stale !== true).length;
+  const related = evidence.filter(item => ['background', 'context', 'relevant', 'related'].includes(item.support || '')).length;
+  const mapped = count(questions.mapped) ? questions.mapped : questions.answered;
+  const hasQuestionCount = count(mapped) && count(questions.total) && questions.total > 0;
+  const questionLabel = questions.status === 'not_declared' ? '尚未检查'
+    : hasQuestionCount ? `${mapped} / ${questions.total}` : questions.total === 0 ? '尚未声明' : '尚未检查';
+  const reviewLabel = stale ? '当前稿未复审' : unreviewed ? '待语义审阅'
+    : !reviewComplete ? '审阅未覆盖全文' : review.current === true ? '已审阅当前稿' : '版本匹配待确认';
+  const score = count(review.score) ? review.score : null;
+  const scoreText = stale && score !== null ? `历史稿评分 ${score}${count(review.threshold) ? ` / 门槛 ${review.threshold}` : ''}`
+    : !unreviewed && score !== null ? `评分 ${score}${count(review.threshold) ? ` / 门槛 ${review.threshold}` : ''}`
+    : '完成语义审阅后显示评分';
+  const coverage = review.coverage;
+  const reviewProgress = coverage && count(coverage.completed) && count(coverage.total)
+    ? `${stale ? '历史稿' : ''}已审批次 ${coverage.completed} / ${coverage.total}${coverage.followup_plan_pending ? '；后续跨章节审阅待规划' : ''}` : '全文审阅覆盖尚未确认';
+  const next = stale ? '以当前稿重新审阅，确认修改后的论证与证据。'
+    : blockers.length ? blockers[0] : unreviewed ? '完成当前稿的语义审阅，再确认交付状态。'
+    : hasQuestionCount && mapped! < questions.total! ? '补齐尚未关联正文的研究问题，并核对论证是否回答问题。'
+    : accepted ? '打开「论文与追溯」，检查最终正文、引用与可用产物。'
+    : '核对全文审阅覆盖与交付检查结果。';
+  const items = questions.items || [];
+  return `<section class="publication-quality ${tone}" aria-labelledby="publication-quality-title">
+    <div class="quality-heading"><div><span class="quality-eyebrow">论文交付检查</span>
+      <h2 id="publication-quality-title">${status}</h2></div>
+      <span class="quality-version">${manuscript.version != null ? `当前稿 ${esc(manuscript.version)}` : '稿件版本未记录'}</span></div>
+    <p class="quality-explainer">${accepted ? '交付检查已通过；学术结论仍以正文论证、证据和适用边界为准。' : '任务完成、文献数量和历史评分，均不能单独证明论文已经可交付。'}</p>
+    <div class="quality-metrics">
+      <div><span class="quality-label">研究问题 · 已关联正文</span><strong>${questionLabel}</strong><small>结构关联不代表已论证充分</small></div>
+      <div><span class="quality-label">当前稿审阅</span><strong class="quality-word">${reviewLabel}</strong><small>${esc(scoreText)}<br>${esc(reviewProgress)}</small></div>
+      <div><span class="quality-label">证据关系</span><strong>${supports}<span> 条支持 · ${partial} 条部分支持</span></strong><small>另有 ${related} 条相关或背景材料；共 ${evidence.length} 条记录</small></div>
+    </div>
+    <div class="quality-next"><span class="quality-label">${accepted ? '交付前确认' : '下一步'}</span><p>${esc(next)}</p>
+      <a href="#wb-feedback">${accepted ? '提出补充要求' : '调整研究要求'}</a></div>
+    ${blockers.length ? `<details class="quality-blockers" data-disclosure="delivery-blockers"><summary>交付阻碍 <span>${blockers.length} 项</span></summary><ul>${blockers.map(item => `<li>${esc(item)}</li>`).join('')}</ul></details>` : ''}
+    ${items.length ? `<details class="quality-questions" data-disclosure="question-coverage"><summary>逐项查看研究问题 <span>${items.length} 项</span></summary><ol>${items.map(item => {
+      const mappedItem = item.status === 'mapped' || (!item.status && !!item.section_ids?.length);
+      const label = ['scope_changed', 'scope_untracked'].includes(item.status || '') ? '待复核'
+        : item.status === 'limitations_only' ? '仅局限说明' : mappedItem ? '已关联正文' : '未关联正文';
+      return `<li><div><strong>${esc(item.question || item.question_id || '研究问题')}</strong><span class="tag ${mappedItem ? 't-in_progress' : 't-neutral'}">${label}</span></div><p>${esc(item.detail || '')}</p>${item.section_ids?.length ? `<small>关联章节：${item.section_ids.map(esc).join('、')}</small>` : ''}</li>`;
+    }).join('')}</ol><p class="quality-footnote">此处仅展示问题与章节的对应关系，论证质量由审阅另行判断。</p></details>` : ''}
+    <nav class="quality-nav" aria-label="研究工作台导航"><a href="#wb-claims">结论与论证</a><a href="#wb-evidence">证据定位</a><a href="#wb-feedback">研究调整</a></nav>
+  </section><div data-team-anchor></div>`;
+}

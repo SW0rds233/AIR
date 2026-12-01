@@ -474,6 +474,8 @@ def _research_state(project_id: str, problem_id: str = "") -> dict:
                   if _owned(a.get("target_claim_id", ""))],
         foreign_claim_ids=foreign_claim_ids,
     )
+    from src.publication.quality import quality_from_store
+    payload["publication_quality"] = quality_from_store(store, problem_id=problem_id)
     store.close()
     return payload
 

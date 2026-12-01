@@ -170,7 +170,7 @@ def _model_to_dict(model, env, z3) -> dict:
     return out
 
 
-def op_check_implication(arguments: dict) -> VerificationResult:
+def _check_implication(arguments: dict) -> VerificationResult:
     if _import_z3() is None:
         return _result(VerificationStatus.unavailable, "未安装 z3-solver")
     z3 = _import_z3()
@@ -222,7 +222,7 @@ def op_check_implication(arguments: dict) -> VerificationResult:
         return _result(VerificationStatus.error, f"z3 执行异常: {e}")
 
 
-def op_check_satisfiable(arguments: dict) -> VerificationResult:
+def _check_satisfiable(arguments: dict) -> VerificationResult:
     if _import_z3() is None:
         return _result(VerificationStatus.unavailable, "未安装 z3-solver")
     z3 = _import_z3()
@@ -249,6 +249,26 @@ def op_check_satisfiable(arguments: dict) -> VerificationResult:
         return _result(VerificationStatus.unsupported, str(e))
     except Exception as e:  # noqa: BLE001
         return _result(VerificationStatus.error, f"z3 执行异常: {e}")
+
+
+def _with_fixed_point_values(operation, arguments: dict) -> VerificationResult:
+    from src.verification.fixed_point import (
+        FixedPointUnsupported, restore_fixed_point_result, scalarize_fixed_point,
+    )
+
+    try:
+        normalized, mapping, fixed = scalarize_fixed_point(arguments)
+    except FixedPointUnsupported as exc:
+        return _result(VerificationStatus.unsupported, str(exc))
+    return restore_fixed_point_result(operation(normalized), mapping, fixed)
+
+
+def op_check_implication(arguments: dict) -> VerificationResult:
+    return _with_fixed_point_values(_check_implication, arguments)
+
+
+def op_check_satisfiable(arguments: dict) -> VerificationResult:
+    return _with_fixed_point_values(_check_satisfiable, arguments)
 
 
 OPERATIONS = {

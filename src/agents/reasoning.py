@@ -195,8 +195,13 @@ class ReasoningAgent(AgentBase):
         if runtime.llm_available() and not task.budget.exceeded_by(usage):
             from langchain_core.messages import HumanMessage, SystemMessage
 
+            from src.agents.research_focus import focused_questions
+            import json
             prompt = (
                 f"# 子问题\n{task_intent(task)}\n"
+                f"# 研究问题与验收需求\n{json.dumps(focused_questions(task, context), ensure_ascii=False)}\n"
+                "每个候选用 question_ids 关联它实际回答的问题。定义、恒等式和移项只作分析工具；"
+                "应用结果须给出机制、可观测的差异/预测或有来源的技术条件，不把形式核验写成现实效果。\n"
                 f"# 预期收益\n{task.expected_gain or '(未声明)'}\n"
                 f"# 建议策略\n{strategy}\n"
                 f"# 可用证据\n"
@@ -388,13 +393,15 @@ class ReasoningAgent(AgentBase):
                     claim[key] = [json.dumps(value, ensure_ascii=False, sort_keys=True)
                                   if isinstance(value, dict) else value for value in claim[key]]
             from src.research.schemas import Claim
+            from src.agents.research_focus import question_ids_for
+            claim["question_ids"] = question_ids_for(claim, task, context)
             try:
                 if claim.get("model_ref") is not None:
                     claim["model_ref"] = _registered_model_ref(
                         claim["model_ref"], context.objects.get("model") or [], (existing or {}).get("model_ref"))
                 # Validate before creating downstream needs. A rejected proposal
                 # must never produce a verification task for a nonexistent claim.
-                Claim.model_validate({k: v for k, v in claim.items() if k not in {
+                validated_claim = Claim.model_validate({k: v for k, v in claim.items() if k not in {
                     "status", "assurance", "support_kind", "validation_status", "coverage",
                     "verification_scope", "verification_closure"}})
             except ValueError as error:
@@ -420,7 +427,9 @@ class ReasoningAgent(AgentBase):
                          "informal": bool(claim.get("informal", True))},
                 rationale=clip("; ".join(as_list_of_str(claim.get("reasoning"))[:3]), 400),
                 input_versions={object_id: version} if existing else {}))
-            if (claim.get("evidence_requirements") or claim.get("mechanism_links") or has_empirical_context(claim)) and any(
+            from src.verification.definitions import is_definition_assignment
+            needs_empirical = claim.get("statement_role") != "definition" and not is_definition_assignment(validated_claim)
+            if needs_empirical and (claim.get("evidence_requirements") or claim.get("mechanism_links") or has_empirical_context(claim)) and any(
                 row.get("excerpt") and (row.get("locator") or row.get("location"))
                 for row in context.objects.get("evidence") or []
             ):

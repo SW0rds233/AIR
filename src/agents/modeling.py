@@ -27,6 +27,7 @@ from src.agents.protocol import (
 from src.agents.runtime import AgentRuntime, ToolSpec
 from src.agents.tools import readonly_data_tools
 from src.research.schemas import ResearchModel
+from src.agents.research_focus import focused_questions, question_ids_for
 
 __all__ = ["ModelingAgent", "normalise_model_candidate", "validate_model_payload"]
 
@@ -63,6 +64,9 @@ class ModelingAgent(AgentBase):
 - 不得为了适配某个求解器而偷换题意; 量词与域必须与原题一致;
 - 变不出来就如实列为未知, 不要编造;
 - 只提交**候选模型**, 不声明结论成立。
+- 每个模型用 question_ids 关联实际回答的已登记研究问题。应用研究应说明活动、
+  信息或作用机制、可观测结果、反事实与适用边界；技术条件应落到可测指标及阈值来源。
+  净收益定义和代数移项只是分析工具，不能代替机制、差异化预测或可检验的结果。
 - background 关系只说明选题或机制背景，不支持外部假设。只有背景材料时仍可提出
   条件模型：将本研究引入的假设明确标为 proposed，逐条列出可证伪的 open_conditions。
   不得把未知外部事实改名为假设以冒充事实；写清它是假设且尚待检验。
@@ -72,7 +76,7 @@ class ModelingAgent(AgentBase):
 返工应围绕指定 claim_id 补齐编码，不重新扩写整个领域的候选模型清单。
 
 最终输出 JSON:
-{"models": [{"name": "", "claim_id": "", "formal_encoding": "用字符串写出公式、约束和量词", "mechanism": "", "variables": [{"symbol": "", "meaning": "", "unit": "", "domain": ""}],
+{"models": [{"name": "", "claim_id": "", "question_ids": [], "formal_encoding": "用字符串写出公式、约束和量词", "mechanism": "", "variables": [{"symbol": "", "meaning": "", "unit": "", "domain": ""}],
             "assumptions": [{"statement": "", "origin": "user_assumption|proposed|external",
                              "source_ids": []}],
             "applicability": "", "why_chosen": "", "rejected": [{"name": "", "reason": ""}],
@@ -132,6 +136,7 @@ class ModelingAgent(AgentBase):
                 f"量词: {clip(str(brief.get('quantifiers') or '未知'), 300)}\n"
                 f"约束: {clip(str(brief.get('constraints') or []), 700)}\n"
                 f"# 建模目标\n{task_intent(task)}\n"
+                f"# 应回答的研究问题\n{json.dumps(focused_questions(task, context), ensure_ascii=False)}\n"
                 f"# 验收标准\n" + "\n".join(f"- {c}" for c in task.acceptance_criteria) + "\n"
                 f"# 已检索资料 (只可据此标记文献支持的假设)\n"
                 f"{source_lines or '(当前没有可定位资料)'}"
@@ -203,6 +208,7 @@ class ModelingAgent(AgentBase):
         known_claim_ids = {str(row["id"]) for row in claim_rows}
         for index, model in enumerate(candidates):
             model = normalise_model_candidate(model)
+            model["question_ids"] = question_ids_for(model, task, context)
             claim_id = str(model.get('claim_id') or '')
             if claim_id and claim_id not in known_claim_ids:
                 problem = f'候选模型 {index+1} 的 claim_id={claim_id} 未登记；保留未绑定模型，待明确关联'
@@ -371,6 +377,7 @@ class ModelingAgent(AgentBase):
         changes = [build_proposal(
             "model",
             payload={**model, "index": index,
+                     "question_ids": question_ids_for(model, task, context),
                      "why_chosen": bool(model.get("selected")),
                      "subquestion": task.subquestion},
             rationale=("候选机制 (由已读原文比较得出; 是否忠实仍由规则检查)"

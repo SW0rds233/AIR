@@ -37,6 +37,7 @@ from src.agents.writer_plan import (
 )
 from src.publication.references import citation_suffix, research_citation_eligible
 from src.publication.claims import anchored_science_findings
+from src.publication.research_coverage import assess_research_coverage, research_questions_from_brief
 from src.research.schemas import stable_id
 from src.publication.schemas import (
     Block,
@@ -156,12 +157,14 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         targeted_revision = _is_revision_task(task) or bool(task.hints.get("review_cycle")) \
             or task.hints.get("need_kind") == "manuscript_revision"
         if packet.is_revision() and targeted_revision:
-            manuscript, parse_note = self._patch_with_llm(task, runtime, usage, packet)
-            if manuscript is None and runtime.llm_available("writing"):
+            question_id = str(task.hints.get("question_id") or "")
+            if question_id and any(q["question_id"] == question_id for q in packet.research_questions):
+                manuscript, parse_note = self._extend_question_with_llm(task, runtime, usage, packet, question_id)
+            else:
+                manuscript, parse_note = self._patch_with_llm(task, runtime, usage, packet)
+            if manuscript is None:
                 return self.blocked(task, "局部修订未完成，保留已有稿件: " + parse_note,
                                     usage=usage, payload={"revision_of": packet.revision_of})
-            # 无模型/预算不足时继续走确定性起草: 修订任务也要交出一版可追溯的稿件,
-            # 而不是整单失败 (离线模式仍能产出骨架与来源映射)。
         elif runtime.llm_available("writing") and not task.budget.exceeded_by(usage):
             manuscript, parse_note = self._draft_with_llm(task, runtime, usage, packet)
         if manuscript is None:
@@ -204,7 +207,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             elif repair_note:
                 problems.append("章节修订失败: " + repair_note)
         needs = self._needs_from(manuscript, packet, problems)
-        if (task.hints or {}).get("review_cycle"):
+        if packet.is_revision() and targeted_revision:
             needs.insert(0, ResearchNeed(
                 kind=NeedKind.review,
                 statement=f"复审稿件 v{manuscript.version} 与上一轮审阅意见的解决情况",
@@ -247,6 +250,83 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
 
     def _patch_with_llm(self, task: AgentTask, runtime: AgentRuntime,
                         usage: UsageRecord, packet: WritingPacket) -> tuple[Manuscript | None, str]:
+        """Route front matter to a field-scoped patch before any body revision."""
+        from src.publication.review_batches import FRONT_MATTER_BLOCKS
+
+        prior = Manuscript.model_validate(packet.prior_manuscript)
+        fields = set().union(*(_metadata_revision_fields(prior, issue) for issue in packet.review_issues))
+        fields.update(_metadata_revision_fields(prior, {
+            "affected_ids": task.hints.get("focus_blocks") or [], "locator": task.hints.get("locator", "")}))
+        if not fields:
+            return self._patch_body_with_llm(task, runtime, usage, packet)
+        revised, note = self._patch_metadata_with_llm(task, runtime, usage, packet, sorted(fields))
+        if revised is None:
+            return None, note
+        body_ids = {block.block_id for block in prior.all_blocks()}
+        body_issues = [issue for issue in packet.review_issues
+                       if (not _metadata_revision_fields(prior, issue)
+                           and not str(issue.get("summary") or "").startswith("独立审阅分项评分:"))
+                       or _review_issue_ids(issue).intersection(body_ids)]
+        focus = [key for key in task.hints.get("focus_blocks") or [] if key not in FRONT_MATTER_BLOCKS.values()]
+        if not body_issues and not focus:
+            return revised, note
+        next_packet = packet.model_copy(update={"prior_manuscript": revised.to_dict(), "review_issues": body_issues})
+        hints = {**task.hints, "focus_blocks": focus}
+        if _metadata_revision_fields(prior, {"locator": hints.get("locator", "")}):
+            hints.pop("locator", None)
+        body, body_note = self._patch_body_with_llm(task.model_copy(update={"hints": hints}), runtime, usage, next_packet)
+        if body is None:
+            revised.gaps.append({"kind": "revision_pending", "detail": body_note or "正文修订尚未完成",
+                                 "blocking": False})
+        return body or revised, "; ".join(value for value in (note, body_note) if value)
+
+    def _patch_metadata_with_llm(self, task, runtime, usage, packet, fields):
+        """Apply only named title/abstract fields; an empty block patch is valid."""
+        import json
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        prior = Manuscript.model_validate(packet.prior_manuscript)
+        if not runtime.llm_available("writing") or task.budget.exceeded_by(usage):
+            return None, "标题/摘要修订模型不可用或预算已耗尽"
+        prompt = ("仅修订指定的论文标题/摘要字段。正文、公式、表格、引用及其他字段只读，不能修改。\n"
+            + json.dumps({"allowed_fields": fields, "current": {key: getattr(prior, key) for key in fields},
+                "issues": [issue for issue in packet.review_issues if _metadata_revision_fields(prior, issue)],
+                "body_context": [_section_overview(section.to_dict()) for section in prior.sections
+                                 if section.role != "references"]}, ensure_ascii=False)
+            + "\n基于已有正文修正被点名表述，保持条件、变量与证据边界，不新增事实。"
+              "返回 JSON，仅包含 allowed_fields 中完整修订后的字符串；blocks 可省略或为空。"
+              "不能修订的字段请列 unresolved，不得用审阅过程说明替代正文。")
+        try:
+            payload, parse_note = extract_json(getattr(runtime.llm(task, usage, stage="writing").invoke([
+                SystemMessage(content=self.SYSTEM), HumanMessage(content=prompt)]), "content", ""))
+            if not isinstance(payload, dict):
+                return None, parse_note or "标题/摘要修订没有返回有效 JSON"
+            replacement = {}
+            for key in fields:
+                value = payload.get(key)
+                limit = 300 if key == "title" else 6000
+                if (not isinstance(value, str) or not value.strip() or len(value.strip()) > limit
+                        or _has_revision_changelog(value)):
+                    return None, f"标题/摘要修订字段 {key} 无有效内容，保留原稿"
+                replacement[key] = value.strip()
+            changed = [key for key in fields if replacement[key] != getattr(prior, key)]
+            if not changed:
+                return None, "标题/摘要没有产生有效修订，保留原稿"
+            revised = prior.model_copy(deep=True)
+            for key in changed:
+                setattr(revised, key, replacement[key])
+            revised.revision_log.append({"version": prior.version + 1, "metadata_fields": changed,
+                "changed_blocks": [], "issue_ids": [issue.get("issue_id") for issue in packet.review_issues
+                    if issue.get("issue_id") and _metadata_revision_fields(prior, issue)],
+                "detail": "仅修订被定位的标题/摘要；结论及问题是否解决须独立复审"})
+            for unresolved in as_list_of_str(payload.get("unresolved")):
+                revised.gaps.append({"kind": "revision_pending", "detail": unresolved, "blocking": False})
+            return revised, ""
+        except Exception as error:  # noqa: BLE001 - preserve manuscript on API failure
+            return None, f"标题/摘要局部修订失败: {type(error).__name__}: {error}"
+
+    def _patch_body_with_llm(self, task: AgentTask, runtime: AgentRuntime,
+                             usage: UsageRecord, packet: WritingPacket) -> tuple[Manuscript | None, str]:
         """Cover all located blocks in bounded batches, preserving partial work."""
         prior = Manuscript.model_validate(packet.prior_manuscript)
         versions = {c["id"]: int(c.get("version") or 1) for c in packet.claims if c.get("id")}
@@ -296,6 +376,48 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             current.gaps.append({'kind':'revision_pending', 'block_ids':pending,
                                  'detail':'定位块尚未修改或仍保留被质疑的原句，须逐项复审', 'blocking':False})
         return current, '; '.join(notes)
+
+    def _extend_question_with_llm(self, task, runtime, usage, packet, question_id):
+        """Add a missing answer without rewriting already reviewed paragraphs."""
+        import json
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        prior = Manuscript.model_validate(packet.prior_manuscript)
+        prior.research_questions = list(packet.research_questions)
+        missing = {item["question_id"] for item in assess_research_coverage(prior)["missing"]}
+        if question_id not in missing:
+            return self._patch_with_llm(task, runtime, usage, packet)
+        if not runtime.llm_available("writing") or task.budget.exceeded_by(usage):
+            return None, "补写缺失问题所需模型不可用或预算已耗尽"
+        question = next(q for q in packet.research_questions if q["question_id"] == question_id)
+        sources = rank_sources(packet.sources, priority_ids=linked_source_ids(packet))
+        prompt = ("仅补写这个尚未回答的研究问题，不改写已有正文。\n"
+                  + json.dumps(question, ensure_ascii=False)
+                  + "\n已有章节及符号定义：" + json.dumps([
+                      _section_overview(s.to_dict()) for s in prior.sections if s.role != "references"], ensure_ascii=False)
+                  + "\n已登记材料：" + _section_material(packet, "result", sources)
+                  + '\n返回 JSON: {"sections":[{"heading":"", "role":"result", "blocks":'
+                    '[{"role":"reasoning", "text":"", "ref_ids":[], "math":""}]}], "unresolved":[]}。'
+                    '正文须回答 needs，给出推理和边界；未完成的研究列入 unresolved，不能用局限声明冒充已回答。')
+        try:
+            payload, note = extract_json(getattr(runtime.llm(task, usage, stage="writing").invoke([
+                SystemMessage(content=self.SYSTEM), HumanMessage(content=prompt)]), "content", ""))
+        except Exception as error:  # noqa: BLE001 - preserve the prior manuscript
+            return None, f"问题补写失败: {type(error).__name__}: {error}"
+        rows = payload.get("sections") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return None, "问题补写未返回单个可核查章节"
+        rows[0].update(question_ids=[question_id], role="result")
+        addition = _manuscript_from_payload(payload, packet)
+        if not addition:
+            return None, note or "问题补写没有可用正文"
+        index = next((i for i, s in enumerate(prior.sections)
+                      if s.role in {"discussion", "conclusion", "references"}), len(prior.sections))
+        prior.sections[index:index] = addition.sections
+        prior.gaps.extend(addition.gaps)
+        prior.revision_log.append({"version": prior.version + 1, "question_id": question_id,
+                                   "added_sections": [s.section_id for s in addition.sections]})
+        return prior, ""
 
     def _patch_batch_with_llm(self, task: AgentTask, runtime: AgentRuntime,
                         usage: UsageRecord, packet: WritingPacket, *, target_ids=None,
@@ -427,6 +549,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         basis = json.dumps(claim_basis(packet), ensure_ascii=False)
         overview = (
             f"研究问题: {packet.main_question or packet.original_request}\n"
+            f"全部子问题及回答要求: {json.dumps(packet.research_questions, ensure_ascii=False)}\n"
             f"交付形态: {packet.deliverables}\n"
             f"当前陈述、核验的具体算式及仍缺的前提: {basis}\n"
             f"模型: {[m.get('name') for m in packet.models[:8]]}\n"
@@ -442,7 +565,8 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                                      "若文献比较直接引出问题，可纳入引言；若边界可由结果直接说明，可合并讨论。"
                                      "purpose 指明本节接过的疑问、所用前提以及将建立的具体关系。"
                                      "并列机制只有在前一项的输出确实构成后一项的输入时才连写。"
-                                     "标题点明研究对象或待解释的关系。"),
+                                     "标题点明研究对象或待解释的关系。每节以 question_ids 标记其负责回答的已登记子问题；"
+                                     "所有子问题及 needs 都必须有正文承接，不得将整项研究缩成一个定义或收支恒等式。"),
             ]), "content", ""))
         except Exception as error:  # noqa: BLE001 - 保守大纲仍可继续写作
             raw = None
@@ -461,6 +585,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 [_section_overview(section) for section in sections], ensure_ascii=False)
             prompt = (
                 f"研究问题: {packet.main_question or packet.original_request}\n"
+                f"本节须回答的问题与验收要求: {json.dumps([q for q in packet.research_questions if q['question_id'] in plan.get('question_ids', [])], ensure_ascii=False)}\n"
                 f"论文大纲: {json.dumps(outline, ensure_ascii=False)}\n"
                 f"只写第 {index} 个章节: {json.dumps(plan, ensure_ascii=False)}\n"
                 f"{previous}\n"
@@ -471,6 +596,9 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 "引言用一个可判别的问题进入研究；将完整公式和推导留给方法与结果。"
                 "结果解释比较哪两种状态、哪些量保持不变、差别由何而来，以及反例会破坏哪一步。"
                 "若模型只给出中间量，点明到研究对象的实际结果还缺哪条关系。"
+                "涉及作用机制时交代活动、信息变化、行为响应、可观测结果及反事实；技术要求须由具体业务约束推导，未知参数保留为假设。"
+                "净变化必须使用一致基线并计入仍然保留的旧成本；检查一个数值边界例，避免将少计成本误写为低估收益。"
+                "区分总量与比率、私人收益与社会收益、事件发生与检测报告；考虑溢出，不能把未采用者默认当作不受影响。"
                 "结论给出这个问题的有限答案与最能区分解释的一项观测，不复述各章或逐条再列公式。"
                 "避免把多个模型、假设和结论塞进一个长段；每块最多关联两条命题，便于独立核查与修订。"
                 "正文只陈述研究内容，不叙述修订动作、版本和审阅过程。"
@@ -496,7 +624,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 return None, f"章节 {index} 缺少可用正文: {note}"
             section_unresolved.extend(as_list_of_str(raw_section.get("unresolved"))[:6])
             sections.append({"heading": plan["heading"], "level": plan["level"],
-                             "role": plan["role"], "blocks": blocks})
+                             "role": plan["role"], "question_ids": plan.get("question_ids", []), "blocks": blocks})
 
         # Abstract the actual answer and its boundary, which commonly occur at
         # the end of results/discussion, after the method has been introduced.
@@ -549,10 +677,13 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         issues = [str(issue.get("summary") or "") for issue in packet.review_issues[:16]]
         prompt = (
             f"研究问题: {packet.main_question or packet.original_request}\n"
+            f"全部子问题及回答要求: {json.dumps(packet.research_questions, ensure_ascii=False)}\n"
             f"实际核验目标与开放条件: {json.dumps(claim_basis(packet), ensure_ascii=False)}\n"
             f"可用章节功能: {json.dumps(outline, ensure_ascii=False)}\n"
             "按论证需要安排 4–7 节，保留 introduction、method、result、conclusion 并依序展开。"
             "可将文献比较纳入引言、将边界讨论纳入结果。每节给出切题的标题和论证目的。\n"
+            "各节以 question_ids 承接全部子问题及 needs；纯定义或恒等式不能代替实质答案。"
+            "作用机制须连接活动、行为、结果和反事实；技术阈值从业务约束推导。未知参数不编造。\n"
             f"已登记材料: {material}\n"
             f"审阅待改: {json.dumps(issues, ensure_ascii=False)}\n"
             "从一个可判别的问题切入，结果写清比较对象、固定前提和中间推导。"
@@ -582,7 +713,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             if row.get("role") and row["role"] != plan["role"]:
                 return None, "受限额度下稿件的章节与论证结构不符"
             row.update({"heading": plan["heading"], "level": plan["level"],
-                        "role": plan["role"]})
+                        "role": plan["role"], "question_ids": plan.get("question_ids", [])})
         manuscript = _manuscript_from_payload(payload, packet)
         return manuscript, "" if manuscript is not None else "受限额度下稿件组装失败"
 
@@ -843,6 +974,9 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 if pending:
                     problems.append(f"未核验的结论块 {block.block_id}: {', '.join(pending)}")
         full_text = _manuscript_text(manuscript)
+        if re.search(r"Traceback \(most recent call last\)|unsupported (?:syntax|expression|function)|"
+                     r"(?:SyntaxError|TypeError|NameError):|不支持的(?:表达式|语法|函数调用)", full_text, re.I):
+            problems.append("正文含原始运行错误日志，须转为研究局限说明并将诊断保留在运行记录")
         if (_has_revision_changelog(full_text) or _has_revision_changelog(manuscript.abstract)
                 or _has_revision_changelog(manuscript.title)):
             problems.append("正文含修订过程说明，应改为直接陈述研究内容")
@@ -882,6 +1016,20 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
     def _needs_from(self, manuscript: Manuscript, packet: WritingPacket,
                     problems: list[str]) -> list[ResearchNeed]:
         needs: list[ResearchNeed] = []
+        # Retry only when the research inputs change, not each time an empty
+        # answer is appended. A failed attempt stays an explicit delivery gap.
+        import hashlib
+        import json
+        basis = hashlib.sha256(json.dumps({"questions": packet.research_questions,
+            "versions": packet.input_versions, "sources": packet.sources}, ensure_ascii=False,
+            sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
+        for item in assess_research_coverage(manuscript)["missing"]:
+            needs.append(ResearchNeed(kind=NeedKind.manuscript_revision,
+                statement=f"补齐研究问题的正文回答：{item['question']}",
+                why=item["detail"], blocking=True,
+                acceptance=item["needs"] or ["以已登记证据、模型或有边界的论证回答；不足之处明确回流研究"],
+                hints={"question_id": item["question_id"],
+                       "trigger_id": "question-coverage:" + str(item["question_id"]) + ":" + basis}))
         from src.publication.references import author_metadata_problems
         withdrawn = {gap.get('source_id') for gap in manuscript.gaps
                      if gap.get('kind') == 'ineligible_reference' and gap.get('source_id')}
@@ -1011,7 +1159,13 @@ def _section_overview(section: dict) -> dict:
         if valid_table(data):
             tables.append({"title": block.get("heading"), "columns": data["header"],
                            "row_labels": [clip(str(row[0]), 80) for row in data["rows"][:30]]})
+    # Preserve definitions and actual table entries across section calls. Row
+    # labels alone lose units, cost baselines and symbol meanings.
+    definitions = [str(block.get("text") or "") for block in blocks
+                   if block.get("role") in {"definition", "method"}]
     return {"heading": section["heading"], "tables": tables,
+            "definitions": definitions,
+            "definition_tables": [block["data"] for block in blocks if valid_table(block.get("data"))],
             "paragraphs": [clip(str(block.get("text") or ""), 180) for block in blocks],
             "equations": [block["math"] for block in blocks if block.get("math")]}
 
@@ -1207,6 +1361,8 @@ def finalise_manuscript(manuscript: Manuscript, packet: WritingPacket,
     没有对应条目, 那不是格式问题而是"编造引用", 必须留在未决项里让审阅与人工看到。
     """
     from src.publication.math_content import normalize_manuscript_math
+    if packet.research_questions:
+        manuscript.research_questions = list(packet.research_questions)
     normalize_manuscript_math(manuscript)
     from src.publication.tables import normalize_tables
     normalize_tables(manuscript, inplace=True)
@@ -1403,6 +1559,7 @@ def _manuscript_from_payload(payload: dict[str, Any],
     manuscript = Manuscript(title=str(payload.get("title") or _title_of(packet)),
                             abstract=str(payload.get("abstract") or ""),
                             keywords=as_list_of_str(payload.get("keywords")),
+                            research_questions=list(packet.research_questions),
                             snapshot_id=packet.snapshot_id,
                             input_versions=dict(packet.input_versions))
     ref_kinds = {
@@ -1428,6 +1585,7 @@ def _manuscript_from_payload(payload: dict[str, Any],
         section = Section(heading=str(section_payload.get("heading")
                                       or f"{index} 未命名章节"),
                           role=str(section_payload.get("role") or ""),
+                          question_ids=as_list_of_str(section_payload.get("question_ids")),
                           level=int(section_payload.get("level", 1)) if str(section_payload.get("level", 1)) in {"1", "2", "3"} else 1)
         blocks = section_payload.get("blocks")
         for block_payload in (blocks if isinstance(blocks, list) else []):
@@ -1468,6 +1626,36 @@ def _manuscript_from_payload(payload: dict[str, Any],
     return manuscript
 
 
+def _review_issue_ids(issue):
+    return {str(ref.get("id")) if isinstance(ref, dict) else str(ref)
+            for ref in [*(issue.get("affected_refs") or []), *(issue.get("affected_ids") or []),
+                        issue.get("block_id")] if ref}
+
+
+def _metadata_revision_fields(manuscript: Manuscript, issue: dict) -> set[str]:
+    from src.publication.review_batches import FRONT_MATTER_BLOCKS
+
+    ids = _review_issue_ids(issue)
+    fields = {key for key, block_id in FRONT_MATTER_BLOCKS.items()
+              if ids.intersection({key, block_id, "manuscript." + key})}
+    locator = str(issue.get("locator") or "")
+    if re.search(r"摘要|\babstract\b", locator, re.I):
+        fields.add("abstract")
+    if re.search(r"(?:^|论文|稿件|[\s,，:：;；/])(?:标题|题目)|\b(?:manuscript\s+)?title\b", locator, re.I) \
+            and not re.search(r"表\s*\d*.*标题|table.*title|section.*title", locator, re.I):
+        fields.add("title")
+    # Legacy issues sometimes have only an exact front-matter quote. Do not
+    # redirect an explicitly anchored body finding that happens to repeat it.
+    quote = "".join(str(issue.get("quoted_text") or "").split())
+    body_ids = {block.block_id for block in manuscript.all_blocks()}
+    if not fields and quote and not ids and not any(key in locator for key in body_ids):
+        matches = {key for key in FRONT_MATTER_BLOCKS
+                   if quote in "".join(str(getattr(manuscript, key) or "").split())}
+        if len(matches) == 1:
+            fields.update(matches)
+    return fields
+
+
 def revision_targets(manuscript: Manuscript, issues: list[dict[str, Any]],
                      hints: dict[str, Any], *, limit: int | None = 12, claim_versions=None) -> list[Block]:
     blocks = manuscript.all_blocks()
@@ -1486,6 +1674,19 @@ def revision_targets(manuscript: Manuscript, issues: list[dict[str, Any]],
                 indirect.update(b.block_id for b in section.blocks)
             else:
                 indirect.update(b.block_id for b in section.blocks if any(r.id in refs for r in b.refs))
+    # A scientific correction can change a shared definition or inference. Patch
+    # the explicitly linked uses too; sharing a source alone is not dependence.
+    dependency_ids = set()
+    for issue in issues:
+        if issue.get("category") != "science":
+            continue
+        refs = {str(r.get("id")) if isinstance(r, dict) else str(r) for r in issue.get("affected_refs") or []}
+        located = [b for b in blocks if b.block_id in refs or b.block_id in str(issue.get("locator") or "")]
+        dependency_ids.update(r.id for b in located for kind, r in zip(b.ref_kinds, b.refs)
+                              if kind in {"claim", "model", "definition"})
+    indirect.update(b.block_id for b in blocks if any(
+        kind in {"claim", "model", "definition"} and r.id in dependency_ids
+        for kind, r in zip(b.ref_kinds, b.refs)))
     stale, conclusions = set(), set()
     versions = claim_versions or {}
     for section in manuscript.sections:
@@ -1670,6 +1871,7 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
         project_id=task.project_id, problem_id=task.problem_id, run_id=task.run_id,
         original_request=context.request,
         main_question=str(brief.get("main_question") or context.request),
+        research_questions=research_questions_from_brief(brief) or list(prior.get("research_questions") or []),
         subquestion_kinds=[str(s.get("kind", "")) for s in (brief.get("subquestions") or [])
                            if isinstance(s, dict)],
         deliverables=as_list_of_str(brief.get("deliverables")),

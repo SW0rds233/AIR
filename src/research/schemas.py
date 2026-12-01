@@ -774,6 +774,7 @@ class ResearchModel(BaseModel):
     natural_language: str = ""
     formal_encoding: str = ""
     claim_id: str = ""
+    question_ids: list[str] = Field(default_factory=list)
     variables: list[ModelVariable] = Field(default_factory=list)
     variable_domains: dict[str, str] = Field(default_factory=dict)
     units: dict[str, str] = Field(default_factory=dict)
@@ -925,6 +926,7 @@ class Claim(BaseModel):
     # 所属研究问题。
     # 旧数据为空 → 归属当前正在研究的问题 (由工作台过滤逻辑判定, 不猜测)。
     problem_id: str = ""
+    question_ids: list[str] = Field(default_factory=list)
     claim_type: ClaimType = ClaimType.definitional
     strategy: str = ""  # 推理方法与命题语义类型是两个维度。
     statement_role: Literal["assertion", "definition"] = "assertion"

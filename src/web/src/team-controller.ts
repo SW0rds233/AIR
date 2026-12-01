@@ -12,8 +12,8 @@
  *   (`window.AIR.research`) 单向同步 (G19: `syncSelectionFromLegacy` 已删除);
  * - 每次加载都带加载代号, 迟到响应直接丢弃。
  *
- * 迁移期它渲染进 `#workbench` 的同一个容器: 团队视图在前 (主控理解与派工), 旧工作台
- * 在后 (研究对象与产物)。旧模式被标记为兼容层, 界面如实说明它来自旧流程。
+ * 团队视图挂在 `#workbench` 的论文质量摘要之后；尚无研究投影时挂在容器开头。
+ * 派工详情按需展开，审阅阻碍仍直接展示；视图如实说明旧流程的兼容状态。
  */
 
 import { applyEvent, type EventEffect, type TeamEvent } from './events/session-events';
@@ -167,7 +167,12 @@ export function renderTeamSection(targets?: string[]): string {
 /** 业务事件到达后立即重绘团队卡片；不额外请求整份投影。 */
 export function refreshTeamSection(): void {
   const section = document.getElementById('team-section');
-  if (section) section.innerHTML = renderTeamSection();
+  if (section) {
+    const open = section.querySelector<HTMLDetailsElement>('details[data-disclosure="team-details"]')?.open;
+    section.innerHTML = renderTeamSection();
+    const details = section.querySelector<HTMLDetailsElement>('details[data-disclosure="team-details"]');
+    if (details) details.open = !!open;
+  }
 }
 
 /** 事件接入: 把后端事件交给状态层 (纯函数, 不改 DOM), 结果装入唯一 store。 */
@@ -192,7 +197,7 @@ export interface TeamMountDeps {
 }
 
 export interface TeamMount {
-  /** 加载团队角色 + 该 run 的投影, 并把区块插到 `#workbench` 最前。 */
+  /** 加载团队角色与该 run 的投影，挂在论文质量摘要之后。 */
   mount(projectId: string, runId: string): Promise<void>;
   /** 只看团队角色与真实能力 (页面打开即可用, 不查不存在的投影)。 */
   rolesOnly(): Promise<void>;
@@ -201,9 +206,7 @@ export interface TeamMount {
 /**
  * 团队区块挂载。
  *
- * 与旧工作台的关系: 团队视图插在 `#workbench` 容器的**前面** —— 先给"主控如何理解
- * 问题、派了哪些任务、谁在跑", 再给旧工作台的"研究对象与产物"。旧流程如实标注为
- * 兼容层, 不伪装成团队任务。
+ * 论文状态先于团队编排；旧流程如实标注为兼容层，不伪装成团队任务。
  */
 export function createTeamMount(deps: TeamMountDeps): TeamMount {
   async function ensureRoles() {
@@ -221,10 +224,15 @@ export function createTeamMount(deps: TeamMountDeps): TeamMount {
     section.id = 'team-section';
     section.className = 'team-section';
     section.innerHTML = renderTeamSection();
-    // 保留既有锚点: 团队视图永远在旧工作台之前, 因此插在容器**最前**
+    // Paper readiness leads; full orchestration remains available immediately below it.
     const existing = document.getElementById('team-section');
+    const wasOpen = existing?.querySelector<HTMLDetailsElement>('details[data-disclosure="team-details"]')?.open;
     if (existing && existing.parentNode === host) existing.remove();
-    host.insertBefore(section, host.firstChild);
+    const anchor = host.querySelector('[data-team-anchor]');
+    if (anchor) anchor.after(section);
+    else host.insertBefore(section, host.firstChild);
+    const details = section.querySelector<HTMLDetailsElement>('details[data-disclosure="team-details"]');
+    if (details) details.open = !!wasOpen || anchor?.getAttribute('data-team-expanded') === 'true';
   }
 
   async function rolesOnly() {

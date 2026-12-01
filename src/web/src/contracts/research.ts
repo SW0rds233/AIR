@@ -4,6 +4,7 @@
  * 这些字段的权威在 `research/schemas.py`; 前端只声明**自己真正读取**的部分
  * (多声明一个字段就等于多一处会漂移的假设)。
  */
+import type { PublicationQuality } from './publication-quality';
 
 /** 问题契约: 研究类型决定允许的方法与结论强度。 */
 export type TaskKind = 'mechanism' | 'formal_proof' | 'empirical_causal' | 'scenario';
@@ -96,6 +97,7 @@ export interface RouteRow {
 
 /** 工作台状态 (`/api/research/{project}/state`)。 */
 export interface WorkbenchState {
+  publication_quality?: PublicationQuality;
   project_id: string;
   problem_id: string;
   run_id: string;

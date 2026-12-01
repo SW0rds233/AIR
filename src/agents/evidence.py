@@ -91,11 +91,12 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         plan: dict[str, Any] = {"research_question": question, "field_key": "",
                                 "field_confidence": 0.0, "keywords": [],
                                 "concepts": [], "queries": []}
+        from src.agents.research_focus import evidence_focus_targets
+        focus_targets = evidence_focus_targets(task, context, _support_targets(task, context))
+        plan["evidence_targets"] = focus_targets
         related = [str(row.get("statement") or row.get("mechanism") or row.get("name") or "")
                    for kind in ("claim", "model") for row in context.objects.get(kind) or []]
-        from src.research.mechanisms import evidence_targets
-        links = list(dict.fromkeys(target for row in context.objects.get("claim") or []
-            for targets in evidence_targets(row).values() for target in targets))[:12]
+        links = list(dict.fromkeys(row["statement"] for row in focus_targets))
         if runtime.llm_available("evidence") and not task.budget.exceeded_by(usage):
             from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -131,7 +132,8 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             except Exception as e:
                 runtime.emit("retrieval_plan_failed", {"task_id": task.task_id, "reason": str(e)})
         if not plan["queries"]:
-            for text in [*links, *related, question]:
+            from src.research.classification import is_formal_question
+            for text in [*links, *(related if is_formal_question(question) else []), question]:
                 for query in plan_queries(goal=text, limit=2):
                     if query.text not in {row["text"] for row in plan["queries"]}:
                         plan["queries"].append({"text": query.text, "purpose": query.why})
@@ -151,10 +153,15 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     terminology.setdefault(name, []).append(variant)
         planned = plan_queries(goal=question, terminology=terminology or None,
                                limit=self.max_queries)
-        selected = choose_queries(planned, [row["text"] for row in plan["queries"]],
+        # Reserve bounded slots for different empirical needs. A long list of
+        # similar formula papers must not crowd out parameters and boundaries.
+        focused_queries = [row["statement"][:180] for row in focus_targets[:3]]
+        selected = choose_queries(planned, [*focused_queries, *[row["text"] for row in plan["queries"]]],
                                   self.max_queries)
         purposes = {row["text"]: row["purpose"] for row in plan["queries"]}
         purposes.update({row.text: row.why for row in planned})
+        purposes.update({row["statement"][:180]: f"定向核查 {row['kind']}；支持范围须逐项判定"
+                         for row in focus_targets[:3]})
         angles = {row.text: row.angle for row in planned}
         plan["queries"] = [{"text": query, "purpose": purposes.get(query, "研究问题检索"),
                             "angle": angles.get(query, "model")}
@@ -203,7 +210,9 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         if not targets or targets[0].version != task.hints.get("claim_version"):
             return self.blocked(task, "待复核的命题版本已变更或不可用", usage=usage)
         claim = targets[0]
-        query = " ".join([*claim.evidence_requirements, *claim.mechanism_links, claim.statement])
+        from src.agents.research_focus import evidence_focus_targets, select_sources_for_targets
+        focus_targets = evidence_focus_targets(task, context, [claim])
+        query = " ".join(row["statement"] for row in focus_targets) or claim.statement
         pool = {}
         for row in context.objects.get("evidence") or []:
             sid = row.get("source_id") or row.get("id")
@@ -219,7 +228,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             return self.completed(task, f"{claim.id} v{claim.version} 的可定位来源均已有该版本判定", usage=usage)
         if len(candidates) > 4:
             candidates = self.select_related(candidates, query, task, context, runtime, usage, limit=64)
-        selected = [row for row in candidates if not row.get("_semantic_rejected")][:4]
+        selected = select_sources_for_targets(candidates, focus_targets, query=query, limit=4)
         rows = self.assess_sources(task, context, runtime, usage, selected)
         changes = []
         assessed = []
@@ -240,7 +249,9 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         summary = f"复核 {claim.id} v{claim.version} 的既有资料，候选 {len(pool)} 篇，完成原文判定 {len(assessed)} 篇"
         if not assessed:
             return self.partial(task, summary, usage=usage, unresolved=["未形成当前版本的可定位语义判定"])
-        return self.completed(task, summary, changes=changes, usage=usage)
+        return self.completed(task, summary, changes=changes, usage=usage,
+                              payload={"evidence_targets": focus_targets, "assessed_sources": len(assessed),
+                                       "remaining_sources": max(0, len(candidates) - len(selected))})
 
     def _research(self, task, context, runtime, usage, tools):
         query = _query_of(task, context)
@@ -1026,6 +1037,11 @@ def _query_of(task: AgentTask, context: ContextPack) -> str:
     if hint:
         from src.research.query_planner import research_question_text
         return research_question_text(hint)
+    from src.agents.research_focus import focused_questions
+    questions = focused_questions(task, context)
+    if len(questions) == 1:
+        from src.research.query_planner import research_question_text
+        return research_question_text(questions[0]["statement"])
     for row in context.objects.get("brief") or []:
         question = str(row.get("main_question", "") or "").strip()
         if question:

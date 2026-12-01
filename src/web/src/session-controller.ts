@@ -99,8 +99,9 @@ export function createSessionController(deps: SessionDeps): SessionController {
     setText('runhint', '');
     const workbench = byId('workbench');
     if (workbench) {
-      workbench.innerHTML = '<div class="empty">新会话：尚未关联理论研究项目。' +
-        '启动一次理论研究，或在高级选项里填写项目 ID 后点「加载工作台」。</div>';
+      workbench.innerHTML = '<div class="empty">新的研究从一个清晰的问题开始。' +
+        '描述问题并启动后，这里将展示论文质量、待补证据与下一步。' +
+        '<br>继续已有项目，可选择顶部历史会话，或在高级选项中加载项目。</div>';
     }
     deps.setMode('idle');
     deps.setStatus('就绪', '');
@@ -207,7 +208,7 @@ export function createSessionController(deps: SessionDeps): SessionController {
         const sel = byId<HTMLSelectElement>('hist');
         if (!sel) return;
         const prev = sessionId();
-        sel.innerHTML = '<option value="">+ 历史会话</option>';
+        sel.innerHTML = '<option value="">当前新会话</option>';
         (d.conversations || []).forEach((c: any) => {
           const view = historyOption(c);
           const opt = document.createElement('option');

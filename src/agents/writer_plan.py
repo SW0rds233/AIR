@@ -8,16 +8,17 @@ from typing import Any
 
 from src.publication.references import research_citation_eligible
 from src.publication.schemas import WritingPacket
+from src.publication.research_coverage import plan_question_coverage
 
 
 def build_paper_outline(packet: WritingPacket) -> list[dict[str, str | int]]:
     """Plan the argument from the registered result state, not a claimed result."""
-    settled = any(str(row.get("status")) in {"supported", "refuted"}
+    settled = any(str(row.get("status")) in {"supported", "refuted"} and row.get("statement_role") != "definition"
                   for row in packet.claims)
     finding = ("研究结果与证据链" if settled else
                "候选机制与可检验命题" if packet.claims or packet.models else
                "证据现状与未决问题")
-    return [
+    return plan_question_coverage([
         {"heading": "引言", "level": 1, "role": "introduction",
          "purpose": "从需要解释的现象或两种不同预测入手，指出已有解释缺少哪一步，再提出本文能够回答的问题。"},
         {"heading": "相关研究与研究缺口", "level": 1, "role": "literature",
@@ -35,7 +36,7 @@ def build_paper_outline(packet: WritingPacket) -> list[dict[str, str | int]]:
          "purpose": "选取会改变核心结论的一个前提，比较它成立和失效时的预测，给出能够区分两者的观测或实验。"},
         {"heading": "结论", "level": 1, "role": "conclusion",
          "purpose": "用读者关心的量回答开篇问题，说清推导止于哪一环，以及这对解释结果有什么影响。"},
-    ]
+    ], packet.research_questions)
 
 
 def refine_outline(raw: Any, baseline: list[dict[str, str | int]]) -> list[dict[str, str | int]]:
@@ -51,6 +52,7 @@ def refine_outline(raw: Any, baseline: list[dict[str, str | int]]) -> list[dict[
             or sorted(roles, key=order.index) != roles):
         return baseline
     refined = []
+    known_questions = {key for plan in baseline for key in plan.get("question_ids") or []}
     for index, row in enumerate(rows):
         heading = str(row.get("heading") or "").strip()
         purpose = str(row.get("purpose") or "").strip()
@@ -60,7 +62,16 @@ def refine_outline(raw: Any, baseline: list[dict[str, str | int]]) -> list[dict[
         if any(section["heading"] == heading for section in refined):
             return baseline
         level = 2 if index and roles[index] == roles[index - 1] else 1
-        refined.append({"role": row["role"], "heading": heading, "purpose": purpose, "level": level})
+        question_ids = row.get("question_ids") if isinstance(row.get("question_ids"), list) else []
+        refined.append({"role": row["role"], "heading": heading, "purpose": purpose, "level": level,
+                        "question_ids": list(dict.fromkeys(key for key in question_ids
+                                                          if isinstance(key, str) and key in known_questions))})
+    # Preserve all planned questions when the model merges or renames sections.
+    for plan in baseline:
+        for key in plan.get("question_ids") or []:
+            if not any(key in row["question_ids"] for row in refined):
+                candidates = [row for row in refined if row["role"] == plan["role"]]
+                (candidates or [row for row in refined if row["role"] == "result"])[0]["question_ids"].append(key)
     return refined
 
 

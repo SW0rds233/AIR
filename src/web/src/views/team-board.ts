@@ -238,11 +238,12 @@ export function renderTeamBoard(store: ResearchStore): string {
     '</div>'
   );
   return (
+    '<details class="wb-disclosure" data-disclosure="team-details"><summary>团队任务与运行记录<span>查看分工、状态与能力</span></summary>' +
     renderSupervisorHeader(store) +
     '<div class="wb-section"><h3>团队状态</h3>' +
     renderRoleStatusBar(statuses) + filters + '</div>' +
     '<div class="wb-section"><h3>任务</h3>' + renderTaskTable(tasks) + '</div>' +
-    renderRoleCapabilities(store.entities.roles) +
+    renderRoleCapabilities(store.entities.roles) + '</details>' +
     renderIssuePanel(store)
   );
 }

@@ -94,10 +94,11 @@ class Section(BaseModel):
     blocks: list[Block] = Field(default_factory=list)
     #: 章节角色 (引言/方法/结论…), 由任务画像与论证结构决定, 不套固定模板。
     role: str = ""
+    question_ids: list[str] = Field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {"section_id": self.section_id, "heading": self.heading,
-                "level": self.level, "role": self.role,
+                "level": self.level, "role": self.role, "question_ids": list(self.question_ids),
                 "blocks": [b.to_dict() for b in self.blocks]}
 
 
@@ -116,6 +117,7 @@ class Manuscript(BaseModel):
     title: str = ""
     abstract: str = ""
     keywords: list[str] = Field(default_factory=list)
+    research_questions: list[dict[str, Any]] = Field(default_factory=list)
     sections: list[Section] = Field(default_factory=list)
     status: ManuscriptStatus = ManuscriptStatus.draft
     #: 稿件所依赖的研究快照 (过期即 stale, 界面须明确标记)。
@@ -162,6 +164,7 @@ class Manuscript(BaseModel):
             "manuscript_id": self.manuscript_id, "version": self.version,
             "title": self.title, "abstract": self.abstract,
             "keywords": list(self.keywords),
+            "research_questions": list(self.research_questions),
             "sections": [s.to_dict() for s in self.sections],
             "status": self.status.value, "snapshot_id": self.snapshot_id,
             "input_versions": dict(self.input_versions),
@@ -187,6 +190,7 @@ class WritingPacket(BaseModel):
     original_request: str = ""
     main_question: str = ""
     subquestion_kinds: list[str] = Field(default_factory=list)
+    research_questions: list[dict[str, Any]] = Field(default_factory=list)
     deliverables: list[str] = Field(default_factory=list)
     output_language: str = ""
     #: 结果快照: 命题/模型/义务/验证的**只读**投影 (带版本)。
@@ -218,6 +222,7 @@ class WritingPacket(BaseModel):
             "original_request": self.original_request,
             "main_question": self.main_question,
             "subquestion_kinds": list(self.subquestion_kinds),
+            "research_questions": list(self.research_questions),
             "deliverables": list(self.deliverables),
             "output_language": self.output_language,
             "claims": list(self.claims), "models": list(self.models),

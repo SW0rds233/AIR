@@ -24,19 +24,20 @@
     <span class="logo">AIR</span>
     <h1>AIR智能体研究系统</h1>
   </div>
-  <span class="badge" id="modebadge">统一研究入口 · 多智能体 · 对话式协作</span>
+  <span class="badge" id="modebadge">从研究问题到可追溯论文</span>
   <div class="header-controls">
-    <label class="sel-label" for="hist">会话</label>
+    <button id="btn-new-session" type="button">新建研究</button>
+    <label class="sel-label" for="hist">历史</label>
     <select id="hist" title="切换到历史会话并继续工作">
-      <option value="">+ 历史会话</option>
+      <option value="">当前新会话</option>
     </select>
     <label class="sel-label" for="ctx">主题</label>
-    <select id="ctx" title="切换综述研究上下文">
+    <select id="ctx" title="切换已有研究主题">
       <option value="">+ 新主题</option>
     </select>
     <button id="btn-del" class="ghost">删除会话</button>
   </div>
-  <span id="status">就绪</span>
+  <span id="status" role="status" aria-atomic="true">就绪</span>
 </header>
 
 <details class="adv">
@@ -47,11 +48,11 @@
     因此资料库、检索范围、附件、本机路径等入口**始终可见**, 不再按模式隐藏。
   -->
   <div class="adv-row" id="topicrow">
-    <input type="text" id="topic" placeholder="精确主题（可选）">
-    <input type="text" id="keywords" placeholder="关键词，逗号分隔（可选）">
-    <input type="text" id="subtopics" placeholder="子主题，逗号分隔（可选）">
+    <input type="text" id="topic" aria-label="精确主题" placeholder="精确主题（可选）">
+    <input type="text" id="keywords" aria-label="检索关键词，逗号分隔" placeholder="关键词，逗号分隔（可选）">
+    <input type="text" id="subtopics" aria-label="子主题，逗号分隔" placeholder="子主题，逗号分隔（可选）">
     <input type="number" id="maxrev" value="3" min="1" max="10" style="width:80px" title="最大修订轮次">
-    <label>轮次</label>
+    <label for="maxrev">轮次</label>
     <label><input type="checkbox" id="skipret"> 跳过检索(复用缓存)</label>
   </div>
   <div class="adv-row" id="projectrow">
@@ -108,7 +109,7 @@
     </div>
     <div id="log"></div>
     <div id="inputbar">
-      <textarea id="reply" rows="1" placeholder="用中文描述研究问题；系统会扩展中英文检索词。回车启动"></textarea>
+      <textarea id="reply" rows="1" aria-label="研究问题或补充要求" placeholder="描述研究问题、预期论文与可用资料。回车发送，Shift + 回车换行"></textarea>
       <button id="btn-send">启动</button>
       <button id="btn-stop" class="danger" disabled>停止</button>
     </div>
@@ -138,7 +139,7 @@
          子控件对用户和浏览器用例都不可见 (表现为"入口在但控件用不了")。 -->
     <div id="pathrow" class="path-import">
       <div class="path-import-head">从本机路径添加资料（只登记引用，不复制文件）</div>
-      <textarea id="libpaths" rows="3"
+      <textarea id="libpaths" rows="3" aria-label="本机资料路径，每行一条"
         placeholder="每行一条：D:\papers\brc1949.pdf 或 D:\papers\（可含多个路径）"></textarea>
       <div class="adv-row">
         <button class="ghost" id="btn-lib-choose-folder" type="button">从文件管理器选取文件夹</button>
@@ -171,8 +172,8 @@
       <div id="preview-body"><div class="empty">在左侧描述研究，运行进度将在这里更新；选择文件后可阅读完整内容。</div></div>
     </div>
     <div id="workbench" style="display:none" role="tabpanel">
-      <div class="empty">科研工作台：启动一次研究后，这里显示问题规格、结论状态表、
-        未决义务、证据定位、实验规格、研究路线与交付门槛。<br><br>
+      <div class="empty">科研工作台：启动研究后，查看当前稿的交付阻碍、审阅覆盖、
+        研究问题与正文的对应关系，以及每项结论的证据。<br><br>
         也可以点「加载工作台」查看已有项目。</div>
     </div>
     <div id="library" role="tabpanel" style="display:none">

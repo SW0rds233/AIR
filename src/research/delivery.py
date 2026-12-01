@@ -73,6 +73,7 @@ class DeliveryAssessment:
     unresolved: list[str] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    question_coverage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         from src.research.package import gate_manifest_fields
@@ -80,6 +81,7 @@ class DeliveryAssessment:
             "level": self.level, "accepted": self.accepted,
             "blocking": list(self.blocking), "unresolved": list(self.unresolved),
             "counts": dict(self.counts), "notes": list(self.notes),
+            "question_coverage": dict(self.question_coverage),
             "theory_passed": bool(self.theory and self.theory.passed),
             "delivery_passed": bool(self.delivery and self.delivery.passed),
             "publication_passed": bool(self.publication and self.publication.passed),
@@ -100,6 +102,7 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
                     compile_status: str = "", blocks: list[Any] | None = None,
                     latex_source: str = "",
                     checklist: dict[str, Any] | None = None,
+                    research_questions: list[dict[str, Any]] | None = None,
                     on_skip=None) -> DeliveryAssessment:
     """按三道门槛评估当前产出, 返回等级与理由 (不写任何状态)。"""
     snapshot = snapshot_from_store(store, project_id=project_id, problem_id=problem_id,
@@ -108,6 +111,12 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
     from src.publication.schemas import Manuscript
     from src.publication.references import cited_reference_rows
     row = latest_manuscript_row(store, problem_id=problem_id)
+    from src.publication.research_coverage import assess_research_coverage, research_questions_from_brief
+    if research_questions is None:
+        runs = [r for r in store.list_latest("team_run") or [] if r.get("problem_id") == problem_id]
+        latest = max(runs, key=lambda r: str(r.get("saved_at") or "")) if runs else {}
+        research_questions = research_questions_from_brief(latest.get("brief") or {}) or None
+    question_coverage = assess_research_coverage(row, expected_questions=research_questions)
     if blocks is None:
         payload = row.get("manuscript") if isinstance(row.get("manuscript"), dict) else row
         if payload:
@@ -124,6 +133,16 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
         manuscript_md, snapshot, references=list(references),
         compile_status=compile_status, blocks=blocks, checklist=checklist,
         latex_source=latex_source)
+    if question_coverage["status"] == "incomplete":
+        publication.passed = False
+        publication.reasons.extend(
+            f"研究问题尚无实质正文映射：{item['question']}" for item in question_coverage["missing"])
+        if question_coverage["invalid_question_ids"]:
+            publication.reasons.append("稿件引用了未登记的研究问题，须核对问题范围")
+        if question_coverage["scope_changed"]:
+            publication.reasons.append("稿件的问题范围或回答要求与当前研究任务不一致")
+        if question_coverage["scope_untracked"]:
+            publication.reasons.append("旧稿未登记问题范围，须复核与当前研究任务的一致性")
     if row and blocks:
         identity = manuscript_identity(row)
         current_issues = [issue for issue in store.list_latest("review_issue")
@@ -138,6 +157,7 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
         level=level,
         accepted=bool(theory.passed and delivery.passed and publication.passed),
         theory=theory, delivery=delivery, publication=publication,
+        question_coverage=question_coverage,
         blocking=[*theory.reasons, *delivery.reasons, *publication.reasons],
         unresolved=[*theory.unresolved, *delivery.unresolved,
                     *publication.unresolved],

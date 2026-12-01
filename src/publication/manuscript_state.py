@@ -12,6 +12,13 @@ def manuscript_identity(row: dict) -> dict:
                     ("block_id", "role", "heading", "text", "math", "data", "refs", "ref_kinds")}
                    for block in section.get("blocks", [])],
     } for section in row.get("sections", [])]
+    # Empty additions preserve legacy fingerprints; changed question scope must
+    # invalidate the review of a previously narrower manuscript.
+    if row.get("research_questions"):
+        content["research_questions"] = row["research_questions"]
+    for section, original in zip(content["sections"], row.get("sections", [])):
+        if original.get("question_ids"):
+            section["question_ids"] = original["question_ids"]
     digest = hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True,
                                       separators=(",", ":")).encode("utf-8")).hexdigest()
     return {"manuscript_id": row.get("manuscript_id") or row.get("id") or "",

@@ -559,6 +559,13 @@ class AgentRuntime:
                                    problem_id=problem_id or "",
                                    run_id=run_id)
 
+    def review_checkpoint_service(self, *, problem_id: str = "", run_id: str = ""):
+        """Persist validated review scopes without committing research conclusions."""
+        from src.publication.review_batches import ReviewCheckpointService
+
+        return ReviewCheckpointService(store=self.research_store,
+                                       problem_id=problem_id, run_id=run_id)
+
     def _resolve_llm(self, stage: str) -> Any:
         """解析某个角色的模型 (缓存); 工厂返回 None 或抛错都如实记为该角色无模型。"""
         key = str(stage or "")

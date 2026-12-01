@@ -77,8 +77,8 @@
     background: var(--card); border: 1px solid var(--border); border-radius: 10px;
     display: flex; flex-direction: column; min-height: 0; overflow: hidden;
   }
-  .panel.chat { flex: 0 0 42%; }
-  .panel.output { flex: 1; }
+  .panel.chat { flex: 0 0 38%; min-width: 0; }
+  .panel.output { flex: 1; min-width: 0; }
   .panel-head {
     display: flex; align-items: center; gap: 8px; padding: 8px 12px;
     border-bottom: 1px solid var(--border); font-weight: 600; font-size: 13px;
@@ -95,8 +95,8 @@
     font-family: inherit; flex: 0 0 auto; white-space: nowrap;
   }
   .tab.active { background: var(--primary-soft); color: var(--primary); border-color: #c7ddfd; }
-  .tab:focus-visible, .claim-link:focus-visible, button:focus-visible {
-    outline: 2px solid var(--primary); outline-offset: 1px;
+  :is(button, a, summary, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--primary); outline-offset: 3px;
   }
 
   /* Narrow windows stack the two panels while keeping each scroll region bounded. */
@@ -112,6 +112,19 @@
   @media (max-width: 720px) {
     .scope-field, .scope-info, .scope-hint { flex: 1 1 100%; }
     .scope-field select { flex: 1 1 auto; max-width: none; }
+    header { padding: 10px 12px; gap: 8px; }
+    .header-controls { margin-left: 0; flex: 1 1 100%; }
+    .header-controls select { min-width: 0; max-width: 130px; }
+    #status { text-align: left; }
+    main { padding: 8px; }
+    .panel.output { flex-basis: 65vh; }
+    .adv-row > input { max-width: 100%; }
+    .research-scope { padding: 8px 12px; }
+    #preview, #workbench, #library, #paper, #files { padding: 12px; }
+  }
+  @media (pointer: coarse) {
+    button, select, input[type=text], input[type=number], .attach-pick { min-height: 44px; }
+    summary { min-height: 44px; }
   }
 
   /* 表格长内容可横向滚动; 长文本可展开查看 */

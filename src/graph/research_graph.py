@@ -803,12 +803,15 @@ class TeamRun:
         """用交付门槛复核"主控说可以交付"这件事 (失败即降级, 并给出理由)。"""
         from src.research.delivery import apply_review_gate, assess_delivery, delivery_stop_reason
         from src.research.snapshot import manuscript_markdown
+        from src.publication.research_coverage import research_questions_from_brief
 
         store = self.task_store.store
         try:
             assessment = assess_delivery(
                 store, project_id=self.project_id, problem_id=self.problem_id,
                 run_id=self.run_id, manuscript_md=manuscript_markdown(store, problem_id=self.problem_id),
+                research_questions=(research_questions_from_brief(self.outcome.brief.to_dict()) or None
+                                    if hasattr(self.outcome.brief, "to_dict") else None),
                 compile_status="deferred",
                 on_skip=lambda payload: self.runtime.emit(
                     "snapshot_export_incomplete", payload))

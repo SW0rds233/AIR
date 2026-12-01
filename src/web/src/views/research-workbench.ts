@@ -1,4 +1,5 @@
 /** 研究对象与进度的工作台视图。 */
+import type { PublicationQuality } from '../contracts/publication-quality';
 
 /** 工作台状态里的一条结论 (只列出界面真正读取的字段)。 */
 export interface WorkbenchClaim {
@@ -83,6 +84,7 @@ export interface WorkbenchModelSelectionClaim {
 }
 
 export interface WorkbenchData {
+  publication_quality?: PublicationQuality;
   project_id?: string;
   problem_id?: string;
   /** R6: 运行身份与分支身份 (与产物清单/manifest 同一个值) */
@@ -172,7 +174,7 @@ const COVERAGE_LABEL: Record<string, string> = {
 
 const SUPPORT_RELATION_LABEL: Record<string, string> = {
   insufficient: '不足（未建立支持）', supports: '支持', contradicts: '反对',
-  partially_supports: '部分支持', background: '背景',
+  partially_supports: '部分支持', background: '背景', context: '背景', relevant: '相关', related: '相关',
 };
 
 const EXECUTION_LABEL: Record<string, string> = {

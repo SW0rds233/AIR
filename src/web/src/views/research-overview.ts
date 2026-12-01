@@ -1,6 +1,7 @@
 /** 研究工作台总览的纯视图逻辑。 */
 
 import type { WorkbenchData } from './research-workbench';
+import { renderPublicationQuality } from './publication-quality';
 import {
   claimDetailRow as wbClaimDetailRow,
   coverageLabel,
@@ -161,7 +162,7 @@ export function renderCapabilityCard(d: any): string {
 
 /**
  * 整个研究工作台总览的 HTML (不含团队区块: 团队区块由 `team-controller` 单独挂载,
- * 且永远插在 `#workbench` 容器最前)。
+ * 挂在论文质量摘要之后)。
  *
  * 迁移前这是 `app.ts::renderWorkbench`, 其中唯一的状态是"哪条结论详情展开了"; 现在
  * 由调用方通过 `source.openClaimId()` 传入, 视图自身无状态。
@@ -185,8 +186,8 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
 
   // 状态总览
   parts.push(
-    '<div class="wb-section"><h3>研究问题<span class="wb-count">项目 ' + wbEsc(d.project_id) + '</span></h3>' +
-    '<div class="wb-note" style="font-size:12px;color:var(--text)">' + wbEsc(problem) + '</div>' +
+    '<div class="wb-section research-heading"><span class="quality-eyebrow">科研工作台</span><h2>' + wbEsc(problem) + '</h2>' +
+    '<div class="wb-note">项目 ' + wbEsc(d.project_id) + '</div>' +
     (Object.keys(spec.variable_domains || {}).length
       ? '<div class="wb-note">变量域: ' + wbEsc(Object.entries(spec.variable_domains)
           .map(([k, v]) => k + ' ∈ ' + v).join('、')) + '</div>' : '') +
@@ -195,12 +196,11 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
     '</div>'
   );
 
-  // 问题类型能力声明与领域模型
-  parts.push(renderCapabilityCard(d));
+  parts.push(renderPublicationQuality(d));
 
   // 进度统计
   const stats = [
-    ['已成立结论', objects.claims_supported, 'supported'],
+    ['已获支持结论', objects.claims_supported, 'supported'],
     ['被否定结论', objects.claims_refuted, 'refuted'],
     ['未决/受阻', (objects.claims_open || 0) + (objects.claims_blocked || 0), 'blocked'],
     ['未关闭义务', objects.obligations_open, ''],
@@ -210,21 +210,23 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
     ['动作/上限', (budget.actions_used || 0) + '/' + (budget.max_actions || 0), ''],
   ];
   parts.push(
-    '<div class="wb-section"><h3>进度' +
+    '<details class="wb-disclosure" data-disclosure="research-method"><summary>研究方法与运行统计<span>模型、预算与活动记录</span></summary>' +
+    renderCapabilityCard(d) +
+    '<div class="wb-section"><h3>运行统计' +
     (budget.done ? '<span class="wb-count">研究循环已结束</span>' :
                    '<span class="wb-count">研究循环进行中</span>') +
     '</h3><div class="wb-grid">' +
     stats.map(([k, v, cls]) =>
       '<div class="stat"><div class="k">' + k + '</div><div class="v ' + cls + '">' +
       (v === undefined || v === null ? 0 : v) + '</div></div>').join('') +
-    '</div></div>'
+    '</div></div></details>'
   );
 
   // 当前动作与缺口
   const decisions = d.decisions || [];
   if (decisions.length || (d.gaps || []).length) {
     const last = decisions.length ? decisions[decisions.length - 1] : null;
-    parts.push('<div class="wb-section"><h3>当前在做什么</h3>');
+    parts.push('<div class="wb-section" id="wb-gaps"><h3>当前动作与研究缺口</h3>');
     if (last) {
       parts.push('<div class="wb-note" style="color:var(--text)">最近动作: <b>' +
         wbEsc(last.action) + '</b>' + (last.target_gap ? '（针对缺口 ' + wbEsc(last.target_gap) + '）' : '') +
@@ -241,15 +243,15 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
 
   // 研究过程事件
   if (events.length) {
-    parts.push('<div class="wb-section"><h3>研究过程<span class="wb-count">最近 ' +
-      events.length + ' 条</span></h3><div class="wb-events">' +
+    parts.push('<details class="wb-disclosure" data-disclosure="research-events"><summary>研究过程<span>最近 ' +
+      events.length + ' 条记录</span></summary><div class="wb-events">' +
       events.slice().reverse().map((e: any) =>
         '<div class="wb-event"><span class="seq">#' + wbEsc(e.seq) + '</span><span>' +
-        wbEsc(e.detail) + '</span></div>').join('') + '</div></div>');
+        wbEsc(e.detail) + '</span></div>').join('') + '</div></details>');
   }
 
   // 结论状态表
-  parts.push('<div class="wb-section"><h3>结论状态表<span class="wb-count">' +
+  parts.push('<div class="wb-section" id="wb-claims"><h3>结论与论证<span class="wb-count">' +
     claims.length + ' 条</span></h3>');
   if (!claims.length) {
     parts.push('<div class="empty">尚无结论</div>');
@@ -282,7 +284,7 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
   parts.push('</div>');
 
   // 未决义务
-  parts.push('<div class="wb-section"><h3>证明义务<span class="wb-count">' +
+  parts.push('<div class="wb-section" id="wb-obligations"><h3>待完成的论证<span class="wb-count">' +
     obligations.length + ' 条</span></h3>');
   if (!obligations.length) {
     parts.push('<div class="empty">尚无义务</div>');
@@ -308,8 +310,8 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
 
   // 证据定位
   if (evidence.length) {
-    parts.push('<div class="wb-section"><h3>证据与定位<span class="wb-count">' +
-      evidence.length + ' 条</span></h3>' +
+    parts.push('<div class="wb-section" id="wb-evidence"><h3>证据与定位<span class="wb-count">' +
+      evidence.length + ' 条</span></h3><p class="wb-note">相关材料用于发现线索；只有经过支持关系判定的证据才能支撑对应结论。来源存在不等于结论成立。</p>' +
       '<table class="wb"><tr><th>来源</th><th>定位</th><th>关系</th><th>判定依据</th>' +
       '<th>可信度</th></tr>' +
       evidence.map((e: any) =>
@@ -322,6 +324,8 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
         '<td>' + wbEsc(e.credibility) +
           (e.existence_verified ? '<div class="wb-note">存在性已核</div>' : '') + '</td></tr>').join('') +
       '</table></div>');
+  } else {
+    parts.push('<div class="wb-section" id="wb-evidence"><h3>证据与定位</h3><p class="wb-note">尚无证据记录。补充文献后，仍需核验来源、定位及其与结论的支持关系。</p></div>');
   }
 
   // 验证记录
@@ -418,7 +422,7 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
 
   // 对象级操作
   parts.push(
-    '<div class="wb-section"><h3>人工介入与调整</h3>' +
+    '<div class="wb-section wb-feedback" id="wb-feedback"><h3>调整研究要求</h3>' +
     '<div class="adv-row"><label>调整范围 <select id="wbfeedbackscope" aria-label="人工调整范围">' +
     '<option value="object">修订指定研究对象</option>' +
     '<option value="sources">补充或调整文献检索</option>' +
@@ -440,11 +444,11 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
     '</select></label>' +
     '</div>' +
     '<div class="adv-row">' +
-    '<input type="text" id="wbfeedback" placeholder="反馈：如「不要假设 x ∈ real」/「这个结论请给反例」" style="flex:2">' +
-    '<button class="ghost" data-action="submitWorkbenchFeedback">施加反馈</button>' +
+    '<input type="text" id="wbfeedback" aria-label="具体研究调整要求" placeholder="例如：为这一结论补充反证，或重新审阅当前稿" style="flex:2">' +
+    '<button data-action="submitWorkbenchFeedback">提交调整</button>' +
     '</div>' +
     '<div class="adv-row">' +
-    '<input type="text" id="wbsnapid" placeholder="快照 ID（留空取最新）">' +
+    '<input type="text" id="wbsnapid" aria-label="派生问题所用快照 ID，留空取最新" placeholder="快照 ID（留空取最新）">' +
     '<button class="ghost" data-action="forkFromWorkbench">从快照派生新问题</button>' +
     '<button class="ghost" data-action="refreshWorkbench">刷新工作台</button>' +
     '</div>' +
@@ -453,5 +457,7 @@ export function renderResearchOverview(d: any, source: ResearchOverviewSource): 
     '</div>'
   );
 
-  return parts.join('');
+  // Keep large scientific tables within the panel on narrow screens.
+  return parts.join('').replace(/<table class="wb"[^>]*>/g, '<div class="wb-wrap" tabindex="0" role="region" aria-label="研究数据表，可横向滚动">$&')
+    .replace(/<\/table>/g, '</table></div>');
 }

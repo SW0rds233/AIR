@@ -1,0 +1,63 @@
+"""Read-only publication maturity projection with exact manuscript provenance."""
+from __future__ import annotations
+
+from src.publication.manuscript_state import manuscript_identity
+from src.publication.research_coverage import assess_research_coverage, research_questions_from_brief
+
+
+def publication_quality(manuscript: dict, run: dict) -> dict:
+    draft = manuscript.get("manuscript", manuscript)
+    identity = manuscript_identity(manuscript) if draft else {}
+    delivery = dict(run.get("delivery") or {})
+    stored_review = delivery.get("review") or {}
+    results = run.get("results") or {}
+    reviews = [results[tid].get("payload") or {} for tid in run.get("task_order") or []
+               if tid in results and results[tid].get("agent") == "review"]
+    attempt = reviews[-1] if reviews else stored_review.get("latest_attempt") or stored_review
+    semantic = next((r for r in reversed(reviews) if r.get("semantic_reviewed")), None)
+    semantic = semantic or (stored_review if stored_review.get("semantic_reviewed") else {})
+    reviewed = semantic.get("reviewed_manuscript") or {}
+    current = bool(identity.get("content_hash") and reviewed.get("content_hash") == identity["content_hash"]
+                   and reviewed.get("manuscript_id") == identity.get("manuscript_id"))
+    attempt_identity = attempt.get("reviewed_manuscript") or {}
+    attempt_current = bool(identity and attempt_identity.get("content_hash") == identity.get("content_hash")
+                           and attempt_identity.get("manuscript_id") == identity.get("manuscript_id"))
+    coverage = (attempt.get("review_coverage") or {}) if attempt_current else {}
+    declared = research_questions_from_brief(run.get("brief") or {})
+    questions = assess_research_coverage(draft, expected_questions=declared or None)
+    if questions["scope_changed"] or questions["scope_untracked"]:
+        current = False
+    blocking = list(delivery.get("blocking") or [])
+    if draft and not current:
+        blocking.append("最新稿件尚未完成有效语义审阅")
+    if questions["status"] == "incomplete":
+        blocking.append("部分研究问题尚未关联正文")
+    if questions["scope_changed"]:
+        blocking.append("研究问题范围或回答要求已变化，旧稿审阅不能沿用")
+    if questions["scope_untracked"]:
+        blocking.append("旧稿未登记问题范围，须复核与当前研究任务的一致性")
+    accepted = bool(delivery.get("accepted") and current and semantic.get("accepted")
+                    and questions["status"] != "incomplete")
+    level = delivery.get("level") or ("论文草稿（尚未评估）" if draft else "尚无稿件")
+    if not accepted and level == "完整论文":
+        level = "论文草稿（待复核）"
+    return {
+        "manuscript": {"version": draft.get("version"), "title": draft.get("title") or ""},
+        "delivery": {"level": level, "accepted": accepted, "blocking": list(dict.fromkeys(blocking))},
+        "review": {"score": semantic.get("score"),
+                   "threshold": run.get("review_threshold", stored_review.get("threshold")),
+                   "current": current if semantic else None, "semantic_reviewed": bool(current and semantic),
+                   "decision": semantic.get("decision") if current else "unreviewed",
+                   "reviewed_version": reviewed.get("version"),
+                   "coverage": {"completed": coverage.get("completed"), "total": coverage.get("total"),
+                                "status": coverage.get("status"),
+                                "followup_plan_pending": coverage.get("followup_plan_pending", False)}},
+        "question_coverage": questions,
+    }
+
+
+def quality_from_store(store, *, problem_id: str) -> dict:
+    from src.research.snapshot import latest_manuscript_row
+    rows = [row for row in store.list_latest("team_run") or [] if row.get("problem_id") == problem_id]
+    run = max(rows, key=lambda row: str(row.get("saved_at") or "")) if rows else {}
+    return publication_quality(latest_manuscript_row(store, problem_id=problem_id), run)

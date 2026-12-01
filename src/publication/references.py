@@ -45,9 +45,13 @@ def normalize_doi(value: str) -> str:
 
 
 def citation_eligible(source: dict[str, Any]) -> bool:
+    from src.publication.primary_sources import verified_primary_document
+    kind = source.get("publication_type")
+    primary = kind in {"policy", "government-document", "statistical-release", "dataset"}
     return (source.get("publication_status") == "published"
             and bool(source.get("publication_verified_by"))
-            and source.get("publication_type") in {"journal-article", "proceedings-article", "book", "monograph", "book-chapter", "thesis", "standard", "report"}
+            and (verified_primary_document(source) if primary else kind in {
+                "journal-article", "proceedings-article", "book", "monograph", "book-chapter", "thesis", "standard", "report"})
             and "arxiv" not in str(source.get("venue", "")).lower()
             and (bool(source.get("venue")) if source.get("publication_type") in {
                 "journal-article", "proceedings-article"} else bool(source.get("publisher")))
@@ -142,8 +146,10 @@ def format_reference(source: dict[str, Any]) -> str:
     authors, venue = _authors(_author_rows(source)), str(source.get("venue") or "")
     code = {"journal-article": "J", "journal": "J", "proceedings-article": "C", "conference": "C",
             "book": "M", "monograph": "M", "book-chapter": "M", "thesis": "D",
-            "standard": "S", "report": "R", "webpage": "EB", "web-page": "EB"}.get(kind, "Z")
-    online = str(source.get('medium') or '').upper() == 'OL'
+            "standard": "S", "report": "R", "webpage": "EB", "web-page": "EB",
+            "policy": "EB", "government-document": "EB", "statistical-release": "R", "dataset": "DS"}.get(kind, "Z")
+    from src.publication.primary_sources import primary_source_kind
+    online = str(source.get('medium') or '').upper() == 'OL' or bool(primary_source_kind(source) and source.get('url'))
     entry = f"{authors}. {title}[{code}{'/OL' if online else ''}]"
     if code == "J":
         entry += ". " + venue + f", {year}"

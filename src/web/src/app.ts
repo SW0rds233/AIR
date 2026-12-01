@@ -369,7 +369,15 @@ function refreshWorkbench() {
 
 function writeWorkbench(html: string) {
   const el = byId('workbench');
-  if (el) el.innerHTML = html;
+  if (!el) return;
+  const expanded = new Set(Array.from(el.querySelectorAll<HTMLDetailsElement>('details[data-disclosure][open]'))
+    .map(detail => detail.dataset.disclosure));
+  el.innerHTML = html;
+  el.querySelectorAll<HTMLDetailsElement>('details[data-disclosure]').forEach(detail => {
+    detail.open = expanded.has(detail.dataset.disclosure);
+  });
+  const teamAnchor = el.querySelector<HTMLElement>('[data-team-anchor]');
+  if (teamAnchor && expanded.has('team-details')) teamAnchor.dataset.teamExpanded = 'true';
 }
 
 function renderWorkbench(d: any) {
@@ -924,6 +932,12 @@ function bindStaticHandlers() {
   // 处理器 (浏览器报 "Executing inline event handler violates CSP"), 页面加载正常
   // 但按钮全部失效。事件必须在打包后的模块里显式绑定。
   on('hist', 'change', () => sessions.onHistoryChange());
+  on('btn-new-session', 'click', () => {
+    const history = byId<HTMLSelectElement>('hist');
+    if (history) history.value = '';
+    sessions.newSession();
+    byId('reply')?.focus();
+  });
   on('ctx', 'change', onContextChange);
   on('btn-del', 'click', () => sessions.deleteSession());
   on('btn-copy-projid', 'click', copyProjectId);

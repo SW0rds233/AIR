@@ -34,23 +34,32 @@ def classify_source(paper: dict) -> SourceEvidence:
     venue = (paper.get("venue") or paper.get("source") or "").strip()
     blob = f"{title} {venue}".lower()
     kind = SourceKind.other
+    from src.publication.primary_sources import primary_source_kind
+    from src.publication.references import BIBLIO_FIELDS
+    primary = primary_source_kind(paper)
+    explicit = str(paper.get("publication_type") or paper.get("source_type") or paper.get("source_kind") or "")
     if any(h in blob for h in _PREPRINT_HINTS):
         kind = SourceKind.preprint
-    elif any(h in blob for h in _DATASET_HINTS):
+    elif primary in {"statistical-release", "dataset"} or explicit == "dataset" or any(h in blob for h in _DATASET_HINTS):
         kind = SourceKind.dataset
-    elif any(h in blob for h in _REPORT_HINTS):
+    elif primary == "standard" or explicit == "standard":
+        kind = SourceKind.standard
+    elif primary in {"policy", "report"} or explicit in {"report", "policy", "government-document", "statistical-release"} or any(h in blob for h in _REPORT_HINTS):
         kind = SourceKind.report
     elif "patent" in blob or "专利" in blob:
         kind = SourceKind.patent
     elif "standard" in blob or "标准" in blob:
         kind = SourceKind.standard
-    elif paper.get("doi") or venue:
+    elif explicit in {"conference", "proceedings-article"}:
+        kind = SourceKind.conference
+    elif explicit in {"journal", "journal-article"}:
         kind = SourceKind.journal
 
-    peer_reviewed = kind in (SourceKind.journal, SourceKind.conference)
-    if kind == SourceKind.journal:
+    # A DOI/venue or an official issuer establishes neither article type nor review.
+    peer_reviewed = kind in (SourceKind.journal, SourceKind.conference) and paper.get("peer_reviewed") is True
+    if peer_reviewed:
         credibility = Credibility.high
-    elif kind in (SourceKind.conference, SourceKind.report, SourceKind.preprint,
+    elif kind in (SourceKind.journal, SourceKind.conference, SourceKind.report, SourceKind.preprint,
                   SourceKind.dataset, SourceKind.standard, SourceKind.patent):
         credibility = Credibility.medium
     else:
@@ -67,6 +76,8 @@ def classify_source(paper: dict) -> SourceEvidence:
     return SourceEvidence(
         literature_id=doi or doc_id or title,
         title=title, doi=doi, url=paper.get("url", ""),
+        **{key: paper[key] for key in BIBLIO_FIELDS if key in paper},
+        authors=paper.get("authors", ""), venue=venue,
         source_kind=kind, credibility=credibility, peer_reviewed=peer_reviewed,
         study_design=StudyDesign.observational,
         year=str(paper.get("year", "") or ""),
