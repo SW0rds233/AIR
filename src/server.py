@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel
@@ -61,7 +61,6 @@ from src.sessions.store import (  # noqa: F401 - 兼容再导出 (公共 API)
 )
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
-INDEX_HTML = WEB_DIR / "index.html"
 # F4: Vite 构建产物 (源码模板在 WEB_DIR, 产物在 dist/ 与 assets/)
 WEB_DIST = WEB_DIR / "dist"
 WEB_BUILT_INDEX = WEB_DIST / "index.html"
@@ -82,17 +81,8 @@ def output_dir() -> Path:
 
 
 def _web_dev_mode() -> bool:
-    """开发模式开关 (仅供 `vite dev`): 允许直接提供源码模板。
-
-    生产路径只提供构建产物 —— 源码模板引用 `/src/main.ts`, 在浏览器里没有任何脚本,
-    页面能打开但按钮全都没反应, 属于"看起来正常其实坏了"的状态。
-    """
+    """开发时由 Vite 加载源码并代理 API。"""
     return os.getenv("AIR_WEB_DEV", "").strip() == "1"
-
-
-def _index_page_path() -> Path:
-    """优先提供**已构建**页面; 未构建时回退到源码模板 (仅 `vite dev` 使用)。"""
-    return WEB_BUILT_INDEX if WEB_BUILT_INDEX.is_file() else INDEX_HTML
 
 
 _NOT_BUILT_PAGE = """<!DOCTYPE html>
@@ -375,7 +365,7 @@ def _claims_of_problem(claims: list, problem_id: str, problem_ids: set[str]) -> 
     return [c for c in claims if not str(getattr(c, "problem_id", "") or "")]
 
 
-def _research_state(project_id: str, problem_id: str = "") -> dict:
+def _research_state(project_id: str, problem_id: str = "", run_id: str = "") -> dict:
     """汇总**单个研究问题**的对象状态。
 
     只读: 从存储读出对象与派生值, **不建研究引擎**、不触发任何研究动作、不改结论状态
@@ -406,7 +396,35 @@ def _research_state(project_id: str, problem_id: str = "") -> dict:
         raise HTTPException(409, {"message": str(e), "problems": e.problems}) from e
 
     # ---- 只读检视: 对象与派生值都从存储读出 (没有引擎, 也没有执行能力) ----
-    from src.research.inspection import StoreInspection
+    from src.research.inspection import RunInspectionStore, StoreInspection
+
+    connection = store
+    runs = [row for row in store.list_latest("team_run") if row.get("problem_id") == problem_id]
+    if run_id or runs:
+        target = run_id or str(max(runs, key=lambda row: str(row.get("saved_at", "")))["run_id"])
+        run = next((row for row in runs if row.get("run_id") == target), None)
+        if run is None:
+            legacy = store.get("runtime", problem_id) or {}
+            if runs or legacy.get("run_id") != target:
+                connection.close()
+                raise HTTPException(404, "所选问题没有这次运行的状态记录")
+        else:
+            store = RunInspectionStore(connection, target)
+            from src.research.schemas import ResearchSpec
+            version = run.get("spec_version")
+            if version:
+                saved_spec = connection.get("spec", problem_id, version=version)
+                if saved_spec:
+                    spec = ResearchSpec.model_validate(saved_spec)
+            elif connection.latest_version("spec", problem_id) > 1:
+                # Older checkpoints can identify the request but not the revision of the problem.
+                spec = ResearchSpec(project_id=project_id, problem_id=problem_id)
+            if "request" in run:
+                spec.original_request = run["request"]
+            if "source_policy" in run:
+                spec = ResearchSpec.model_validate({**spec.model_dump(), "source_policy": run["source_policy"]})
+            if "source_set_ids" in run:
+                spec.source_set_id = next(iter(run["source_set_ids"] or []), "")
 
     view = StoreInspection(store, spec,
                            knowledge_available=_knowledge_available_for(spec))
@@ -419,7 +437,7 @@ def _research_state(project_id: str, problem_id: str = "") -> dict:
     scoped_ids = {c.id for c in claims}
     # 同一项目多问题时, 无法归属到当前问题的对象一律不展示 (fail-closed);
     # 单问题项目里旧数据 (无 problem_id) 仍然展示, 不凭空清空工作台。
-    multi_problem = len(problems) > 1
+    multi_problem = len(problems) > 1 and not isinstance(store, RunInspectionStore)
 
     def _owned(claim_id: str) -> bool:
         """对象是否属于当前问题 (R6)。
@@ -478,7 +496,7 @@ def _research_state(project_id: str, problem_id: str = "") -> dict:
     )
     from src.publication.quality import quality_from_store
     payload["publication_quality"] = quality_from_store(store, problem_id=problem_id)
-    store.close()
+    connection.close()
     return payload
 
 
@@ -770,7 +788,6 @@ def _run_session(session: Session, initial_state: dict | None = None):
                 if "__interrupt__" in event:
                     interrupted = True
                     intr = event["__interrupt__"][0]
-                    session.status = "waiting"
                     # F2: 为每个 interrupt 生成稳定 ID, 供前端回传与幂等去重
                     try:
                         from src.research.schemas import hash_payload
@@ -781,14 +798,16 @@ def _run_session(session: Session, initial_state: dict | None = None):
                              else str(intr.value)})[:12]
                     except Exception:  # noqa: BLE001
                         interrupt_id = f"int-{len(session.answered_interrupts)}"
-                    session.pending_interrupt_id = interrupt_id
                     payload = intr.value if isinstance(intr.value, dict) else {"value": intr.value}
                     payload = {**payload, "interrupt_id": interrupt_id}
+                    with session.event_lock:
+                        session.pending_interrupt_id = interrupt_id
+                        session.status = "waiting"
                     session.emit({"type": "interrupt", "payload": payload})
                     _persist_session(session)
                     response = session.responses.get()  # 阻塞等待用户响应
-                    session.answered_interrupts.append(interrupt_id)
-                    session.pending_interrupt_id = ""
+                    with session.event_lock:
+                        session.pending_interrupt_id = ""
                     if response is _STOP or session.stop_flag.is_set():
                         session.emit({"type": "stopped"})
                         session.status = "stopped"
@@ -855,22 +874,22 @@ app.include_router(team_router)
 
 @app.get("/")
 def index():
-    # P2: 缺构建产物时给**可操作的错误提示**, 不返回未构建的源码模板
-    if not WEB_BUILT_INDEX.is_file() and not _web_dev_mode():
+    if _web_dev_mode():
+        return RedirectResponse("http://127.0.0.1:5173/", status_code=307)
+    if not WEB_BUILT_INDEX.is_file():
         return HTMLResponse(_NOT_BUILT_PAGE, status_code=503, headers=_csp_headers())
-    page = _index_page_path()
-    if not page.is_file():
-        raise HTTPException(404, "前端页面不存在: src/web/index.html")
     # F3: 本地应用的最小 CSP。页面不再从 CDN 取脚本 (marked 已改为本地模块),
     # 因此脚本只能来自同源; 禁止内联脚本与 object, 限制连接/图片/字体来源。
-    return HTMLResponse(page.read_text(encoding="utf-8-sig"),
+    return HTMLResponse(WEB_BUILT_INDEX.read_text(encoding="utf-8-sig"),
                         headers=_csp_headers())
 
 
 @app.get("/assets/{name:path}")
 def web_asset(name: str):
-    """Vite 构建产物: 只从 src/web/assets 提供。"""
-    path = safe_join(WEB_ASSETS, name)
+    """优先提供与 dist/index.html 同次构建的资源，并兼容已发布的资源。"""
+    path = safe_join(WEB_DIST / "assets", name)
+    if path is None or not path.is_file():
+        path = safe_join(WEB_ASSETS, name)
     if path is None or not path.is_file():
         raise HTTPException(404, "前端资源不存在")
     media = ("application/javascript" if path.suffix == ".js"
@@ -1057,13 +1076,12 @@ async def session_events(thread_id: str, last_event_id: int = 0):
             cursor = 0
         with session.event_lock:
             pending, truncated = log.replay(cursor)
-            latest = log.snapshot_seq()
         if truncated:
             # 请求的游标早于日志里最早的记录 —— 那部分已经被裁掉。此时**不能**
             # 假装补齐: 如实告知客户端"日志截断", 让它重新加载投影 (前端把未知事件
             # 类型当作 resync 信号, 见 events/session-events.ts)。
             yield _frame({"type": "event_log_truncated",
-                          "message": replay_gap_note(True)}, latest)
+                          "message": replay_gap_note(True)})
         for event in pending:
             yield _frame(event, int(event.get("_seq", 0) or 0))
             cursor = max(cursor, int(event.get("_seq", 0) or 0))
@@ -1093,9 +1111,7 @@ async def session_events(thread_id: str, last_event_id: int = 0):
                 fresh, gap = log.replay(cursor)
             if gap:
                 yield _frame({"type": "event_log_truncated",
-                              "message": replay_gap_note(True)}, session.event_seq)
-                with session.event_lock:
-                    fresh, _ = log.replay(session.event_seq)
+                              "message": replay_gap_note(True)})
             for event in fresh:
                 seq = int(event.get("_seq", 0) or 0)
                 yield _frame(event, seq)
@@ -1149,22 +1165,20 @@ def respond(thread_id: str, req: RespondRequest):
     session = SESSIONS.get(thread_id)
     if not session:
         raise HTTPException(404, "会话不存在")
-    if session.status != "waiting":
-        raise HTTPException(409, f"会话当前状态为 {session.status}, 不接受响应")
-    if req.interrupt_id and session.pending_interrupt_id \
-            and req.interrupt_id != session.pending_interrupt_id:
-        raise HTTPException(409, {
-            "message": "响应对应的暂停点已过期",
-            "expected": session.pending_interrupt_id,
-            "received": req.interrupt_id,
-        })
-    if req.interrupt_id and req.interrupt_id in session.answered_interrupts:
-        return {"ok": True, "duplicate": True,
-                "detail": "该暂停点已回答过, 未重复施加"}
-    session.messages.append({"role": "user", "text": req.response})
-    session.responses.put(req.response)
+    with session.event_lock:
+        interrupt_id = req.interrupt_id or session.pending_interrupt_id
+        if interrupt_id and interrupt_id in session.answered_interrupts:
+            return {"ok": True, "duplicate": True, "interrupt_id": interrupt_id}
+        if session.status != "waiting" or not session.pending_interrupt_id:
+            raise HTTPException(409, f"会话当前状态为 {session.status}, 不接受响应")
+        if interrupt_id != session.pending_interrupt_id:
+            raise HTTPException(409, {"message": "响应对应的暂停点已过期",
+                                      "expected": session.pending_interrupt_id, "received": interrupt_id})
+        session.answered_interrupts.append(interrupt_id)
+        session.messages.append({"role": "user", "text": req.response})
+        session.responses.put(req.response)
     _persist_session(session)
-    return {"ok": True, "interrupt_id": req.interrupt_id or session.pending_interrupt_id}
+    return {"ok": True, "interrupt_id": interrupt_id}
 
 
 @app.post("/api/sessions/{thread_id}/stop")
@@ -1198,7 +1212,6 @@ def resume_session(session_id: str):
             return {"thread_id": thread_id, "session_id": session_id, "status": existing.status}
         existing.shutdown(timeout=0)
 
-    checkpointer, conn = _make_checkpointer(session_id)
     stored_request = dict(record.get("request") or {})
     # 旧会话属于已退役的形式化研究入口 (落盘记录里带 `mode="theory"`): 那条路径已删除,
     # 它的 checkpoint 里是旧图的节点, 用团队图续跑只会得到一张读不懂的状态。**如实拒绝**
@@ -1210,6 +1223,7 @@ def resume_session(session_id: str):
             "session_id": session_id, "retired_engine": "theory",
             "retryable": True,
         })
+    checkpointer, conn = _make_checkpointer(session_id)
     session = _make_session(
         thread_id,
         topic=record.get("topic", ""),
@@ -1236,7 +1250,8 @@ def resume_session(session_id: str):
     worker = threading.Thread(target=_run_session, args=(session, initial_state), daemon=True)
     session.worker_thread = worker  # 续跑同样要登记, 关闭连接前需等它退出
     worker.start()
-    return {"thread_id": thread_id, "session_id": session_id, "status": session.status}
+    return {"thread_id": thread_id, "session_id": session_id, "status": session.status,
+            "event_stream_reset": True}
 
 
 @app.get("/favicon.ico")
@@ -1358,13 +1373,13 @@ def delete_attachment(attachment_id: str, project_id: str = "", topic: str = "")
 
 
 @app.get("/api/research/{project_id}/state")
-def research_state(project_id: str, problem_id: str = ""):
+def research_state(project_id: str, problem_id: str = "", run_id: str = ""):
     """科研工作台数据: 问题/结论状态表/未决义务/证据定位/实验规格/路线/门槛。
 
     只读接口, 不触发研究动作。同项目多问题时必须显式给出 `problem_id`,
     否则返回 409 与可选问题清单 (F0-2)。
     """
-    return _research_state(project_id, problem_id)
+    return _research_state(project_id, problem_id, run_id)
 
 
 @app.get("/api/research/{project_id}/problems")
@@ -1510,135 +1525,52 @@ def fork_research(req: ForkRequest):
 
 @app.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str):
-    """删除会话: 连同对话记录 / 检查点 / 产出 / 检索缓存 / 向量库一并删除,
-    便于按会话管理项目进度。"""
+    """删除会话记录、专属检查点和旧版独立运行目录。"""
+    from src.utils.conversation_layout import conversation_dir
+
     record = load_conversation(session_id)
     if record is None:
         raise HTTPException(404, "会话不存在")
     thread_id = record.get("thread_id", "")
-    run_id = record.get("run_id", "")
-    topic = record.get("topic", "")
+    session = SESSIONS.get(thread_id)
+    if session is not None:
+        session.request_stop()
+        if not session.shutdown():
+            raise HTTPException(409, "会话尚未关闭，文件尚未清理。请稍后重试。")
+        SESSIONS.pop(thread_id, None)
 
+    directory = conversation_dir(session_id)
+    legacy = directory.with_suffix(".json")
+    record_paths = [f"data/conversations/{p.name}" for p in (directory, legacy) if p.exists()]
     removed = []
-    # 1. 停止并从内存移除活跃会话
-    if thread_id and thread_id in SESSIONS:
-        sess = SESSIONS.pop(thread_id)
-        sess.request_stop()
-        # 先关检查点连接, 否则第 3 步的 unlink 在 Windows 上会因句柄未释放而失败
-        sess.shutdown()
-    # 2. 删除对话记录
-    if delete_conversation(session_id):
-        removed.append(f"data/conversations/{session_id}/")
-    # 3. 删除检查点 (每会话一个 SQLite, 含 WAL/SHM)
-    closed = True
+    checkpoint_removed = False
     try:
-        for suffix in ("", "-shm", "-wal"):
-            ckpt = CHECKPOINT_DIR / f"{session_id}.sqlite{suffix}"
-            if ckpt.exists():
-                ckpt.unlink()
-        removed.append(f"data/checkpoints/{session_id}.sqlite")
-    except Exception as e:  # noqa: BLE001 - 句柄未释放时必须如实报告, 不能假装删掉了
-        closed = False
-        removed.append(f"data/checkpoints/{session_id}.sqlite 删除失败: {e}")
-    # 4. 删除产出文件夹 outputs/{run_id}/
-    if run_id:
-        out_dir = safe_join(output_dir(), run_id)
-        try:
-            # 只允许删除 outputs/ 之下、且非 outputs/ 本身的目标 (拒绝越界与同前缀兄弟目录)
-            if (out_dir is not None and out_dir.exists()
-                    and out_dir != output_dir().resolve()):
-                shutil.rmtree(out_dir)
+        for suffix in ("-shm", "-wal", ""):
+            checkpoint = CHECKPOINT_DIR / f"{session_id}.sqlite{suffix}"
+            if checkpoint.exists():
+                checkpoint.unlink()
+                removed.append(f"data/checkpoints/{checkpoint.name}")
+                checkpoint_removed = True
+
+        run_id = record.get("run_id") or ""
+        root = output_dir().resolve()
+        # 新版 outputs/research 是项目共享交付目录。只清理旧版的独立运行目录。
+        if run_id and Path(run_id).name == run_id and run_id.casefold() != "research":
+            target = safe_join(root, run_id)
+            if target == root / run_id and target.is_dir():
+                shutil.rmtree(target)
                 removed.append(f"outputs/{run_id}")
-        except Exception:
-            pass
-    # 5. 删除检索缓存 (data/pipeline_cache/{topic}.json)
-    if topic:
-        try:
-            from src.utils.pipeline_cache import cache_dir, resolve_cache_topic
 
-            resolved = resolve_cache_topic(topic)
-            if resolved:
-                cache_path = cache_dir() / f"{sanitize_filename(resolved)}.json"
-                if cache_path.exists():
-                    cache_path.unlink()
-                    removed.append(f"data/pipeline_cache/{cache_path.name}")
-        except Exception:
-            pass
-    # 6. 共享检索资源 (向量库 / 主题缓存): **只有确认没有其他会话再用**才清。
-    #    早期实现在这里直接清空三个全局 collection —— 多项目共用实例时, 删掉会话 A
-    #    会把会话 B 的检索资料一起毁掉。
-    #    判定依据: 除本会话外, 是否还有会话引用同一 project_id **或同一主题**
-    #    (collection 是按主题命名的共享实例, 跨项目同主题同样共享)。
-    owning_project = str(record.get("project_id", "")
-                         or (record.get("request") or {}).get("project_id", "") or "")
-    shared_removed, shared_kept = _cleanup_shared_retrieval_resources(
-        session_id, owning_project, topic)
-    removed.extend(shared_removed)
-    return {"ok": True, "removed": removed, "checkpoint_removed": closed,
-            "kept_shared": shared_kept}
+        # 最后删记录，前面文件被占用时仍可以从历史列表重试。
+        if not delete_conversation(session_id):
+            raise OSError("会话目录或旧版记录未能完全删除")
+        removed.extend(record_paths)
+    except OSError as exc:
+        confirmed = "、".join(removed) or "无"
+        raise HTTPException(500, f"会话清理未完成，部分文件可能已删除。已确认删除：{confirmed}。原因：{exc}") from exc
 
-
-def _has_other_session_using(project_id: str, exclude_session_id: str) -> bool:
-    """是否还有**其他**会话引用同一 project_id (共享资料的存活判据)。"""
-    return bool(_other_referrers(exclude_session_id, project_id=project_id, topic=""))
-
-
-def _other_referrers(exclude_session_id: str, *, project_id: str = "",
-                     topic: str = "") -> list[str]:
-    """还有哪些会话引用同一项目 / 同一主题 (返回 `session_id: 依据` 可读列表)。"""
-    referrers: list[str] = []
-    try:
-        for item in list_conversations():
-            other = str(item.get("session_id", ""))
-            if not other or other == exclude_session_id:
-                continue
-            other_project = str(item.get("project_id", "") or "")
-            other_topic = str(item.get("topic", "") or "")
-            same_project = bool(project_id) and other_project == project_id
-            same_topic = bool(topic) and other_topic == topic
-            if same_project or same_topic:
-                why = "同一项目" if same_project else "同一主题"
-                referrers.append(f"{other} ({why})")
-    except Exception:  # noqa: BLE001
-        # 读不到会话清单时按"可能还有别人"处理: 宁可少删, 不可误删共享资料
-        return [f"(无法读取会话清单, 按仍有引用处理) {project_id or topic}"]
-    return referrers
-
-
-def _cleanup_shared_retrieval_resources(session_id: str, project_id: str,
-                                        topic: str = ""):
-    """按所有权清理共享检索资源。返回 `(已删列表, 保留列表)`。
-
-    只删除**属于该会话且无其他会话引用**的资源; 有共享引用时明确记入"保留", 让调用方
-    (与人) 看到"这次没有删掉共享库", 而不是静默清空。
-
-    两条依据:
-    - `project_id`: 同一项目还有别的会话;
-    - `topic`: Chroma collection 按主题命名, 与 project_id 无关 —— 跨项目同主题也共享。
-    """
-    removed: list[str] = []
-    kept: list[str] = []
-    referrers = _other_referrers(session_id, project_id=project_id, topic=topic)
-    if referrers:
-        kept.append(
-            "data/chroma (向量库): 仍有其他会话引用同一批资料, 已保留 —— "
-            + "、".join(referrers[:5]))
-        return removed, kept
-    try:
-        from src.config import CHROMA_CONFIG
-        from src.rag.vector_store import clear_collection
-
-        for name in (CHROMA_CONFIG["collection_name"],
-                     CHROMA_CONFIG["fulltext_collection"],
-                     CHROMA_CONFIG["wiki_collection"]):
-            try:
-                clear_collection(name)
-            except Exception:
-                pass
-        removed.append("data/chroma (向量库)")
-    except Exception:
-        pass
-    return removed, kept
+    return {"ok": True, "removed": removed, "checkpoint_removed": checkpoint_removed,
+            "kept_shared": ["共享向量库、主题检索缓存及项目交付包不在会话删除范围内"]}
 
 
 @app.get("/api/conversations")
@@ -1871,7 +1803,8 @@ def get_artifact(name: str):
             return {"name": name, "content": path.read_text(encoding="utf-8", errors="replace")}
         except Exception as e:
             return {"name": name, "error": str(e)}
-    return {"name": name, "binary": True, "url": f"/api/artifacts/download?name={name}"}
+    from urllib.parse import urlencode
+    return {"name": name, "binary": True, "url": "/api/artifacts/download?" + urlencode({"name": name})}
 
 
 def main():

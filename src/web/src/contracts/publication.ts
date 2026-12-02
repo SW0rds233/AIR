@@ -15,6 +15,7 @@ export interface DeliveryManifest {
   snapshot_id: string;
   delivery_level: string;
   delivery_gate_passed?: boolean | null;
+  publication_gate_passed?: boolean | null;
   writing_map: Record<string, string>;
   source_set: {
     source_set_id: string;
@@ -47,7 +48,7 @@ export interface ArtifactEntry {
 /** 交付物清单响应 (`GET /api/artifacts`)。 */
 export interface ArtifactListBody {
   files?: ArtifactEntry[];
-  roots?: string[];
+  roots?: Record<string, unknown>;
   [key: string]: unknown;
 }
 

@@ -122,6 +122,16 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
   let pendingAttachments: string[] = [];   // 仅"补充问题说明"用途的附件 id
   /** 已上传的问题附件属于哪个项目 (附件按项目归属校验, 启动时项目 id 变了就不再生效)。 */
   let attachmentProjectId = '';
+  let attachmentProblemId = '';
+  let attachmentRequest = 0;
+
+  function attachmentProject(): string {
+    return (val('projid') || currentProjectId()).trim();
+  }
+
+  function attachmentProblem(): string {
+    return (val('probid') || currentProblemId() || 'problem').trim();
+  }
 
   function uploadMessage(text: string, cls = 'msg-system') {
     deps.addMsg('[附件] ' + text, cls);
@@ -132,9 +142,10 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     return (val('sourceset') || val('topic') || contextTopic(getState()) || '').trim();
   }
 
-  function buildAttachmentUrl(kind: UploadKind, projectId: string, topic: string): string {
+  function buildAttachmentUrl(kind: UploadKind, projectId: string, topic: string, problemId = ''): string {
     const params = new URLSearchParams({ kind });
     if (projectId) params.set('project_id', projectId);
+    if (problemId) params.set('problem_id', problemId);
     if (topic) params.set('topic', topic);
     const query = params.toString();
     return ENDPOINTS.uploads + (query ? '?' + query : '');
@@ -144,22 +155,18 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     setHtml('attachlist', attachmentListHtml(attachments));
     const problemIds = problemAttachmentIds(attachments);
     pendingAttachments = problemIds;
-    // 记住这些附件归属的项目: 启动前据此自检"项目 ID 有没有被改过"
-    if (problemIds.length) {
-      attachmentProjectId = (currentProjectId() || val('projid') || '').trim();
-    } else {
-      attachmentProjectId = '';
-    }
     setHtml('filebinding', attachmentBindingHtml(attachments));
   }
 
   async function refreshAttachments() {
     // R1: 问题附件看项目、文献附件看主题, 必须分别查询再合并 ——
     // 两个字段一起发给后端会被当成交集, 两个输入都有值时列表恒为空。
-    const projectId = (currentProjectId() || val('projid') || '').trim();
+    const generation = ++attachmentRequest;
+    const projectId = attachmentProject();
+    const problemId = attachmentProblem();
     const topic = attachmentTopic();
     const queries: string[] = [];
-    if (projectId) queries.push(buildAttachmentUrl('problem', projectId, ''));
+    if (projectId) queries.push(buildAttachmentUrl('problem', projectId, '', problemId));
     if (topic) queries.push(buildAttachmentUrl('literature', '', topic));
     if (!queries.length) {
       attachments = [];
@@ -182,6 +189,10 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
         uploadMessage('附件列表读取失败: ' + String(err), 'msg-error');
       }
     }
+    if (generation !== attachmentRequest || projectId !== attachmentProject() ||
+        problemId !== attachmentProblem() || topic !== attachmentTopic()) return;
+    attachmentProjectId = projectId;
+    attachmentProblemId = problemId;
     attachments = merged;
     renderAttachments();
   }
@@ -198,8 +209,8 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     }
     const form = new FormData();
     form.append('kind', kind);
-    form.append('project_id', currentProjectId() || val('projid'));
-    form.append('problem_id', currentProblemId() || val('probid'));
+    form.append('project_id', attachmentProject());
+    form.append('problem_id', attachmentProblem());
     form.append('topic', topic);
     list.forEach((file) => form.append('files', file as unknown as File, file.name));
     setDisabled('btn-upload', true);
@@ -212,7 +223,7 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
         uploadMessage(`上传失败 (HTTP ${resp.status}): ${body.detail || ''}`, 'msg-error');
         return;
       }
-      uploadMessage(summarizeResults(body));
+      uploadMessage(summarizeResults(body), body.failed ? 'msg-error' : 'msg-system');
       if (kind === 'literature') deps.refreshSourceSets();
       const input = byId<HTMLInputElement>('attachfiles');
       if (input) input.value = '';
@@ -226,7 +237,11 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
 
   async function deleteAttachment(attachmentId: string) {
     try {
-      const resp = await api.raw(ENDPOINTS.upload(attachmentId), { method: 'DELETE' });
+      const item = attachments.find(row => row.attachment_id === attachmentId);
+      if (!item) return;
+      const params: Record<string, string> = item.kind === 'problem'
+        ? { project_id: item.project_id || attachmentProjectId } : { topic: item.topic || attachmentTopic() };
+      const resp = await api.raw(ENDPOINTS.upload(attachmentId), { method: 'DELETE', params });
       if (!resp.ok) {
         uploadMessage(`移除失败 (HTTP ${resp.status})`, 'msg-error');
         return;
@@ -246,6 +261,9 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     };
     on('btn-upload', 'click', () => { void uploadAttachments(); });
     on('attachfiles', 'change', () => { void uploadAttachments(); });
+    for (const id of ['projid', 'probid', 'topic']) {
+      on(id, 'change', () => { void refreshAttachments(); });
+    }
     void refreshAttachments();
   }
 
@@ -258,11 +276,10 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
    */
   function checkAttachmentBinding(currentPid: string): boolean {
     if (!pendingAttachments.length) return true;
-    if (attachmentProjectId && attachmentProjectId === currentPid) return true;
+    if (attachmentProjectId === currentPid && attachmentProblemId === attachmentProblem()) return true;
     uploadMessage(
-      `已上传的 ${pendingAttachments.length} 个问题附件属于项目 ${attachmentProjectId || '(空)'}, ` +
-      `与当前项目 ${currentPid || '(空)'} 不同 —— 启动时会被归属校验拒绝。` +
-      '请重新选择文件上传一次 (或把项目 ID 改回上传时用的那个)。', 'msg-error');
+      `问题附件属于 ${attachmentProjectId} / ${attachmentProblemId}。正在刷新当前问题的附件，请核对后重新发送。`, 'msg-error');
+    void refreshAttachments();
     return false;
   }
 
@@ -285,11 +302,6 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     const topic = val('topic').trim() || contextTopic(getState()) || request;
     if (!request && !topic) { alert('请描述研究主题，或用一句话说明你想研究的内容'); return; }
 
-    deps.setMode('running');
-    deps.setStatus('解析研究意图…', 'running');
-    deps.addMsg(request || topic, 'msg-user');
-    deps.clearReply();
-
     // R2: 启动前落实稳定身份 —— 附件与检索都必须归属到某个明确的项目/问题,
     // 否则文件会落到与运行无关的默认目录。
     const pid = (val('projid') || '').trim()
@@ -300,6 +312,10 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     dispatch({ type: 'selection/patch', patch: { projectId: pid, problemId: probid } });
     // 附件按项目归属校验: 项目 ID 与上传时不同就如实拦下, 不静默丢附件 (R3)
     if (!checkAttachmentBinding(pid)) return;
+    deps.setMode('running');
+    deps.setStatus('解析研究意图…', 'running');
+    deps.addMsg(request || topic, 'msg-user');
+    deps.clearReply();
 
     const thresholdText = val('reviewthreshold', '80').trim();
     const thresholdValue = thresholdText ? Number(thresholdText) : 80;
@@ -402,7 +418,9 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     if (byId<HTMLInputElement>('probid')) setVal('probid', next);
     dispatch({ type: 'selection/patch', patch: { problemId: next } });
     deps.addMsg('作为新问题 ' + next + ' 开始研究', 'msg-system');
-    start(requestText);
+    void refreshAttachments().then(() => {
+      if (attachmentProblem() === next) start(requestText);
+    });
   }
 
   // 显式续研: 与 start 分开语义, 复用已落盘规格
@@ -468,6 +486,7 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
       idempotencyKey: interruptId,
     }).then((r: Response) => r.json().then((d: any) => ({status: r.status, body: d})))
       .then(({status, body}) => {
+        if (tid !== currentThreadId() || interruptId !== getState().ui.pendingInterruptId) return;
         if (status >= 200 && status < 300 && body && body.ok !== false) {
           deps.clearReply();
           dispatch({ type: 'ui/interrupt', interruptId: '' });
@@ -482,6 +501,7 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
         deps.setMode('waiting');
       })
       .catch((e: any) => {
+        if (tid !== currentThreadId() || interruptId !== getState().ui.pendingInterruptId) return;
         if (input && !input.value) input.value = previous;
         deps.addMsg('发送失败: ' + e + '（输入已保留，可重试）', 'msg-error');
         deps.setStatus('发送失败', 'error');

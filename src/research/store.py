@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ KIND_RUNTIME = "runtime"
 #: 与 `KIND_RUNTIME` 分开: 后者是旧理论引擎的运行计数 (动作数/用量/路由状态),
 #: 两者字段与语义都不同, 混用会让"恢复到哪一步"说不清。
 KIND_TEAM_RUN = "team_run"
+_OBJECT_RUN = "COALESCE(NULLIF(json_extract(data, '$._scope.run_id'), ''), json_extract(data, '$.run_id'))"
 
 
 class RevisionConflict(RuntimeError):
@@ -269,25 +271,26 @@ class ResearchStore:
             ).fetchone()
         return int(row[0]) if row and row[0] is not None else 0
 
-    def list_latest(self, kind: str, strip_meta: bool = True) -> list[dict]:
+    def list_latest(self, kind: str, strip_meta: bool = True, *, run_id: str = "") -> list[dict]:
         """返回某类对象的最新版本。
 
         附带的 `__obj_id__` / `__version__` 元数据只在 `strip_meta=False` 时保留;
         默认返回纯对象数据 (调用方通常只关心业务字段)。
         需要 obj_id 的场景请用 `version_index()` 或 `strip_meta=False`。
         """
+        scope = f" AND {_OBJECT_RUN}=?" if run_id else ""
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT o.data, o.version, o.obj_id FROM objects o
                 JOIN (
                     SELECT obj_id, MAX(version) AS mv FROM objects
-                    WHERE project_id=? AND kind=? GROUP BY obj_id
+                    WHERE project_id=? AND kind=?{scope} GROUP BY obj_id
                 ) m ON o.obj_id = m.obj_id AND o.version = m.mv
                 WHERE o.project_id=? AND o.kind=?
                 ORDER BY o.created_at, o.obj_id
                 """,
-                (self.project_id, kind, self.project_id, kind),
+                (self.project_id, kind, *((run_id,) if run_id else ()), self.project_id, kind),
             ).fetchall()
         out = []
         for row in rows:
@@ -297,6 +300,17 @@ class ResearchStore:
             else:
                 out.append({**self._restore(data, int(row[1])), "__obj_id__": row[2]})
         return out
+
+    def run_object_counts(self, run_id: str, *, kinds: Iterable[str]) -> dict[str, int]:
+        """一次统计本运行每种实体的数量，一个实体的多个版本只计一次。"""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT kind, COUNT(DISTINCT obj_id) FROM objects"
+                f" WHERE project_id=? AND {_OBJECT_RUN}=? GROUP BY kind",
+                (self.project_id, run_id),
+            ).fetchall()
+        counts = dict(rows)
+        return {kind: counts.get(kind, 0) for kind in kinds}
 
     def list_versions(self, kind: str, obj_id: str) -> list[dict]:
         with self._lock:

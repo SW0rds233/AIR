@@ -166,7 +166,7 @@ echo [3/4] 跳过前端构建检查 ^(--no-build^)
 goto start_server
 
 :frontend_dev
-echo [3/4] 开发模式: 后端提供源码模板, 前端由 vite 提供 ^(改代码即时生效^)
+echo [3/4] 开发模式: 后端首页跳转到 Vite, API 由 Vite 转发到后端 ^(改代码即时生效^)
 if not exist "src\web\node_modules" (
     where npm >nul 2>nul
     if errorlevel 1 (

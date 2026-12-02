@@ -41,6 +41,7 @@ __all__ = [
     "budget_from_env",
     "downgrade_only_gate",
     "observation_text",
+    "model_answer_text",
     "tool_spec",
 ]
 
@@ -227,7 +228,7 @@ class BudgetedLLM:
     def invoke(self, *args, **kwargs):
         if self._cancel is not None:
             self._cancel.raise_if_cancelled(self._task_id)
-        over = self.budget.exceeded_by(self.usage)
+        over = self.budget.exceeded_by(self.usage, include_tools=False)
         if over:
             raise TaskCancelled(f"预算已用尽 ({'; '.join(over)})")
         if self._on_event:
@@ -254,7 +255,7 @@ class BudgetedLLM:
             raise
         self._account(result)
         if self._on_event:
-            content = _public_model_preview(result)
+            content = model_answer_text(result)
             calls = getattr(result, "tool_calls", None) or []
             self._on_event("llm_result", {
                 "task_id": self._task_id, "agent": self._stage,
@@ -341,29 +342,38 @@ class ToolLoop:
             if cancel is not None:
                 cancel.raise_if_cancelled(task_id)
             if budget is not None and usage is not None:
-                over = budget.exceeded_by(usage)
+                over = budget.exceeded_by(usage, include_tools=False)
                 if over:
                     self.sink.event("budget_exhausted",
                                     {"task_id": task_id, "over": over})
                     break
+                if budget.tool_calls_exhausted(usage):
+                    needs_final_answer = True
+                    break
             result = bound.invoke(messages)
             messages.append(result)
-            final_text = _content_of(result)
+            final_text = model_answer_text(result)
             calls = getattr(result, "tool_calls", None) or []
             needs_final_answer = bool(calls)
             if not calls:
                 break
             for call in calls:
+                if cancel is not None:
+                    cancel.raise_if_cancelled(task_id)
                 name = str(call.get("name") or "")
                 spec = self.tools.get(name)
                 if spec and isinstance(call.get("args", {}), dict):
                     args = dict(call.get("args") or {})
                     args.update({key: value for key, value in spec.default_arguments.items() if not args.get(key)})
                     call = {**call, "args": args}
-                self.sink.event("tool_started", {
-                    "task_id": task_id, "agent": self.agent, "tool": name,
-                    "arguments": _safe_tool_arguments(call.get("args"))})
-                observation = self._execute(call, grant=grant)
+                if budget is not None and usage is not None and budget.tool_calls_exhausted(usage):
+                    observation = ToolObservation(name=name, arguments=call.get("args") or {},
+                                                  status="blocked", error="本任务的工具调用额度已用完")
+                else:
+                    self.sink.event("tool_started", {
+                        "task_id": task_id, "agent": self.agent, "tool": name,
+                        "arguments": _safe_tool_arguments(call.get("args"))})
+                    observation = self._execute(call, grant=grant, usage=usage)
                 self.observations.append(observation)
                 self.sink.event("tool_run", {
                     "task_id": task_id, "agent": self.agent, "tool": observation.name,
@@ -372,18 +382,18 @@ class ToolLoop:
                     "error": observation.error[:300],
                 })
                 messages.append(ToolMessage(
-                    content=observation_text(observation, self.result_budget),
+                    content=observation_text(observation, self.result_budget, spec=spec),
                     tool_call_id=str(call.get("id", "")),
                     name=observation.name,
                 ))
         if needs_final_answer and not (budget is not None and usage is not None
-                                       and budget.exceeded_by(usage)):
+                                       and budget.exceeded_by(usage, include_tools=False)):
             if cancel is not None:
                 cancel.raise_if_cancelled(task_id)
             messages.append(HumanMessage(content="工具执行轮次已结束。请根据已有观察返回最终结构化结果，不再请求工具。"))
             result = llm.invoke(messages)
             messages.append(result)
-            final_text = _content_of(result)
+            final_text = model_answer_text(result)
             # 个别后端即使未绑定工具仍返回调用；也必须配齐协议消息。
             for call in getattr(result, "tool_calls", None) or []:
                 messages.append(ToolMessage(content="工具轮次已结束，此调用未执行。",
@@ -391,14 +401,15 @@ class ToolLoop:
                                             name=str(call.get("name", ""))))
         return final_text, list(self.observations)
 
-    def _execute(self, call: dict, *, grant: CapabilityGrant | None) -> ToolObservation:
+    def _execute(self, call: dict, *, grant: CapabilityGrant | None,
+                 usage: UsageRecord | None = None) -> ToolObservation:
         name = str(call.get("name", "") or "")
         args = call.get("args", {}) or {}
         if not isinstance(args, dict):
             return ToolObservation(name=name, arguments={}, status="invalid_arguments",
                                    error="工具参数不是对象")
         spec = self.tools.get(name)
-        if spec is None:
+        if spec is None or not spec.llm_visible:
             return ToolObservation(name=name, arguments=args, status="tool_error",
                                    error=f"工具 {name!r} 不存在于本任务的工具集")
         args = {**args, **{key: value for key, value in spec.default_arguments.items()
@@ -413,10 +424,15 @@ class ToolLoop:
                 name=name, arguments=args, status="blocked",
                 error=f"令牌未授权读范围 {spec.read_scope!r}")
         started = time.monotonic()
+        if usage is not None:
+            usage.tool_calls += 1
         try:
             result = spec.fn(**args)
         except TaskCancelled:
             raise
+        except PermissionError as e:
+            return ToolObservation(name=name, arguments=args, status="blocked", error=str(e),
+                                   elapsed_ms=int((time.monotonic() - started) * 1000))
         except Exception as e:  # noqa: BLE001 - 工具失败回灌给模型自我修正
             return ToolObservation(name=name, arguments=args, status="tool_error",
                                    error=str(e),
@@ -427,22 +443,19 @@ class ToolLoop:
             evidential=spec.evidential)
 
 
-def _content_of(result) -> str:
-    content = getattr(result, "content", result)
-    if isinstance(content, list):
-        return "".join(str(part.get("text", part) if isinstance(part, dict) else part)
-                       for part in content)
-    return str(content or "")
-
-
-def _public_model_preview(result) -> str:
-    """Only the model's visible answer, never provider-private reasoning fields."""
+def model_answer_text(result: Any) -> str:
+    """Return the answer text from a chat message or its content blocks."""
     import re
 
-    content = getattr(result, "content", "")
+    content = getattr(result, "content", result)
     if isinstance(content, list):
-        text = "".join(str(part.get("text") or "") for part in content
-                       if isinstance(part, dict) and part.get("type", "text") == "text")
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("type", "text") in {"text", "output_text"}:
+                parts.append(str(part.get("text") or ""))
+        text = "".join(parts)
     else:
         text = str(content or "")
     text = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", text,
@@ -462,12 +475,12 @@ def _safe_tool_arguments(value: Any) -> dict[str, Any]:
                               max_items=8)
 
 
-def observation_text(observation: ToolObservation, budget: int = 6000) -> str:
+def observation_text(observation: ToolObservation, budget: int = 6000, *,
+                     spec: ToolSpec | None = None) -> str:
     """把观察转成回喂给模型的文本 (失败也回灌, 让模型能自我修正)。"""
     if not observation.ok:
         return f"[Tool Call Error] 工具 {observation.name} {observation.status}: {observation.error}"
-    text = observation.result if isinstance(observation.result, str) else str(
-        observation.result)
+    text = spec.render(observation.result) if spec is not None else str(observation.result)
     return text[:budget]
 
 

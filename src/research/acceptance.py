@@ -479,15 +479,21 @@ def publication_gate(manuscript: str, snapshot: ResearchSnapshot,
         reasons.append("缺少关键词")
 
     # 2) 参考文献章节必须在位 (即便为空, 也要说明检索范围)
-    has_ref_section = ("参考文献" in text or "\\begin{thebibliography}" in text)
-    if not has_ref_section:
+    ref_heading = re.search(r"(?im)^#{1,6}[ \t]+(?:\d+(?:\.\d+)*[.、]?[ \t]*)?"
+                            r"(?:参考文献|references)[ \t]*\r?$|\\begin\{thebibliography\}", text)
+    if not ref_heading:
         reasons.append("缺少参考文献章节")
 
     # 3) 正文引用与文献表双向一致
-    body_for_citations = re.split(
-        r"(?im)^#{1,3}\s*(?:\d+[.、]?\s*)?参考文献\s*$", text, maxsplit=1)[0]
-    cited = _cited_numbers(body_for_citations)
-    listed = _listed_numbers(text, len(references))
+    body, bibliography = text, ""
+    if ref_heading:
+        tail = text[ref_heading.end():]
+        next_section = re.search(r"(?m)^#{1,6}[ \t]+|\\end\{thebibliography\}", tail)
+        end = next_section.start() if next_section else len(tail)
+        body, bibliography = text[:ref_heading.start()] + "\n" + tail[end:], tail[:end]
+    cited = _cited_numbers(body)
+    entries = _printed_references(bibliography)
+    listed = set(entries)
     unlisted = sorted(n for n in cited if n not in listed)
     uncited = sorted(n for n in listed if n not in cited)
     if unlisted:
@@ -496,13 +502,33 @@ def publication_gate(manuscript: str, snapshot: ResearchSnapshot,
         unresolved.append(f"参考文献表中未被正文引用的条目: {uncited}")
     if references and not cited:
         unresolved.append("参考文献表存在，但正文没有文献引用")
+    for row in references:
+        mismatch = row.get("version_mismatch")
+        if mismatch:
+            versions = sorted({v for values in mismatch["requested_by_block"].values() for v in values})
+            reasons.append(f"参考文献 [{row['index']}] 的正文引用版本 {versions} 与冻结证据不能唯一对应"
+                           f"（快照版本 {mismatch['available_versions']}）；须按原文复核引用段落")
+    from src.publication.references import citation_eligible, normalize_doi
+    registered = {row.get("index", i): row for i, row in enumerate(references, 1)}
+    for number, lines in entries.items():
+        if len(lines) != 1:
+            reasons.append(f"参考文献编号 [{number}] 重复")
+        if number not in registered:
+            reasons.append(f"参考文献 [{number}] 没有对应的来源记录")
+            continue
+        expected = normalize_doi(registered[number].get("doi", "")).casefold()
+        for entry in lines:
+            doi = re.search(r"(?:\bdoi\s*[:：]\s*|https?://(?:dx\.)?doi\.org/)(10\.\d{4,9}/[^\s{}]+)", entry, re.I)
+            if doi and expected:
+                printed = re.sub(r"\\([_%&#])", r"\1", doi.group(1)).rstrip(".,。").casefold()
+                if printed != expected:
+                    reasons.append(f"参考文献 [{number}] 的 DOI 与登记来源不一致")
     unlocated = [row for row in references if not str(row.get("locator", "") or "").strip()]
     if unlocated:
         unresolved.append(f"{len(unlocated)} 条参考文献缺少可回到原文的定位")
     untitled = [row for row in references if not str(row.get("title", "") or "").strip()]
     if untitled:
         unresolved.append(f"{len(untitled)} 条来源缺少书目标题")
-    from src.publication.references import citation_eligible
     ineligible = [row.get("source_id") for row in references if not citation_eligible(row)]
     if ineligible:
         reasons.append(f"参考文献未确认正式出版或缺少必要书目信息: {', '.join(str(i) for i in ineligible[:5])}")
@@ -610,16 +636,15 @@ def _cited_numbers(text: str) -> set[int]:
     return numbers
 
 
-def _listed_numbers(text: str, reference_count: int) -> set[int]:
+def _printed_references(text: str) -> dict[int, list[str]]:
     """参考文献表里实际存在的编号 (按 `[n]` 行或 `\\bibitem{refN}` 计)。"""
-    numbers: set[int] = set()
-    for match in re.finditer(r"^\s*\[(\d+)\]", text or "", re.MULTILINE):
-        numbers.add(int(match.group(1)))
-    for match in re.finditer(r"\\bibitem\{ref(\d+)\}", text or ""):
-        numbers.add(int(match.group(1)))
-    if not numbers and reference_count:
-        numbers = set(range(1, reference_count + 1))
-    return numbers
+    markers = list(re.finditer(r"(?m)^[ \t]*(?:\[(\d+)\]|\\bibitem\{ref(\d+)\})", text))
+    entries: dict[int, list[str]] = {}
+    for i, marker in enumerate(markers):
+        end = markers[i + 1].start() if i + 1 < len(markers) else len(text)
+        number = int(marker.group(1) or marker.group(2))
+        entries.setdefault(number, []).append(text[marker.end():end])
+    return entries
 
 
 def _dangling_refs(text: str) -> list[str]:

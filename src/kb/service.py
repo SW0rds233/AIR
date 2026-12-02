@@ -460,110 +460,60 @@ class KnowledgeService:
         stored = self._store.get_chunk(doc_id, idx)
         if not stored:
             return None
-        chunks = self._store.get_chunks(doc_id)
-        window = " ".join(c.get("text", "") for c in chunks[max(0, idx - 1):idx + 2])
-
-        page = int(stored.get("page") or 0)
-        page_end = int(stored.get("page_end") or 0)
-        char_start = int(stored.get("char_start", -1) or -1)
-        char_end = int(stored.get("char_end", -1) or -1)
-        locator = ""
-        if page and page_end > page:
-            locator = f"p{page}~{page_end}"
-        elif page:
-            locator = f"p{page}"
-        if char_start >= 0:
-            locator = (locator + f" chars {char_start}-{char_end}").strip()
-        if stored.get("page_estimated"):
-            locator += " (页码为估算)"
-        return {"text": window[:context_chars], "page": page,
-                "locator": locator or f"chunk {idx}", "source_id": doc_id,
-                "section_heading": "", "char_start": char_start,
-                "truncated": len(window) > context_chars, "failure": ""}
+        from src.kb.schema import Chunk
+        chunk = Chunk(doc_id=doc_id, index=idx, **stored)
+        window = chunk.text[:context_chars]
+        # Chunk ranges are relative to their section. A locator for this chunk
+        # cannot vouch for text from a neighbouring page or overlapping chunk.
+        if chunk.char_start >= 0:
+            chunk.char_end = chunk.char_start + len(window)
+        return {"text": window, "page": chunk.page, "locator": chunk.locator() or f"chunk {idx}",
+                "source_id": doc_id, "section_heading": "", "char_start": chunk.char_start,
+                "char_end": chunk.char_end, "truncated": len(window) < len(chunk.text), "failure": ""}
 
     def read(self, ref: SourceRef, context_chars: int = 1200) -> dict:
-        """回到原文读取完整上下文。
-
-        返回 {text, page, locator, source_id, section_heading, truncated, failure}。
-        取不到原文时显式返回 failure, 不得用摘要冒充完整条件。
-        """
+        """Read one verifiable passage. Offsets describe exactly the returned text."""
         if not self._store:
             return {"text": "", "failure": "知识底座不可用", "source_id": ref.source_id}
         doc_id = ref.source_id
         if not doc_id:
             return {"text": "", "failure": "缺少 source_id, 无法回到原文", "locator": ref.locator}
 
+        limit = max(1, context_chars)
+        if ref.chunk_id.startswith(f"{doc_id}#"):
+            exact = self._locate_by_chunk(doc_id, ref, limit)
+            if exact is not None:
+                return exact
+
         needle = (ref.excerpt or "").strip()
         located = self._store.locate(doc_id, needle) if needle else {}
-        if not located and ref.char_start >= 0:
-            located = {"char_start": ref.char_start, "char_end": ref.char_end, "page": ref.page}
+        if located.get("match_scope") == "section":
+            section = next((s for s in self._store.get_sections(doc_id)
+                            if s["idx"] == located["section_index"]), None)
+            if section:
+                text = section["text"]
+                start = max(0, located["char_start"] - max(0, min(limit // 3, limit - len(needle))))
+                window = text[start:start + limit]
+                end = start + len(window)
+                page = section.get("page") or 0
+                heading = section.get("heading") or ""
+                locator = f"section {section['idx']} {heading} chars {start}-{end}".strip()
+                return {"text": window, "page": page, "locator": f"p{page} / {locator}" if page else locator,
+                        "source_id": doc_id, "section_heading": heading, "char_start": start, "char_end": end,
+                        "truncated": start > 0 or end < len(text), "failure": ""}
+        if located.get("match_scope") == "chunk":
+            return self._locate_by_chunk(doc_id, SourceRef(chunk_id=f"{doc_id}#{located['chunk_index']}"), limit)
 
-        # 已知入库片段编号时, 直接用该片段的**精确字符范围与起止页**回原文:
-        # 这是最可靠的一级定位, 优于按节/按标题猜位置。
-        exact = self._locate_by_chunk(doc_id, ref, context_chars)
-        if exact is not None:
-            return exact
-
-        # 其次在章节正文中取上下文, 再退回分块窗口
-        sections = self._store.get_sections(doc_id)
-        for section in sections:
-            text = section.get("text") or ""
-            if needle and needle[:60] in text:
-                start = max(0, text.find(needle[:60]) - context_chars // 3)
-                window = text[start:start + context_chars]
-                return {"text": window, "page": section.get("page", 0),
-                        "locator": f"p{section.get('page', 0)} / {section.get('heading', '')}".strip(" /"),
-                        "source_id": doc_id, "section_heading": section.get("heading", ""),
-                        "char_start": start, "truncated": len(text) > start + context_chars,
-                        "failure": ""}
-
-        if located:
-            page = located.get("page", 0)
-            for section in sections:
-                if section.get("page") == page and section.get("text"):
-                    text = section["text"]
-                    return {"text": text[:context_chars], "page": page,
-                            "locator": f"p{page} / {section.get('heading', '')}".strip(" /"),
-                            "source_id": doc_id, "section_heading": section.get("heading", ""),
-                            "char_start": 0, "truncated": len(text) > context_chars,
-                            "failure": ""}
-
-        chunks = self._store.get_chunks(doc_id)
-        if chunks:
-            idx = 0
-            if ref.chunk_id:
-                # 已入库片段用 "<doc_id>#<idx>" 标识, 优先按 idx 精确回查
-                tail = ref.chunk_id.rsplit("#", 1)[-1]
-                if tail.isdigit():
-                    idx = int(tail)
-            stored = self._store.get_chunk(doc_id, idx)
-            window = " ".join(c.get("text", "") for c in chunks[max(0, idx - 1):idx + 2])
-            # 优先使用入库时记录的**精确字符范围与起止页** (跨页片段不再沿用首页)
-            locator = ""
-            page = 0
-            if stored:
-                page = int(stored.get("page") or 0)
-                page_end = int(stored.get("page_end") or 0)
-                char_start = int(stored.get("char_start", -1) or -1)
-                char_end = int(stored.get("char_end", -1) or -1)
-                if page and page_end > page:
-                    locator = f"p{page}~{page_end}"
-                elif page:
-                    locator = f"p{page}"
-                if char_start >= 0:
-                    locator = (locator + f" chars {char_start}-{char_end}").strip()
-                if stored.get("page_estimated"):
-                    locator += " (页码为估算)"
-            if not locator:
-                locator = f"chunk {idx}"
-            return {"text": window[:context_chars], "page": page,
-                    "locator": locator, "source_id": doc_id, "section_heading": "",
-                    "char_start": 0, "truncated": len(window) > context_chars, "failure": ""}
-
-        return {"text": ref.excerpt, "page": ref.page, "locator": ref.locator,
-                "source_id": doc_id, "section_heading": "",
-                "truncated": False,
-                "failure": "未找到全文, 仅能返回检索片段 (不得视为完整条件)"}
+        # The keyword index concatenates title, authors, abstract and body. Its
+        # offsets and lowercased search snippets are not source quotations.
+        doc = self._store.get_document(doc_id) or {}
+        abstract = str(doc.get("abstract") or "")
+        excerpt = abstract[:limit]
+        return {"text": excerpt, "page": 0,
+                "locator": f"abstract chars 0-{len(excerpt)}" if excerpt else f"metadata: {doc_id}",
+                "source_id": doc_id, "section_heading": "", "char_start": 0 if excerpt else -1,
+                "char_end": len(excerpt) if excerpt else -1, "truncated": len(abstract) > limit,
+                "failure": "未定位到匹配的全文；仅可核对已登记摘要" if excerpt else "仅检索到书目信息，未定位到可读原文"}
 
     # 解析来源真实性
     def resolve(self, ref: SourceRef) -> dict:

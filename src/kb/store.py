@@ -179,10 +179,16 @@ class KBStore:
             self._conn.commit()
 
     def find_by_identity(self, keys: list[str]) -> str | None:
+        from src.kb.identity import normalize_doi
+        doi = next((key[4:] for key in keys if key.startswith("doi:")), "")
         with self._lock:
             for key in keys:
                 row = self._conn.execute("SELECT doc_id FROM identity WHERE key=?", (key,)).fetchone()
                 if row:
+                    if doi:
+                        registered = normalize_doi((self.get_document(row["doc_id"]) or {}).get("doi") or "")
+                        if registered and registered != doi:
+                            continue
                     return row["doc_id"]
         return None
 
@@ -348,7 +354,7 @@ class KBStore:
                 return {"page": chunk.get("page", 0),
                         "section_index": chunk.get("section_index", -1), "heading": "",
                         "char_start": pos, "char_end": pos + len(needle),
-                        "match_scope": "chunk"}
+                        "match_scope": "chunk", "chunk_index": chunk["idx"]}
         return {}
 
     def count_documents(self) -> int:

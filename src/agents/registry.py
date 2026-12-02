@@ -108,13 +108,13 @@ def _probe_figure() -> tuple[bool, str]:
 
 
 def _probe_latex() -> tuple[bool, str]:
-    """LaTeX 引擎探测: 用 PATH 上的常见引擎名判断, 不真的编译。"""
+    """检查论文导出默认调用的引擎。"""
     import shutil
+    from src.publication.compiler import DEFAULT_LATEX_ENGINE
 
-    for engine in ("xelatex", "pdflatex", "tectonic"):
-        if shutil.which(engine):
-            return True, ""
-    return False, "未找到 LaTeX 引擎 (xelatex/pdflatex/tectonic): 只能产出 .tex, 不能编译 PDF"
+    if shutil.which(DEFAULT_LATEX_ENGINE):
+        return True, ""
+    return False, f"生成论文 PDF 需要 {DEFAULT_LATEX_ENGINE}，当前只能导出 .tex"
 
 
 #: 可探测能力: 名字 -> 探测函数。`tools:*` 读范围映射到这里。

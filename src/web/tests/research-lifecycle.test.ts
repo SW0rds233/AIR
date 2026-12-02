@@ -1,12 +1,44 @@
 import { expect, test, vi } from 'vitest';
 import { createIntakeController, type IntakeDeps } from '../src/features/intake/controller';
 import { createSessionController, type SessionDeps } from '../src/session-controller';
+import { dispatch, getState } from '../src/state/research-store';
 import { renderPublicationQuality } from '../src/views/publication-quality';
 import { renderResearchOverview } from '../src/views/research-overview';
 
 function noopDeps() {
   return new Proxy({}, { get: () => vi.fn() });
 }
+
+test('history deletion targets the open selection and a late reply preserves the next session', async () => {
+  document.body.innerHTML = '<select id="hist"><option>A</option><option>B</option></select>';
+  const select = document.querySelector('select')!;
+  const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  let finish!: (body: object) => void;
+  const json = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValue({ conversations: [] });
+  const closeStream = vi.fn();
+  const ctrl = createSessionController({ api: { json }, closeStream, refreshContexts: vi.fn() } as unknown as SessionDeps);
+  try {
+    dispatch({ type: 'selection/patch', patch: { sessionId: 'A' } });
+    select.value = 'B';
+    ctrl.deleteSession();
+    expect(json).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    select.value = 'A';
+    ctrl.deleteSession();
+    expect(json).toHaveBeenCalledWith('/api/sessions/A', { method: 'DELETE' });
+    dispatch({ type: 'selection/patch', patch: { sessionId: 'B' } });
+    finish({ removed: [] });
+    await Promise.resolve();
+    expect(getState().selection.sessionId).toBe('B');
+    expect(closeStream).not.toHaveBeenCalled();
+  } finally {
+    alert.mockRestore();
+    confirm.mockRestore();
+    dispatch({ type: 'selection/reset' });
+  }
+});
 
 test.each([['0', 0], ['', null]])('intake sends revision limit %s without overriding server defaults', (input, expected) => {
   document.body.innerHTML = `<input id="maxrev" value="${input}"><input id="projid" value="p"><input id="probid" value="q">`;

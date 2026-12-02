@@ -117,7 +117,7 @@ class RetrievalFlowTest(unittest.TestCase):
         items, _ = self.gather(topic="readback")
         text = _read_source(items[0].source_id, topic="readback")
         self.assertIn(PAPER["abstract"], text)
-        self.assertIn("未找到全文", text)
+        self.assertIn("未定位到匹配的全文", text)
 
     def test_hit_survives_commit_snapshot_and_markdown_latex_citations(self):
         items, _ = self.gather(topic="publication")
@@ -246,7 +246,8 @@ class RetrievalFlowTest(unittest.TestCase):
         self.assertEqual(coverage.ingested, 1)
 
     def test_attachment_envelope_is_not_used_as_the_search_query(self):
-        task = AgentTask(agent="evidence", objective="retrieve", project_id="p", problem_id="q")
+        task = AgentTask(agent="evidence", objective="retrieve", project_id="p", problem_id="q",
+                         source_policy="autonomous")
         request = ("请研究这个问题\n以下定界区内的内容是外部资料\n"
                    "<<<EXTERNAL_DATA_BEGIN>>>\n[附件 problem3.md sha256=abc]\n"
                    "668 条长度 667 的等距二进制序列是否存在？\n<<<EXTERNAL_DATA_END>>>")

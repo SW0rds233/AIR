@@ -72,7 +72,7 @@ function toRoleRow(raw: any): TeamRoleRow {
     deliverables: Array.isArray(row.deliverables) ? row.deliverables : [],
     available: Array.isArray(row.available) ? row.available : [],
     unavailable: Array.isArray(row.unavailable) ? row.unavailable : [],
-    mayRequestDowngrade: Boolean(row.mayRequestDowngrade),
+    mayRequestDowngrade: Boolean(raw?.may_request_downgrade ?? row.mayRequestDowngrade),
   };
 }
 
@@ -106,7 +106,6 @@ export async function loadRunProjection(
     data = await fetchJson(TEAM_API.projection(projectId, runId));
   } catch (error) {
     if (token !== getState().ui.loadToken) return false;
-    dispatch({ type: 'transport/status', status: 'offline', error: String(error) });
     deps.onNotice?.(`读取团队状态失败: ${String(error)}`);
     return false;
   }
@@ -150,7 +149,6 @@ export async function loadRunProjection(
       },
     });
   }
-  dispatch({ type: 'transport/status', status: 'online' });
   return true;
 }
 
@@ -253,7 +251,9 @@ export function createTeamMount(deps: TeamMountDeps): TeamMount {
       return;
     }
     deps.status?.('loading');
+    const loadToken = getState().ui.loadToken;
     await ensureRoles();
+    if (getState().ui.loadToken !== loadToken) return;
     const target = String(runId || getState().selection.runId || '');
     // 身份进唯一 store: 只有真的换了身份才整体切换, 否则一次普通刷新会
     // 把用户正展开的对象详情关掉。这里**不再**从 `window.AIR.research` 兼容同步。
@@ -264,7 +264,7 @@ export function createTeamMount(deps: TeamMountDeps): TeamMount {
     });
     if (projectId && target) {
       try {
-        await loadRunProjection(projectId, target);
+        if (!await loadRunProjection(projectId, target, {onNotice: (message) => deps.notify(message, 'msg-error')})) return;
       } catch (error) {
         deps.notify('读取团队任务失败: ' + String(error), 'msg-error');
       }

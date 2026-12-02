@@ -22,8 +22,6 @@ export interface SessionStreamDeps {
   onCompensate(status: string): void;
   /** 断线且等待输入时的提示/状态切换。 */
   onOfflineStatus(runStatus: string): void;
-  /** 终止状态 (done) 的提示。 */
-  onFinished(): void;
   /** 重连次数上限 (默认 6)。 */
   maxReconnectAttempts?: number;
   /** HTTP 出口: 断线补偿的状态查询也走 api/ 层, 不在事件层拼 URL。 */
@@ -44,6 +42,7 @@ export function createSessionStream(deps: SessionStreamDeps): SessionStream {
   let current: string | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let attempts = 0;
+  let generation = 0;
 
   function clearTimer() {
     if (reconnectTimer !== null) {
@@ -53,6 +52,7 @@ export function createSessionStream(deps: SessionStreamDeps): SessionStream {
   }
 
   function close() {
+    generation++;
     clearTimer();
     if (es) { es.close(); es = null; }
     current = null;
@@ -79,6 +79,7 @@ export function createSessionStream(deps: SessionStreamDeps): SessionStream {
   function connect(threadId: string) {
     const tid = String(threadId || '');
     if (!tid) return;
+    const connection = ++generation;
     clearTimer();
     if (es) { es.close(); es = null; }
     current = tid;
@@ -101,6 +102,10 @@ export function createSessionStream(deps: SessionStreamDeps): SessionStream {
       try {
         const payload = JSON.parse(e.data);
         const previous = deps.getCursor(tid) || 0;
+        if (payload.type === 'event_log_truncated') {
+          deps.onGap?.(tid, previous, 0);
+          return;
+        }
         const next = Number.parseInt(e.lastEventId || '', 10) || 0;
         if (next && next <= previous) return; // 重连回放的重复事件
         if (previous && next > previous + 1) deps.onGap?.(tid, previous, next);
@@ -123,13 +128,18 @@ export function createSessionStream(deps: SessionStreamDeps): SessionStream {
       const api = deps.api ?? defaultApi();
       api.json(ENDPOINTS.sessionState(tid), { signal: undefined })
         .then((st: any) => {
+          if (connection !== generation || current !== tid || deps.currentThreadId() !== tid) return;
           if (st && st.status) {
+            if (['done', 'stopped', 'error'].includes(st.status)) {
+              close();
+              deps.handleEvent({type: st.status, state: st.final_state, message: st.error});
+              return;
+            }
             deps.onCompensate(String(st.status));
             if (st.status === 'waiting') deps.onOfflineStatus('waiting');
-            else if (st.status === 'done') deps.onFinished();
           }
         }).catch(() => {}).finally(() => {
-          if (current === tid && deps.currentThreadId() === tid) scheduleReconnect(tid);
+          if (connection === generation && current === tid && deps.currentThreadId() === tid) scheduleReconnect(tid);
         });
     };
   }

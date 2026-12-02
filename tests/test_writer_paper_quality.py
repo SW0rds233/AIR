@@ -147,20 +147,30 @@ def test_source_ranking_favors_readable_relevant_recent_research():
 
 
 def test_writer_reads_only_registered_fulltext(monkeypatch):
-    from src.agents import tools
-    from src.agents.writing import _enrich_registered_sources
+    from types import SimpleNamespace
+    from src.kb import service
+    from src.agents.writing import _enrich_registered_sources, _section_material
 
     calls = []
-    monkeypatch.setattr(tools, "_read_source", lambda source_id, **kwargs:
-                        calls.append((source_id, kwargs["topic"])) or "已授权库中的原文片段")
+    def library(topic, *, create_if_missing):
+        assert topic == "selected-library" and not create_if_missing
+        def read(ref, context_chars):
+            calls.append((ref.source_id, ref.chunk_id, ref.excerpt))
+            return {"text": "完整原文中的摘录及上下文", "locator": "p3 chars 0-12"}
+        return SimpleNamespace(usable=True, read=read, store=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(service, "KnowledgeService", library)
     rows = _enrich_registered_sources([
-        {"source_id": "doc-1", "source_set_id": "selected-library", "content_level": "full_text"},
+        {"source_id": "doc-1", "source_set_id": "selected-library", "content_level": "full_text",
+         "chunk_id": "doc-1#3", "excerpt": "摘录", "locator": "p3 chars 6-8"},
         {"source_id": "doc-2", "source_set_id": "selected-library", "content_level": "abstract"},
         {"source_id": "doc-3", "source_set_id": "", "content_level": "full_text"},
-    ])
-    assert calls == [("doc-1", "selected-library")]
-    assert rows[0]["_writer_excerpt"] == "已授权库中的原文片段"
-    assert "_writer_excerpt" not in rows[1] and "_writer_excerpt" not in rows[2]
+        {"source_id": "doc-4", "source_set_id": "other-library", "content_level": "full_text", "excerpt": "已登记材料"},
+    ], ["selected-library"])
+    assert calls == [("doc-1", "doc-1#3", "摘录")]
+    assert rows[0]["excerpt"] == "摘录" and rows[3]["excerpt"] == "已登记材料"
+    assert rows[0]["_writer_context"]["locator"] == "p3 chars 0-12"
+    prompt = _section_material(WritingPacket(), "literature", rows)
+    assert all(value in prompt for value in ("p3 chars 6-8", "p3 chars 0-12", "完整原文中的摘录及上下文"))
 
 
 def test_writer_with_one_call_budget_keeps_the_complete_outline():

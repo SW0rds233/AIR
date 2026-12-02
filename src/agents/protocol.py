@@ -245,12 +245,15 @@ class TaskBudget(BaseModel):
     def _exceeded(limit: int, used: int) -> bool:
         return bool(limit) and used >= limit
 
-    def exceeded_by(self, usage: UsageRecord) -> list[str]:
+    def tool_calls_exhausted(self, usage: UsageRecord) -> bool:
+        return self._exceeded(self.max_tool_calls, usage.tool_calls)
+
+    def exceeded_by(self, usage: UsageRecord, *, include_tools: bool = True) -> list[str]:
         """已超出的额度项 (空列表表示仍在预算内)。"""
         out: list[str] = []
         if self._exceeded(self.max_llm_calls, usage.llm_calls):
             out.append(f"llm_calls {usage.llm_calls}/{self.max_llm_calls}")
-        if self._exceeded(self.max_tool_calls, usage.tool_calls):
+        if include_tools and self.tool_calls_exhausted(usage):
             out.append(f"tool_calls {usage.tool_calls}/{self.max_tool_calls}")
         if self._exceeded(self.max_tokens, usage.total_tokens):
             out.append(f"tokens {usage.total_tokens}/{self.max_tokens}")

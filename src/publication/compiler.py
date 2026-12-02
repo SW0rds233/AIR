@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+DEFAULT_LATEX_ENGINE = "xelatex"
 
 # 编译轮次上限
 MAX_COMPILE_ROUNDS = 3
@@ -41,7 +42,7 @@ _RERUN_PATTERNS = (
 )
 
 
-def compile_latex(tex_path: str, workdir: str | None = None, engine: str = "xelatex") -> tuple[bool, str]:
+def compile_latex(tex_path: str, workdir: str | None = None, engine: str = DEFAULT_LATEX_ENGINE) -> tuple[bool, str]:
     """Compile until references stabilize; only file-lock failures are retried."""
     path = Path(tex_path).resolve()
     output_dir = Path(workdir).resolve() if workdir is not None else path.parent

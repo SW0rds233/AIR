@@ -110,6 +110,7 @@ def author_metadata_problems(source: dict) -> list[str]:
 def _authors(value) -> str:
     names = value if isinstance(value, list) else re.split(r"\s*[,;；]\s*", str(value or ""))
     names = [name for name in names if name]
+    has_cjk_names = any(re.search(r"[\u4e00-\u9fff]", str(name)) for name in names)
     out = []
     for name in names[:3]:
         if isinstance(name, dict):
@@ -127,12 +128,16 @@ def _authors(value) -> str:
             out.append(name)
         elif re.fullmatch(r"[A-Z][A-Z'’ -]+(?: [A-Z]\.?)+", name):
             out.append(name.replace('.', ''))
+        elif has_cjk_names:
+            # In a mixed byline "Xu Jingjun" may be surname first. Keep the
+            # publisher's spelling until structured given/family fields exist.
+            out.append(name)
         else:
             parts = name.split()
             out.append((parts[-1].upper() + " " + " ".join(p[0].upper() for p in parts[:-1])).strip()
                        if len(parts) > 1 else name.upper())
     if len(names) > 3:
-        out.append("等" if any(re.search(r"[\u4e00-\u9fff]", str(n)) for n in names) else "et al")
+        out.append("等" if has_cjk_names else "et al")
     return ", ".join(out)
 
 
@@ -217,15 +222,37 @@ def citation_group(numbers: list[int]) -> str:
 
 
 def cited_reference_rows(manuscript, sources) -> list[dict]:
-    """Use actual first-citation numbering, not source-store insertion order."""
+    """Resolve each printed number and its body anchors against the supplied evidence."""
     from src.publication.schemas import assign_render_numbers
     numbers = assign_render_numbers(manuscript)["citations"]
-    indexed = {}
+    by_id = {}
+    by_document = {}
     for source in sources:
-        for key in (source.get("id"), source.get("source_id")):
-            if key:
-                indexed[str(key)] = source
-    return [{**indexed.get(source_id, {}), "source_id": source_id, "index": index,
-             "locator": indexed.get(source_id, {}).get("locator")
-                        or indexed.get(source_id, {}).get("location", "")}
-            for source_id, index in sorted(numbers.items(), key=lambda pair: pair[1])]
+        if source.get("id"):
+            by_id.setdefault(str(source["id"]), []).append(source)
+        if source.get("source_id"):
+            by_document.setdefault(str(source["source_id"]), []).append(source)
+    cited_by = {key: {} for key in numbers}
+    for block in manuscript.body_blocks():
+        for kind, ref in zip(block.ref_kinds, block.refs):
+            if kind == "source":
+                cited_by[ref.id].setdefault(block.block_id, set()).add(ref.version)
+    rows = []
+    for source_id, index in numbers.items():
+        matches = by_id.get(source_id) or by_document.get(source_id, [])
+        requests = cited_by[source_id]
+        required = set().union(*requests.values())
+        available = {int(row.get("version") or 1) for row in matches}
+        eligible = [row for row in matches if required == {int(row.get("version") or 1)}]
+        # A document alias cannot choose between distinct passages. A single
+        # bibliography entry must identify the same version at all its locations.
+        unique_record = len({row.get("id") for row in matches}) == 1
+        source = eligible[0] if unique_record and len(eligible) == 1 else {}
+        if matches and not eligible:
+            source = {"version_mismatch": {
+                "requested_by_block": {block_id: sorted(versions) for block_id, versions in requests.items()},
+                "available_versions": sorted(available)}}
+        rows.append({**source, "source_id": source_id, "index": index,
+                     "locator": source.get("locator") or source.get("location", ""),
+                     "cited_by_blocks": list(requests)})
+    return rows

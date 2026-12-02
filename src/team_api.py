@@ -10,8 +10,8 @@ from pydantic import BaseModel, Field
 from src.agents.registry import describe_team
 from src.agents.runtime import CancelToken
 from src.graph.research_graph import TeamRun
-from src.research.store import ResearchStore
-from src.research.task_store import TaskStore
+from src.research.store import ResearchStore, default_db_path
+from src.research.task_store import KIND_TASK
 
 router = APIRouter()
 
@@ -57,24 +57,22 @@ def team_roles() -> dict[str, Any]:
 @router.get("/api/team/{project_id}/{run_id}")
 def team_projection(project_id: str, run_id: str) -> dict[str, Any]:
     """任务的依赖、状态与预算投影 (只读; 返回一致快照的 revision/event_seq)。"""
+    from src.research.projection import KIND_MAP
+
+    if not default_db_path(project_id).is_file():
+        raise HTTPException(404, "该项目没有团队运行记录")
     store = ResearchStore(project_id)
     try:
-        task_store = TaskStore(project_id, store)
-        # 只接受**本运行**的任务: 以前 `not t.get("run_id")` 也算通过, 于是任意运行
-        # 的窗口都会把"没有 run 的历史任务"一并算进来, 同项目多次运行互相串
-        #。无 run_id 的旧记录宁可不出现在投影里, 也不冒充本次运行。
-        tasks = [t for t in task_store.tasks() if str(t.get("run_id", "")) == run_id]
+        tasks = store.list_latest(KIND_TASK, strip_meta=False, run_id=run_id)
+        for task in tasks:
+            task["version"] = task.pop("__version__")
+            task.pop("__obj_id__")
         events = [e for e in store.events()
                   if str((e.get("payload") or {}).get("run_id", "")) == run_id]
-    finally:
-        store.close()
-    from src.research.projection import KIND_MAP, object_rows
-
-    store = ResearchStore(project_id)
-    try:
-        # 对象同样按本运行裁剪: 项目级 list_latest 会把别的运行混进来
-        objects = {kind: object_rows(store, kind, limit=50, run_id=run_id)
-                   for kind in KIND_MAP}
+        run = store.get("team_run", run_id) or {}
+        objects = store.run_object_counts(run_id, kinds=dict.fromkeys(KIND_MAP.values()))
+        if not (run or tasks or events or any(objects.values())):
+            raise HTTPException(404, "该项目没有这次团队运行的记录")
     finally:
         store.close()
     return {
@@ -84,7 +82,8 @@ def team_projection(project_id: str, run_id: str) -> dict[str, Any]:
         "edges": {str(t.get("task_id", "")): list(t.get("depends_on") or [])
                   for t in tasks},
         "event_seq": max((int(e.get("seq", 0) or 0) for e in events), default=0),
-        "objects": {k: len(v) for k, v in objects.items()},
+        "objects": objects,
+        "decisions": [run["last_decision"]] if run.get("last_decision") else [],
         "by_status": _tally(tasks, "status"),
         "by_agent": _tally(tasks, "agent"),
     }

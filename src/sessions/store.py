@@ -40,6 +40,7 @@ def final_summary(final: dict) -> dict:
         "manuscript_path": final.get("manuscript_path", ""),
         "tex_path": final.get("tex_path", ""),
         "gate_passed": final.get("gate_passed", None),
+        "delivery_accepted": final.get("delivery_accepted"),
         "gate_report": final.get("gate_report", ""),
         "delivery_level": final.get("delivery_level", ""),
         "snapshot_id": final.get("snapshot_id", ""),
@@ -48,7 +49,8 @@ def final_summary(final: dict) -> dict:
         "needs_clarification": final.get("needs_clarification", False),
         # 资源用量与停止原因
         "usage": final.get("usage", {}),
-        "stopped_reason": final.get("stopped_reason", ""),
+        "stop_reason": final.get("stop_reason") or final.get("stopped_reason", ""),
+        "stopped_reason": final.get("stopped_reason") or final.get("stop_reason", ""),
         # 团队会话引擎: 摘要与交付包由团队侧给出, 这里如实透传 ——
         # 界面才能按同一套字段显示"跑了几轮 / 派了哪些任务 / 包在哪里"。
         "engine": final.get("engine", ""),

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from src.research.schemas import ResearchSnapshot
+from src.research.store import ResearchStore
 
 __all__ = [
     "EVIDENCE_FIELD_ALIASES",
@@ -96,7 +97,10 @@ def snapshot_from_store(store: Any, *, project_id: str, problem_id: str, run_id:
     foreign: set[str] = set()
     for kind, _target, _mapper in plan:
         try:
-            rows = list(store.list_latest(kind) or [])
+            if kind == "evidence" and isinstance(store, ResearchStore):
+                rows = store.list_latest(kind, strip_meta=False)
+            else:
+                rows = list(store.list_latest(kind) or [])
         except Exception as e:  # noqa: BLE001 - 某类对象读不出来要如实记, 不是当没有
             skipped.append({"kind": kind, "reason": f"读取失败: {type(e).__name__}: {e}"})
             continue
@@ -215,6 +219,10 @@ def _evidence_of(row: dict[str, Any]):
     from src.research.schemas import SourceEvidence
 
     data = _row_payload(row)
+    # Writer projections identify evidence versions by their committed storage
+    # revision. Plain legacy snapshot rows retain their declared/default version.
+    if "__version__" in row:
+        data["version"] = row["__version__"]
     for stored_name, schema_name in EVIDENCE_FIELD_ALIASES.items():
         if stored_name in data and schema_name not in data:
             data[schema_name] = data.pop(stored_name)

@@ -57,7 +57,8 @@ def test_perovskite_request_gets_mechanism_contract_and_shared_field(monkeypatch
     assert "humidity" in terms
     assert formulate(QUESTION).task_kind == TaskKind.mechanism
     assert build_spec_from_input(QUESTION, project_id="p").domain == "perovskite-stability"
-    task = AgentTask(agent="evidence", objective="查找文献", project_id="p1", problem_id="q1")
+    task = AgentTask(agent="evidence", objective="查找文献", project_id="p1", problem_id="q1",
+                     source_policy="autonomous")
     context = ContextPack(task_id=task.task_id, agent="evidence", request=QUESTION,
                           objects={"brief": [{"main_question": QUESTION}]})
     assert _topic_of(task, context) == "shared-perovskite-stability"
@@ -110,7 +111,8 @@ def test_unknown_field_does_not_inherit_other_projects_domain():
 
     assert domain_terms("一种全新的跨学科研究问题").is_empty()
     assert not has_domain_signal("Hadamard matrix")
-    task = AgentTask(agent="evidence", objective="查文献", project_id="p", problem_id="q")
+    task = AgentTask(agent="evidence", objective="查文献", project_id="p", problem_id="q",
+                     source_policy="autonomous")
     context = ContextPack(request="一种全新的跨学科研究问题")
     assert _topic_of(task, context, {"field_key": "novel-field",
                                      "field_confidence": 0.95}) == "shared-novel-field"

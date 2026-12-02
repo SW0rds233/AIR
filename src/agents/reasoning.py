@@ -243,7 +243,6 @@ class ReasoningAgent(AgentBase):
                     task, runtime, tools, usage,
                     [SystemMessage(content=self.SYSTEM), HumanMessage(content=prompt)],
                     grant=context.grant)
-                usage.tool_calls += len(observations)
                 payload, parse_note = extract_json(text)
                 if not isinstance(payload, dict) and not task.budget.exceeded_by(usage):
                     # One schema-only repair; do not discard an entire derivation

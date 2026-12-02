@@ -77,7 +77,8 @@ def merge_papers(existing: list[dict], found: list[dict]) -> list[dict]:
         norm = _norm_title(p.get("title", ""))
         duplicate = next((old for old in existing if
                           (doi and normalize_doi(old.get("doi", "")).lower() == doi)
-                          or (norm and _norm_title(old.get("title", "")) == norm)), None)
+                          or (norm and (not doi or not old.get("doi"))
+                              and _norm_title(old.get("title", "")) == norm)), None)
         if duplicate is not None:
             # Prefer a publication candidate, but keep the real excerpt and preprint link.
             formal = bool(p.get("published") and "arxiv" not in str(p.get("venue", "")).lower()
@@ -105,20 +106,28 @@ def dedup_papers(papers: list[dict]) -> list[dict]:
     用于最终可信清单组装前的兜底去重: 检索/补录多路径合并后,
     同一篇文献可能以不同编号重复出现 (如 [38]/[51])。
     """
+    from src.kb.identity import normalize_doi
+
     seen_dois: set[str] = set()
-    seen_titles: set[str] = set()
+    title_indexes: dict[str, int] = {}
     out: list[dict] = []
     for p in papers:
-        doi = (p.get("doi") or "").strip().lower()
+        doi = normalize_doi(p.get("doi") or "")
         norm = _norm_title(p.get("title", ""))
         if doi and doi in seen_dois:
             continue
-        if norm and norm in seen_titles:
-            continue
+        if norm in title_indexes:
+            index = title_indexes[norm]
+            if not doi:
+                continue
+            if not out[index].get("doi"):
+                out[index] = p
+                seen_dois.add(doi)
+                continue
         if doi:
             seen_dois.add(doi)
         if norm:
-            seen_titles.add(norm)
+            title_indexes[norm] = len(out)
         out.append(p)
     return out
 
@@ -127,7 +136,7 @@ def dedup_papers(papers: list[dict]) -> list[dict]:
 def arxiv_search(query: str, max_results: int = 20) -> list[dict]:
     """Search arXiv for papers matching a query string.
 
-    限流/失败时返回空列表（不抛异常，避免中断流水线）。
+    服务或响应解析失败时返回带来源的错误条目。
     """
     query = _clean_query(query)
     from src.kb.publication import tokens
@@ -142,8 +151,8 @@ def arxiv_search(query: str, max_results: int = 20) -> list[dict]:
 
     try:
         response = get_with_retry(ARXIV_API_URL, params=params, read_timeout=30)
-    except Exception:
-        return []
+    except Exception as exc:
+        return [{"source": "arXiv", "error": f"arXiv 请求失败 ({type(exc).__name__})"}]
 
     try:
         ns = {
@@ -152,7 +161,7 @@ def arxiv_search(query: str, max_results: int = 20) -> list[dict]:
         }
         root = ET.fromstring(response.text)
     except ET.ParseError:
-        return []
+        return [{"source": "arXiv", "error": "arXiv 返回的响应无法解析"}]
     papers = []
     for entry in root.findall("atom:entry", ns):
         title_el = entry.find("atom:title", ns)
@@ -207,10 +216,9 @@ def semantic_scholar_search(query: str, max_results: int = 20) -> list[dict]:
         response = get_with_retry(
             SEMANTIC_SCHOLAR_SEARCH_URL, params=params, headers=headers, read_timeout=30
         )
-    except Exception:
-        return []
-
-    data = response.json()
+        data = response.json()
+    except Exception as exc:
+        return [{"source": "Semantic Scholar", "error": f"Semantic Scholar 请求或解析失败 ({type(exc).__name__})"}]
 
     papers = []
     for item in data.get("data", []):
@@ -289,8 +297,8 @@ def openalex_search(query: str, max_results: int = 20) -> list[dict]:
             read_timeout=30,
         )
         data = resp.json()
-    except Exception as e:
-        return [{"error": f"OpenAlex search failed: {e}"}]
+    except Exception as exc:
+        return [{"source": "OpenAlex", "error": f"OpenAlex 请求或解析失败 ({type(exc).__name__})"}]
 
     papers = []
     for item in data.get("results", []):
@@ -354,13 +362,22 @@ def search_all_sources(query: str, max_results: int = 20) -> list[dict]:
     ss_fn = semantic_scholar_search.func if hasattr(semantic_scholar_search, "func") else semantic_scholar_search
     oa_fn = openalex_search.func if hasattr(openalex_search, "func") else openalex_search
 
-    arxiv_results = arxiv_fn(query, max_results)
-    ss_results = ss_fn(query, max_results)
-    oa_results = oa_fn(query, max_results)
     merged: list[dict] = []
-    # 按 DOI/归一化标题去重 (借鉴 gpt-researcher 的 URL 归一化去重)
-    merge_papers(merged, arxiv_results + ss_results + oa_results)
-    return merged
+    errors = []
+    completed = 0
+    for name, search in (("arXiv", arxiv_fn), ("Semantic Scholar", ss_fn), ("OpenAlex", oa_fn)):
+        try:
+            rows = search(query, max_results)
+        except Exception as exc:
+            rows = [{"source": name, "error": f"{name} 检索失败 ({type(exc).__name__})"}]
+        failures = [row for row in rows if row.get("error")]
+        errors.extend(failures)
+        if not failures or any(row.get("title") for row in rows):
+            completed += 1
+        merge_papers(merged, rows)
+    if not completed:
+        raise RuntimeError("；".join(str(row["error"]) for row in errors))
+    return [*merged, *errors]
 
 
 def _to_bibtex(title: str, authors: list[str], year: str, url: str) -> str:

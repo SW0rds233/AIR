@@ -18,12 +18,13 @@ from src.agents.protocol import (
     new_id,
     role_of,
 )
-from src.agents.runtime import AgentRuntime, TaskCancelled, ToolLoop, ToolSpec
+from src.agents.runtime import AgentRuntime, TaskCancelled, ToolLoop, ToolSpec, model_answer_text
 
 __all__ = [
     "AgentBase",
     "as_bool",
     "as_list_of_str",
+    "authorized_source_sets",
     "build_proposal",
     "clip",
     "context_summary",
@@ -36,6 +37,28 @@ __all__ = [
 
 
 # 上下文投影
+def authorized_source_sets(task: AgentTask, context: ContextPack) -> list[str]:
+    """资料库读取与检索共用任务授权，并纳入本会话自行收集的文献。"""
+    grant = context.grant
+    if grant is not None and not grant.is_valid():
+        return []
+    policy = task.source_policy or "user_kb"
+    granted_policy = (grant.source_policy or policy) if grant is not None else policy
+    if "autonomous" in (policy, granted_policy):
+        selected = []
+    elif grant is not None:
+        selected = [topic for topic in (task.source_set_ids or grant.source_set_ids)
+                    if grant.allows_source_set(topic)]
+    else:
+        selected = list(task.source_set_ids or [row["source_set_id"] for row in context.sources
+                                                if row.get("source_set_id")])
+    if task.session_id and {policy, granted_policy} <= {"both", "autonomous"}:
+        from src.utils.conversation_layout import conversation_topic
+
+        selected.append(conversation_topic(task.session_id))
+    return list(dict.fromkeys(selected))
+
+
 def visible_objects(context: ContextPack, kind: str,
                     limit: int = 20) -> list[dict[str, Any]]:
     """取本角色可见的某一类对象 (按任务范围裁剪后的只读快照)。"""
@@ -101,19 +124,18 @@ def packet_lines(items: list[dict[str, Any]], *, fields: tuple[str, ...],
 _JSON_BLOCK = re.compile(r"```(?:json)?\s*(.+?)\s*```", re.DOTALL)
 
 
-def extract_json(text: str) -> tuple[Any, str]:
+def extract_json(text: Any) -> tuple[Any, str]:
     """从模型输出里取 JSON; 返回 `(对象, 失败原因)`。
 
     解析失败时**返回原因而不是空字典** —— "模型没给出合规输出"与"模型给出了空结果"
     必须能区分。
     """
-    body = str(text or "").strip()
+    body = model_answer_text(text)
     if not body:
         return None, "输出为空"
-    candidates: list[str] = []
+    candidates: list[str] = [body]
     for match in _JSON_BLOCK.finditer(body):
         candidates.append(match.group(1))
-    candidates.append(body)
     brace = _outermost_object(body)
     if brace:
         candidates.append(brace)
@@ -247,19 +269,8 @@ class AgentBase:
         role = role_of(self.role) or self.role
         usage = UsageRecord()
         tools = self.tools(task, context, runtime)
-        source_ids = list(task.source_set_ids)
-        if not source_ids and context.grant is not None:
-            source_ids = list(context.grant.source_set_ids)
-        if not source_ids and context.grant is None:
-            source_ids = [str(row.get("source_set_id") or "") for row in context.sources
-                          if row.get("source_set_id")]
-        if task.session_id and task.source_policy in {"both", "autonomous"}:
-            from src.utils.conversation_layout import conversation_topic
-            own_library = conversation_topic(task.session_id)
-            source_ids = ([own_library] if task.source_policy == "autonomous"
-                          else [*source_ids, own_library])
         from src.agents.tools import bind_library_tools
-        tools = bind_library_tools(tools, source_ids)
+        tools = bind_library_tools(tools, authorized_source_sets(task, context))
         try:
             runtime.cancel.raise_if_cancelled(task.task_id)
         except TaskCancelled as e:

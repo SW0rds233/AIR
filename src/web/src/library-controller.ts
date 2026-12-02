@@ -49,13 +49,10 @@ export interface LibraryController {
 async function defaultFetchJson(url: string, init?: RequestInit): Promise<any> {
   // 统一走 HTTP 客户端: URL/错误/取消/重试语义只在一处。
   // 导入是**变更类**请求, 因此带上幂等键 —— 那也正是"允许自动重试"的前提。
-  const { client } = await import('./api/research-client');
   const method = (init?.method ?? 'GET').toUpperCase() as 'GET' | 'POST' | 'DELETE';
   const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-  const key = method === 'GET'
-    ? undefined
-    : String((body && (body.idempotency_key || body.topic)) || url);
-  return client().json(url, { method, body, idempotencyKey: key });
+  const key = url === LIBRARY_API.import && method === 'POST' ? body?.idempotency_key : undefined;
+  return researchClient().json(url, { method, body, idempotencyKey: key });
 }
 
 export function createLibraryController(deps: LibraryControllerDeps = {}): LibraryController {
@@ -64,6 +61,7 @@ export function createLibraryController(deps: LibraryControllerDeps = {}): Libra
   let imported: LibraryImportReport | null = null;
   let request = emptyPathRequest();
   let busy = false;
+  let editVersion = 0;
 
   function notify(text: string, cls = 'msg-system') {
     deps.notify?.(text, cls);
@@ -71,6 +69,7 @@ export function createLibraryController(deps: LibraryControllerDeps = {}): Libra
 
   return {
     invalidate() {
+      editVersion += 1;
       scanned = null;
       imported = null;
     },
@@ -85,12 +84,14 @@ export function createLibraryController(deps: LibraryControllerDeps = {}): Libra
       }
       request = { ...emptyPathRequest(), paths, label: String(label || '').trim(),
                   folder_grants: [...folderGrants] };
+      const scannedVersion = editVersion;
       busy = true;
       try {
         const body = await fetchJson(LIBRARY_API.scan, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(request),
         });
+        if (scannedVersion !== editVersion) return null;
         scanned = body as LibraryScanReport;
         const counts = scanned?.counts ?? {};
         notify(
@@ -257,7 +258,7 @@ export function createLibrarySection(deps: LibrarySectionDeps): LibrarySection {
     const grants = parsePaths(paths).map((path) => folderGrants.get(path)).filter(
       (token): token is string => Boolean(token));
     const report = await getController().scan(paths, deps.readLabel(), grants);
-    if (report) deps.setImportDisabled(!getController().canImport());
+    deps.setImportDisabled(!report || !getController().canImport());
   }
 
   async function commit(): Promise<void> {
@@ -315,7 +316,7 @@ export function createLibrarySection(deps: LibrarySectionDeps): LibrarySection {
     indexing.add(sourceSetId);
     deps.notify('正在补建向量索引，已完成的批次会保留，可在失败后重试。');
     try {
-      const result = await (deps.fetchJson || defaultFetchJson)('/api/library/' + encodeURIComponent(sourceSetId) + '/reindex',
+      const result = await (deps.fetchJson || defaultFetchJson)(ENDPOINTS.libraryReindex(sourceSetId),
         { method: 'POST' }) as { ok: boolean; indexed: number; skipped: number; errors: string[] };
       deps.notify(`索引${result.ok ? '完成' : '未完成'}：新增 ${result.indexed}，已存在 ${result.skipped}。`
         + (result.errors || []).join('；'), result.ok ? 'msg-system' : 'msg-error');

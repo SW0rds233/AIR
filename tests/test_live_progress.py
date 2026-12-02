@@ -55,6 +55,51 @@ def test_tool_progress_distinguishes_start_and_result():
     assert events[1][1]["result_preview"] == "找到资料"
 
 
+def test_tool_limit_inside_one_model_reply_preserves_formatted_observation_and_final_answer():
+    from langchain_core.messages import ToolMessage
+    from src.agents.protocol import TaskBudget, UsageRecord
+    from src.agents.runtime import BudgetedLLM
+
+    invoked = []
+    def lookup(query):
+        invoked.append(query)
+        return {"id": query, "extra": "raw provider metadata"}
+
+    class Model:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            if any(isinstance(message, ToolMessage) for message in messages):
+                return AIMessage(content="审阅意见")
+            return AIMessage(content="", tool_calls=[
+                {"id": key, "name": "lookup", "args": {"query": key}} for key in ("a", "b")])
+
+    usage = UsageRecord()
+    budget = TaskBudget(max_tool_calls=1, max_llm_calls=2)
+    tool = ToolSpec("lookup", lookup, description="lookup", formatter=lambda row: "source " + row["id"])
+    messages = []
+    text, observations = ToolLoop([tool], agent="review").run(
+        BudgetedLLM(Model(), usage, budget), messages, budget=budget, usage=usage)
+    assert invoked == ["a"] and (usage.tool_calls, usage.llm_calls) == (1, 2)
+    assert [obs.status for obs in observations] == ["ok", "blocked"]
+    assert observations[0].result["extra"] == "raw provider metadata"
+    replies = [message for message in messages if isinstance(message, ToolMessage)]
+    assert [message.tool_call_id for message in replies] == ["a", "b"]
+    assert replies[0].content == "source a" and "额度" in replies[1].content
+    assert text == "审阅意见"
+
+
+def test_agent_json_uses_the_final_answer_across_provider_content_formats():
+    from src.agents.base import extract_json
+
+    final = '{"claim":"待验证"}'
+    draft = '{"claim":"已证明"}'
+    assert extract_json([{"type": "reasoning", "text": draft},
+                         {"type": "output_text", "text": final}]) == ({"claim": "待验证"}, "")
+    assert extract_json("<think>```json\n" + draft + "\n```</think>" + final) == ({"claim": "待验证"}, "")
+
+
 def test_tool_credentials_are_redacted_in_ui_and_journal(tmp_path, monkeypatch):
     from src import config
 

@@ -35,6 +35,7 @@ export interface SessionDeps {
 
   // 团队状态整体重置 (会话级)
   resetTeam(): void;
+  prepareDraft?(): void;
 
   /** HTTP 出口: URL/错误/取消/重试都在 `api/` 层, 控制器不自己拼。 */
   api?: ResearchClient;
@@ -74,9 +75,11 @@ function sessionId(): string {
 
 export function createSessionController(deps: SessionDeps): SessionController {
   const api = deps.api ?? defaultApi();
+  let navigation = 0;
 
   // 新建 / 切换
   function newSession() {
+    navigation++;
     // F1-2: 新会话必须清空旧项目/问题与工作台绑定, 否则新研究会沿用上一个问题。
     // 唯一状态的"清空身份"是一个 store action; 它同时推进加载代号, 于是在途的
     // 工作台请求 (旧会话的迟到回包) 自动作废。
@@ -109,6 +112,7 @@ export function createSessionController(deps: SessionDeps): SessionController {
     deps.addMsg('在下方输入研究主题或用一句话描述研究内容，回车启动。' +
       '系统自行判断研究类型与交付形态；项目、资料与附件入口始终可用。' +
       '顶部「会话」下拉框可切换历史会话继续工作。', 'msg-agent');
+    deps.prepareDraft?.();
   }
 
   function onHistoryChange() {
@@ -117,11 +121,14 @@ export function createSessionController(deps: SessionDeps): SessionController {
     switchToConversation(sid);
   }
 
-  function switchToConversation(sid: any) {
+  function switchToConversation(sid: any, forceResume = false) {
+    const visit = ++navigation;
     // F1-1: 切换历史会话时**整体**加载该会话的上下文 (项目/问题/引擎标识),
     // 不能只恢复线程 —— 否则从上一个会话切过来时项目与问题字段会沿用旧值。
     // 统一入口: 不再有"模式"需要恢复或回放 (模式选择器已删除)。
     api.json(ENDPOINTS.conversation(String(sid))).then((rec: any) => {
+      if (navigation !== visit) return;
+      deps.closeStream();
       const req = rec.request || {};
       dispatch({
         type: 'selection/open',
@@ -139,19 +146,20 @@ export function createSessionController(deps: SessionDeps): SessionController {
       // 字段必须在工作台查询之前写上, 否则 `workbenchTargetPid()` 会按草稿/空身份拒绝查询。
       fieldValue('projid', req.project_id || '');
       fieldValue('probid', req.problem_id || 'problem');
+      dispatch({type: 'ui/interrupt', interruptId: ''});
       const library = String(rec.bound_source_set_id || req.source_set_id || '');
       void deps.selectSourceSet?.(library);
       renderHistoryToLog(rec);
       deps.switchTab('workbench');
       if (req.project_id) deps.refreshWorkbench();
-      if ((rec.status || '') !== 'done') {
+      if (forceResume || (rec.status || '') !== 'done') {
         resumeSession(sid);
       } else {
         dispatch({ type: 'selection/patch', patch: { threadId: '' } });
         deps.setMode('idle');
-        deps.setStatus('已完成', 'done');
+        deps.setStatus(rec.summary?.delivery_accepted ? '交付通过' : '本轮运行结束', 'done');
       }
-    }).catch(() => deps.addMsg('加载历史会话失败', 'msg-error'));
+    }).catch(() => { if (navigation === visit) deps.addMsg('加载历史会话失败', 'msg-error'); });
   }
 
   function fieldValue(id: string, value: string) {
@@ -171,9 +179,16 @@ export function createSessionController(deps: SessionDeps): SessionController {
   }
 
   function resumeSession(sid: any) {
+    if (!sid) return;
+    if (String(sid) !== sessionId()) { switchToConversation(sid, true); return; }
+    const visit = navigation;
     api.json(ENDPOINTS.sessionResume(String(sid)), {method: 'POST'})
       .then((d: any) => {
+        if (visit !== navigation || String(sid) !== sessionId()) return;
         if (d.thread_id) {
+          if (d.event_stream_reset || d.status === 'waiting') {
+            dispatch({type: 'transport/resetCursor', sessionId: String(d.thread_id)});
+          }
           dispatch({ type: 'selection/patch', patch: { threadId: String(d.thread_id) } });
           deps.setMode('running');
           deps.setStatus('恢复会话…', 'running');
@@ -181,24 +196,14 @@ export function createSessionController(deps: SessionDeps): SessionController {
         } else {
           deps.addMsg('恢复失败: ' + JSON.stringify(d), 'msg-error');
         }
-      }).catch((e: any) => deps.addMsg('恢复失败: ' + e, 'msg-error'));
+      }).catch((e: any) => {
+        if (visit === navigation && String(sid) === sessionId()) deps.addMsg('恢复失败: ' + e, 'msg-error');
+      });
   }
 
   function resumeConversation(sid: any) {
-    api.json(ENDPOINTS.sessionResume(String(sid)), {method: 'POST'})
-      .then((d: any) => {
-        if (d.thread_id) {
-          closeHistory();
-          dispatch({ type: 'selection/patch', patch: { threadId: String(d.thread_id) } });
-          const log = byId('log');
-          if (log) log.innerHTML = '';
-          deps.setMode('running');
-          deps.setStatus('恢复会话…', 'running');
-          deps.connectStream(d.thread_id);
-        } else {
-          alert('恢复失败: ' + JSON.stringify(d));
-        }
-      }).catch((e: any) => alert('恢复失败: ' + e));
+    closeHistory();
+    switchToConversation(sid, true);
   }
 
   // 历史下拉框 / 回看抽屉
@@ -349,41 +354,34 @@ export function createSessionController(deps: SessionDeps): SessionController {
   function stopSession() {
     const tid = threadId();
     if (!tid) return;
-    api.json(ENDPOINTS.sessionStop(tid), {method: 'POST'}).catch(() => {});
-    deps.addMsg('已请求停止（等待当前节点完成）…', 'msg-agent');
+    api.json(ENDPOINTS.sessionStop(tid), {method: 'POST'}).then(() => {
+      if (tid === threadId()) deps.addMsg('已请求停止（等待当前节点完成）…', 'msg-agent');
+    }).catch(error => { if (tid === threadId()) deps.addMsg('停止失败：' + error, 'msg-error'); });
   }
 
   function deleteSession() {
     const sel = byId<HTMLSelectElement>('hist');
-    const sid = sessionId() || val('hist');
-    if (!sid) { alert('请先在「历史会话」下拉框选择要删除的会话'); return; }
-    const label = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : sid;
-    if (!confirm('确认删除该会话？\n\n' + label + '\n\n将删除以下内容（不可恢复）：\n' +
-        '· 对话记录与该会话下载的文献（data/conversations/对应子目录）\n' +
-      '· 检查点（data/checkpoints/）\n' +
-      '· 产出文件夹（outputs/ 对应子目录）\n' +
-      '· 检索缓存（data/pipeline_cache/ 对应主题）\n' +
-      '· 向量库（data/chroma/，全局 RAG 检索数据）\n\n' +
-      '确定删除吗？')) return;
-    api.raw(ENDPOINTS.sessionDelete(String(sid)), {method: 'DELETE'})
-      .then((r: any) => r.json()).then((d: any) => {
-        const removed = (d.removed || []).join('、');
-        deps.addMsg(removed ? '已删除会话: ' + removed : '会话已删除', 'msg-agent');
-        dispatch({ type: 'selection/patch', patch: { threadId: '', sessionId: '' } });
-        deps.closeStream();
-        const log = byId('log');
-        if (log) log.innerHTML = '';
-        deps.setMode('idle');
-        deps.setStatus('就绪', '');
-        if (sel) {
-          const opt = sel.querySelector('option[value="' + selectorValue(String(sid)) + '"]');
-          if (opt) opt.remove();
+    const sid = sessionId();
+    if (!sid || sel?.value !== sid) {
+      alert('请先打开要删除的历史会话，等会话加载完成后再删除。');
+      return;
+    }
+    const visit = navigation;
+    const label = sel.selectedOptions[0]?.textContent || sid;
+    if (!confirm('确认删除「' + label + '」？\n\n该会话的对话记录、检查点和专属运行文件将被清理。此操作无法撤销。')) return;
+    api.json(ENDPOINTS.sessionDelete(sid), {method: 'DELETE'})
+      .then((d: any) => {
+        if (visit === navigation && sessionId() === sid) {
+          newSession();
           sel.value = '';
+          const details = [...(d.removed || []), ...(d.kept_shared || [])].join('、');
+          deps.addMsg(details ? '会话已删除。' + details : '会话已删除', 'msg-agent');
         }
         refreshHistorySelect();
-        deps.refreshArtifacts();
         deps.refreshContexts();
-      }).catch((error: any) => deps.addMsg('删除失败: ' + error, 'msg-error'));
+      }).catch((error: any) => {
+        if (visit === navigation && sessionId() === sid) deps.addMsg('删除失败: ' + error, 'msg-error');
+      });
   }
 
   return {

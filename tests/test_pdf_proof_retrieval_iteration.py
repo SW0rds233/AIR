@@ -199,7 +199,7 @@ def test_agent_tools_search_and_read_both_authorized_libraries(tmp_path, monkeyp
             read = loop._execute({'name':'read_source','args':{'source_id':'session-doc'}}, grant=context.grant)
             forbidden = loop._execute({'name':'read_source','args':{'source_id':'x','topic':'unbound-library'}}, grant=context.grant)
             return AgentResult(task_id=task.task_id, agent=self.role, payload={
-                'search':search.result,'read':read.result,'forbidden':forbidden.result or forbidden.error})
+                'search':search.result,'read':read.result or read.error,'forbidden':forbidden.result or forbidden.error})
     task = AgentTask(agent='reasoning', objective='核读', session_id=sid,
                      source_policy=policy, source_set_ids=['bound-library'])
     runtime = AgentRuntime()

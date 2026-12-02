@@ -27,7 +27,6 @@ import { createSessionController, type SessionController } from './session-contr
 import { createSessionStream, type SessionStream } from './events/session-stream';
 import {
   artifactClass as artifactRowClass,
-  artifactNote,
   artifactQuery,
   artifactRowHtml,
   bindingScope,
@@ -183,6 +182,8 @@ function addMsg(text: any, cls: any) {
  * 工作台仍只在"该项目确实有运行记录"时查询 (草稿身份不查, 避免必然 404)。
  */
 function prepareUnifiedIntake() {
+  setText('preview-body', '描述研究主题，或在运行文件中选择要阅读的内容。');
+  switchTab('preview');
   if (inputPhase(getState()) === 'idle') setPlaceholder('reply', defaultPlaceholder());
   // R2: 落实稳定身份 —— 附件必须在有 project_id 之后上传, 否则文件会落到与运行无关的目录
   if (!(val('projid') || '').trim()) {
@@ -213,10 +214,13 @@ function copyProjectId() {
 }
 
 /* ---------------- 资料源绑定 ---------------- */
+let sourceListRequest = 0;
 function refreshSourceSets(preferredId?: string): Promise<void> {
   const sel = byId<HTMLSelectElement>('sourceset')!;
   if (!sel) return Promise.resolve();
+  const generation = ++sourceListRequest;
   return pageApi().json(ENDPOINTS.sources).then((d: any) => {
+    if (generation !== sourceListRequest) return;
     const prev = preferredId ?? sel.value;
     sel.innerHTML = '<option value="">（不绑定，按主题名匹配）</option>';
     (d.sources || []).forEach((s: any) => {
@@ -228,7 +232,7 @@ function refreshSourceSets(preferredId?: string): Promise<void> {
     });
     sel.value = prev;
     onSourceSetChange();
-  }).catch(() => {});
+  }).catch((error) => { addMsg('读取资料库列表失败：' + String(error), 'msg-error'); });
 }
 
 async function selectSourceSet(sourceSetId: string, announce = false): Promise<boolean> {
@@ -251,9 +255,11 @@ function onSourceSetChange() {
   const sel = byId<HTMLSelectElement>('sourceset')!;
   const info = byId('sourceinfo')!;
   const id = sel ? sel.value : '';
+  void d.refreshAttachments();
   if (!info) return;
   if (!id) { info.textContent = '未绑定：研究将按主题名匹配同名资料库'; return; }
   pageApi().json(ENDPOINTS.source(String(id))).then((d: any) => {
+    if (sel.value !== id) return;
     const s = d.source_set || {};
     const bits = [(s.documents || 0) + ' 篇', (s.cards || 0) + ' 卡',
                   s.indexed ? '已建索引' : '未建索引'];
@@ -262,7 +268,9 @@ function onSourceSetChange() {
     info.textContent = (d.bindable ? '可用于研究：' : '不可用于研究：') + bits.join(' · ') +
       ((d.warnings && d.warnings.length) ? ' ⚠ ' + d.warnings.join('；') : '') +
       (d.bindable ? '' : '（' + (d.reason || '') + '）');
-  }).catch(() => { info.textContent = ''; });
+  }).catch((error) => {
+    if (sel.value === id) info.textContent = '读取资料库信息失败：' + String(error);
+  });
 }
 
 /* ---------------- 资料库工作区 ---------------- */
@@ -314,10 +322,11 @@ function workbenchTargetFor(pid: string): string {
 
 // F0-1: 用 URL/searchParams 构造地址。早期实现手拼 '?problem_id=...' + '&_=...',
 // 在没有 problem_id 时会拼出 '.../state&_=123' (缺少 '?'), 请求打不到路由。
-function researchStateUrl(projectId: any, problemId: any) {
+function researchStateUrl(projectId: string, problemId: string, runId: string) {
   // 只产出**相对路径** (含查询串): 绝对地址由 api/ 层按 base 解析, 组件不关心 origin。
   const url = new URL(ENDPOINTS.researchState(String(projectId)), 'http://local');
   if (problemId) url.searchParams.set('problem_id', problemId);
+  if (runId) url.searchParams.set('run_id', runId);
   url.searchParams.set('_', String(Date.now()));
   return url.pathname + url.search;
 }
@@ -334,18 +343,21 @@ function refreshWorkbench() {
     writeWorkbench(workbenchUnboundHtml(pid));
     return;
   }
-  dispatch({ type: 'selection/patch', patch: { projectId: pid } });
+  if (pid !== currentProjectId()) {
+    dispatch({ type: 'selection/patch', patch: { projectId: pid, problemId: '', runId: '' } });
+  }
   // F2: 每次读取带加载代号; 旧请求最后返回时不得覆盖新画面。
   // 代号就是唯一状态的 `ui.loadToken` (身份切换/整体重置同样会推进它) ——
   // 不再另设一套 `wbRequestSeq` 序号。
   dispatch({ type: 'ui/loadStarted' });
   const token = getState().ui.loadToken;
   // 工作台状态也走统一客户端; 用 raw 是为了按状态码区分"加载失败"与"内容异常"
-  const statePath = researchStateUrl(pid, currentProblemId());
+  const binding = artifactQuery(activeArtifactBinding());
+  const statePath = researchStateUrl(pid, currentProblemId(), selectionOf().runId);
   pageApi().raw(statePath)
     .then((r: Response) => r.json().then((d: any) => ({status: r.status, body: d})))
     .then(({status, body}) => {
-      if (token !== getState().ui.loadToken) return;  // 已被更新的请求取代
+      if (token !== getState().ui.loadToken || binding !== artifactQuery(activeArtifactBinding())) return;
       if (status !== 200) {
         writeWorkbench(workbenchErrorHtml(status, body));
         return;
@@ -354,6 +366,7 @@ function refreshWorkbench() {
         // 服务端已解析出唯一问题: 写回上下文与表单, 保持一致
         dispatch({ type: 'selection/patch', patch: { problemId: body.problem_id } });
         if (byId<HTMLInputElement>('probid')) setVal('probid', body.problem_id);
+        void d.refreshAttachments();
       }
       // 服务端投影进唯一状态 (只读结论): 工作台不自己持有工作对象
       dispatch({ type: 'entities/workbench', data: body });
@@ -362,7 +375,7 @@ function refreshWorkbench() {
       void team().mount(pid, body && body.run_id);
     })
     .catch((e: any) => {
-      if (token !== getState().ui.loadToken) return;
+      if (token !== getState().ui.loadToken || binding !== artifactQuery(activeArtifactBinding())) return;
       setHtml('workbench', '<div class="empty">读取工作台失败: ' + overviewEsc(String(e)) + '</div>');
     });
 }
@@ -394,7 +407,8 @@ function selectProblem(encodedProblemId: any) {
   const pid = decodeURIComponent(encodedProblemId);
   const field = byId<HTMLInputElement>('probid')!;
   if (field) field.value = pid;
-  dispatch({ type: 'selection/patch', patch: { problemId: pid } });
+  dispatch({ type: 'selection/patch', patch: { problemId: pid, runId: '' } });
+  void d.refreshAttachments();
   refreshWorkbench();
 }
 
@@ -564,14 +578,22 @@ function renderMarkdown(el: any, text: any) {
   }
 }
 
+function activeArtifactBinding() {
+  return {projectId: currentProjectId(), problemId: currentProblemId(), runId: selectionOf().runId};
+}
+
+let fileListRequest = 0;
+let previewRequest = 0;
+let paperRequest = 0;
+
 function refreshArtifacts() {
-  // F3: 文件清单绑定当前 run/研究问题; 不再把全部 outputs/ 混在一起展示
-  const binding = {projectId: currentProjectId(),
-                   problemId: currentProblemId(),
-                   runId: selectionOf().runId};
+  const request = ++fileListRequest;
+  const binding = activeArtifactBinding();
   const qs = artifactQuery(binding);
+  const current = () => request === fileListRequest && qs === artifactQuery(activeArtifactBinding());
   pageApi().json(ENDPOINTS.artifacts + (qs ? '?' + qs + '&' : '?') + '_=' + Date.now())
     .then((data: any) => {
+    if (!current()) return;
     const el = byId('files')!;
     el.innerHTML = '';
     const files = data.files || [];
@@ -585,19 +607,35 @@ function refreshArtifacts() {
     files.forEach((f: any) => {
       const item = document.createElement('div');
       item.className = artifactRowClass(f);
-      item.innerHTML = artifactRowHtml(f) + artifactNote(f);
+      item.innerHTML = artifactRowHtml(f);
       item.onclick = () => loadArtifact(f.name);
       el.appendChild(item);
     });
-  }).catch(() => {});
+  }).catch((error) => {
+    if (current()) setText('files', '读取交付物清单失败：' + String(error));
+  });
 }
 
 function loadArtifact(name: any) {
+  const request = ++previewRequest;
+  const binding = artifactQuery(activeArtifactBinding());
+  const current = () => request === previewRequest && binding === artifactQuery(activeArtifactBinding());
   pageApi().json(ENDPOINTS.artifact(String(name))).then((data: any) => {
-    if (data.binary) { window.open(data.url, '_blank'); }
+    if (!current()) return;
+    if (data.binary) {
+      const link = document.createElement('a');
+      link.href = data.url;
+      link.textContent = '下载 ' + name;
+      link.download = String(name).split('/').pop() || '';
+      byId('preview-body')?.replaceChildren(link);
+      switchTab('preview');
+      link.click();
+    }
     else if (data.error) { addMsg('读取失败: ' + data.error, 'msg-error'); }
     else { renderMarkdown(byId('preview-body'), data.content || ''); switchTab('preview'); }
-  }).catch(() => {});
+  }).catch((error) => {
+    if (current()) addMsg('读取产物失败：' + String(error), 'msg-error');
+  });
 }
 
 /* ---------------- 论文与追溯 ----------------
@@ -610,11 +648,10 @@ function loadArtifact(name: any) {
 async function refreshPaperTrace() {
   const target = byId('paper');
   if (!target) return;
-  const identity = {projectId: currentProjectId(), runId: selectionOf().runId};
+  const request = ++paperRequest;
+  const identity = activeArtifactBinding();
   // 复用既有清单查询: 与研究问题/运行绑定, 不把别的问题的产物混进来
-  const qs = artifactQuery({projectId: identity.projectId,
-                            problemId: currentProblemId(),
-                            runId: identity.runId});
+  const qs = artifactQuery(identity);
   let files: ArtifactEntryView[] = [];
   let listReason = '';
   try {
@@ -625,6 +662,16 @@ async function refreshPaperTrace() {
     listReason = String(error);
   }
 
+  if (request !== paperRequest || qs !== artifactQuery(activeArtifactBinding())) return;
+  if (listReason && target.dataset.binding === qs && target.childElementCount) {
+    target.querySelector('[data-load-error]')?.remove();
+    const notice = document.createElement('div');
+    notice.dataset.loadError = '';
+    notice.className = 'wb-note warn';
+    notice.textContent = '读取交付物清单失败，以下为上次加载的内容：' + listReason;
+    target.prepend(notice);
+    return;
+  }
   const manifestEntry = pickManifestEntry(files);
   let manifest: DeliveryManifestView | null = null;
   let manifestReason = '';
@@ -667,14 +714,17 @@ async function refreshPaperTrace() {
                  renderFigureGallery(files, identity, '')];
   if (listReason) {
     parts.unshift('<div class="wb-note" style="color:var(--warn)">读取交付物清单失败: ' +
-      overviewEsc(listReason) + '（保留已加载内容）</div>');
+      overviewEsc(listReason) + '</div>');
   } else if (manifestReason) {
     parts.unshift('<div class="wb-note" style="color:var(--warn)">读取交付包 manifest 失败: ' +
-      overviewEsc(manifestReason) + '（保留已加载内容）</div>');
+      overviewEsc(manifestReason) + '</div>');
   } else if (files.length && !manifestEntry) {
     parts.unshift('<div class="wb-note">该运行没有交付包 manifest（可能是研究备忘录或纯综述交付）。</div>');
   }
-  target.innerHTML = parts.join('');
+  if (request === paperRequest && qs === artifactQuery(activeArtifactBinding())) {
+    target.innerHTML = parts.join('');
+    target.dataset.binding = qs;
+  }
 }
 
 function autoGrowReply() {
@@ -723,6 +773,7 @@ const sessions: SessionController = createSessionController({
   selectSourceSet,
   loadArtifact: (name) => loadArtifact(name),
   resetTeam: () => { resetTeamStore(); teamCache = null; },
+  prepareDraft: prepareUnifiedIntake,
 });
 
 /** 断线补偿返回的服务端状态 → 前端运行状态 (不是连接状态)。 */
@@ -750,7 +801,6 @@ const stream: SessionStream = createSessionStream({
     setStatus('连接中断，等待你的输入', 'running');
     setMode('waiting');
   },
-  onFinished: () => setStatus('已完成', 'done'),
   maxReconnectAttempts: 6,
 });
 
@@ -942,7 +992,7 @@ function bindStaticHandlers() {
   on('btn-del', 'click', () => sessions.deleteSession());
   on('btn-copy-projid', 'click', copyProjectId);
   on('sourceset', 'change', onSourceSetChange);
-  on('btn-refresh-sources', 'click', refreshSourceSets);
+  on('btn-refresh-sources', 'click', () => { void refreshSourceSets(); });
   d.bindUploads();
   library().bind();
   on('btn-send', 'click', () => d.onSend());
@@ -963,13 +1013,8 @@ function boot() {
   bindStaticHandlers();
   setMode('idle');
   refreshContexts();
-  refreshArtifacts();
-  void refreshPaperTrace();
   sessions.refreshHistorySelect();
-  // 顺序很关键: `newSession()` 会清空项目字段并重置团队视图, 因此"落实草稿身份 +
-  // 拉取资料/附件"必须在它**之后** —— 否则刚落实的草稿项目 id 会被清掉。
   sessions.newSession();
-  prepareUnifiedIntake();
   renderResearchBadge();
   // 团队视图: 页面打开即显示团队角色与**真实可用能力** (来自 /api/team/roles)。
   // 迁移期通过 window.AIRTeam 暴露入口, 让浏览器用例不必点击进入某个运行就能验证它。

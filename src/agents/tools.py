@@ -16,25 +16,30 @@ __all__ = [
 ]
 
 
+def _single_index_search(tool, query: str, limit: int) -> list[dict]:
+    search = getattr(tool, "func", tool)
+    rows = list(search(query, limit) or [])
+    if rows and all(row.get("error") for row in rows):
+        raise RuntimeError("；".join(str(row["error"]) for row in rows))
+    return rows
+
+
 def _arxiv(query: str, max_results: int = 10) -> list[dict]:
     from src.tools.search_tools import arxiv_search
 
-    fn = getattr(arxiv_search, "func", arxiv_search)
-    return list(fn(query, max_results) or [])
+    return _single_index_search(arxiv_search, query, max_results)
 
 
 def _openalex(query: str, max_results: int = 10) -> list[dict]:
     from src.tools.search_tools import openalex_search
 
-    fn = getattr(openalex_search, "func", openalex_search)
-    return list(fn(query, max_results) or [])
+    return _single_index_search(openalex_search, query, max_results)
 
 
 def _semantic_scholar(query: str, max_results: int = 10) -> list[dict]:
     from src.tools.search_tools import semantic_scholar_search
 
-    fn = getattr(semantic_scholar_search, "func", semantic_scholar_search)
-    return list(fn(query, max_results) or [])
+    return _single_index_search(semantic_scholar_search, query, max_results)
 
 
 def _search_all(query: str, max_results: int = 10) -> list[dict]:
@@ -45,13 +50,18 @@ def _search_all(query: str, max_results: int = 10) -> list[dict]:
 
 
 def _format_papers(papers: Any) -> str:
-    rows = list(papers or [])
+    rows = [paper for paper in (papers or []) if not paper.get("error") and paper.get("title")]
+    failures = [str(paper["error"]) for paper in (papers or []) if paper.get("error")]
     lines = [f"检索到 {len(rows)} 条:"]
+    lines.extend(f"检索通道失败: {error}" for error in failures)
     for index, paper in enumerate(rows[:25], 1):
         abstract = str(paper.get("abstract") or "")[:240]
         lines.append(
             f"{index}. {paper.get('title', '')} | {paper.get('year', '')} | "
             f"{paper.get('venue') or paper.get('source', '')} | 被引 {paper.get('citations', 0)}")
+        identifier = paper.get("doi") or paper.get("url") or paper.get("arxiv_id")
+        if identifier:
+            lines.append(f"   标识: {identifier}")
         if abstract:
             lines.append(f"   摘要: {abstract}")
     return "\n".join(lines)
@@ -76,21 +86,11 @@ def evidence_tools() -> list[ToolSpec]:
                   read_scope="tools:search", evidential=True, formatter=_format_papers),
         tool_spec("search_local_kb", _search_local_kb,
                   description="在已授权资料库内检索可定位片段 (返回来源 id/定位/片段)",
-                  read_scope="sources", evidential=True, formatter=_format_refs),
+                  read_scope="sources", evidential=True),
         tool_spec("read_source", _read_source,
                   description="按来源 id 回原文取上下文 (返回定位与片段)",
                   read_scope="fulltext", evidential=True),
-        tool_spec("scan_paths", _scan_paths,
-                  description="扫描本机路径以预览可导入的文献文件 (不导入、不复制)",
-                  read_scope="sources", formatter=str),
-        tool_spec("import_paths", _import_paths,
-                  description="把授权路径下的文献登记入资料库 (只读引用, 不复制原文件)",
-                  read_scope="sources"),
     ]
-
-
-def _topic_from(kwargs: dict) -> str:
-    return str(kwargs.get("topic", "") or "")
 
 
 def bind_library_tools(tools: list[ToolSpec], topics: list[str]) -> list[ToolSpec]:
@@ -104,18 +104,22 @@ def bind_library_tools(tools: list[ToolSpec], topics: list[str]) -> list[ToolSpe
         def call(*args, **kwargs):
             requested = str(kwargs.get("topic") or "")
             if requested and requested not in allowed:
-                return f"资料库 {requested!r} 未授权给当前任务"
+                raise PermissionError(f"资料库 {requested!r} 未授权给当前任务")
             selected = (requested,) if requested else allowed
             if not selected:
-                return "当前任务没有已授权资料库"
+                raise PermissionError("当前任务没有已授权资料库")
             outputs = []
+            failures = []
             for topic in selected:
                 try:
                     result = fn(*args, **{**kwargs, "topic": topic})
                 except Exception as error:
-                    result = f"读取失败: {type(error).__name__}: {error}"
+                    failures.append(f"资料库 {topic} 读取失败: {error}")
+                    continue
                 outputs.append(f"资料库 {topic}\n{result}" if len(allowed) > 1 else str(result))
-            return "\n\n".join(outputs)
+            if not outputs:
+                raise LookupError("；".join(failures))
+            return "\n\n".join([*outputs, *failures])
         return call
 
     return [replace(spec, fn=scoped(spec.fn),
@@ -130,8 +134,10 @@ def _search_local_kb(query: str, topic: str = "", limit: int = 8) -> str:
     service = KnowledgeService(topic, create_if_missing=False)
     try:
         if not service.usable:
-            return f"资料库 {topic!r} 不可用或为空: 没有可检索的已登记资料"
+            raise LookupError(f"资料库 {topic!r} 不可用或为空: 没有可检索的已登记资料")
         outcome = service.search(RetrievalRequest(query=query, max_results=limit))
+        if outcome.failures and not outcome.refs:
+            raise LookupError("检索未取得可定位来源：" + "；".join(map(str, outcome.failures)))
         result = _format_refs(outcome.refs)
         if outcome.failures:
             result += "\n部分检索通道失败: " + "; ".join(str(f) for f in outcome.failures)
@@ -164,54 +170,28 @@ def _read_source(source_id: str, topic: str = "", context_chars: int = 1200,
     service = KnowledgeService(topic, create_if_missing=False)
     try:
         if not service.usable:
-            return f"资料库 {topic!r} 不可用, 无法回原文"
+            raise LookupError(f"资料库 {topic!r} 不可用，无法回原文")
         ref = service.document_ref(source_id)
         if query:
             outcome = service.search(RetrievalRequest(query=query, max_results=20))
             ref = next((item for item in outcome.refs if item.source_id == source_id), ref)
         if ref is None:
-            return f"来源 {source_id} 未登记，无法读取"
+            raise LookupError(f"来源 {source_id} 未登记，无法读取")
         context_chars = max(200, min(int(context_chars), 12000))
         resolved = service.read(ref, context_chars=context_chars)
         locator = resolved.get("locator", "")
         text = str(resolved.get("text") or ref.excerpt or "")
+        if not text.strip():
+            raise LookupError(f"来源 {source_id} 缺少可读取的原文或摘要")
         from src.kb.text_quality import text_quality_issues
         quality = text_quality_issues(text)
         if quality:
-            return f"来源 {source_id} @ {locator}\n原文不可读，禁止作为支持引文：" + "；".join(quality)
+            raise ValueError(f"来源 {source_id} @ {locator} 原文不可读：" + "；".join(quality))
         limitation = str(resolved.get("failure") or "")
-        return f"来源 {source_id} @ {locator}\n{text[:context_chars]}\n核读限制: {limitation or '当前读取的是全文片段，仍须核对定理的全部条件'}"
+        return f"来源 {source_id} @ {locator}\n{text[:context_chars]}\n核读限制: {limitation or '当前仅展示原文片段，请核对结论的条件和适用范围'}"
     finally:
         if service.store is not None:
             service.store.close()
-
-
-def _scan_paths(paths: list[str], recursive: bool = True, label: str = "") -> str:
-    from src.kb import path_import as pi
-
-    report = pi.scan_paths(pi.ScanRequest(paths=list(paths or []), recursive=recursive,
-                                          label=label))
-    body = report.to_dict()
-    return (
-        f"扫描结果: 可用 {body['counts']['ok']} / 跳过 {body['counts']['skipped']} / "
-        f"拒绝 {body['counts']['denied']} / 截断 {body['truncated']}\n"
-        + "\n".join(f"- {f['path']} [{f['status']}] {f['reason']}"
-                    for f in body["files"][:40])
-        + "\n".join(f"- {f['path']} [denied] {f['reason']}" for f in body["denied"][:20])
-    )
-
-
-def _import_paths(paths: list[str], topic: str, label: str = "",
-                  recursive: bool = True, embed: bool = False) -> str:
-    from src.kb import path_import as pi
-
-    report = pi.import_paths(None, topic, pi.ScanRequest(
-        paths=list(paths or []), recursive=recursive, label=label), embed=embed)
-    counts = report.counts()
-    return (f"导入结果: 新增 {counts['imported']} / 合并 {counts['merged']} / "
-            f"幂等命中 {counts['duplicates']} / 跳过 {counts['skipped']} / "
-            f"拒绝 {counts['denied']} / 失败 {counts['failed']} / "
-            f"截断 {report.truncated}")
 
 
 def readonly_data_tools() -> list[ToolSpec]:

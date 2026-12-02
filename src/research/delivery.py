@@ -15,6 +15,7 @@ from src.research.acceptance import (
     theory_validity_gate,
 )
 from src.research.snapshot import snapshot_from_store
+from src.research.schemas import ResearchSnapshot
 
 __all__ = ["DeliveryAssessment", "MANUSCRIPT_MIN_CHARS", "assess_delivery",
            "apply_review_gate", "delivery_stop_reason"]
@@ -105,10 +106,11 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
                     latex_source: str = "",
                     checklist: dict[str, Any] | None = None,
                     research_questions: list[dict[str, Any]] | None = None,
-                    on_skip=None) -> DeliveryAssessment:
+                    on_skip=None, snapshot: ResearchSnapshot | None = None) -> DeliveryAssessment:
     """按三道门槛评估当前产出, 返回等级与理由 (不写任何状态)。"""
-    snapshot = snapshot_from_store(store, project_id=project_id, problem_id=problem_id,
-                                   run_id=run_id, on_skip=on_skip)
+    if snapshot is None:
+        snapshot = snapshot_from_store(store, project_id=project_id, problem_id=problem_id,
+                                       run_id=run_id, on_skip=on_skip)
     from src.research.snapshot import latest_manuscript_row
     from src.publication.schemas import Manuscript
     from src.publication.references import cited_reference_rows

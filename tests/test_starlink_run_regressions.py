@@ -1,5 +1,7 @@
 """Regressions reproduced from the 2026-10-11 Starlink maritime run."""
 
+import pytest
+
 from src.agents.protocol import AgentTask, ContextPack
 from src.research.schemas import ResearchSnapshot
 
@@ -58,9 +60,13 @@ def test_empty_library_tool_result_does_not_recommend_changing_authorization(tmp
     from src.agents.tools import _search_local_kb
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    result = _search_local_kb("海事卫星通信", topic="unregistered-library")
-    assert "没有可检索的已登记资料" in result
-    assert "autonomous" not in result
+    # 空库现在以工具错误上报 (ToolLoop 回灌给模型), 不再返回"看起来像结果"的字符串;
+    # 不变的要求是: 错误信息只陈述事实, 不能建议模型改授权策略。
+    with pytest.raises(LookupError) as caught:
+        _search_local_kb("海事卫星通信", topic="unregistered-library")
+    message = str(caught.value)
+    assert "没有可检索的已登记资料" in message
+    assert "autonomous" not in message
 
 
 def test_stale_history_is_not_reported_as_cited_without_a_reference():
