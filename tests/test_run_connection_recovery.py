@@ -44,7 +44,9 @@ def test_a_transient_model_connection_failure_retries_within_the_same_budget(mon
     budget=NetworkBudget(seconds=10,role='evidence')
     with task_network_budget(budget):
         assert model_call(invoke,timeout=2,phase='llm')=='recovered'
-    assert budget.model_attempts==2 and budget.state.evidence_model_attempts==2
+    # 两次 SDK 尝试, 但只算一次逻辑调用: 传输层重试不重复消耗证据层额度。
+    assert budget.model_attempts==2 and budget.logical_model_calls==1
+    assert budget.state.evidence_model_attempts==1
     assert not budget.deferred and len(attempts)==2
 
 

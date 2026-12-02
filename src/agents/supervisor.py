@@ -700,14 +700,19 @@ class SupervisorAgent:
                satisfied: Iterable[str] = (),
                objectives: dict[str, str] | None = None,
                pending_retries: Iterable[str] = (),
-               dispatched: Iterable[str] = ()) -> SupervisorDecision:
+               dispatched: Iterable[str] = (),
+               evidence_model_calls: int = 0) -> SupervisorDecision:
         """给出本轮的一种结构化判断。"""
         results = results or {}
         open_needs = list(open_needs)
         evidence_count = sum(r.agent == "evidence" for r in results.values())
-        evidence_calls = sum(int(r.payload.get("model_attempts", r.usage.llm_calls))
-                             for r in results.values() if r.agent == "evidence")
-        evidence_exhausted = evidence_count >= 8 or evidence_calls >= 150
+        # 逻辑调用数由 NetworkState 统一记账; 重试不重复消耗额度。
+        # 旧结果载荷只有 model_attempts, 作为兼容口径保留读取。
+        calls_used = evidence_model_calls or sum(
+            int(r.payload.get("model_calls", r.payload.get("model_attempts", r.usage.llm_calls)))
+            for r in results.values() if r.agent == "evidence")
+        from src.utils.network_budget import evidence_model_limit
+        evidence_exhausted = evidence_count >= 8 or calls_used >= evidence_model_limit()
         evidence_slots = max(0, 8 - evidence_count)
         from src.agents.citation_repair import metadata_repair
         # This lane has no LLM calls and a separate small run cap. It never

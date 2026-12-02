@@ -143,6 +143,7 @@ cp .env.example .env             # Windows: copy .env.example .env
 |------|------|--------|
 | `ARXIV_SEARCH_MAX_RESULTS` / `SEMANTIC_SCHOLAR_MAX_RESULTS` | 单次检索结果上限 | `50` / `50` |
 | `MAX_REVISIONS` | 审阅未通过后的修订上限（审阅次数上限 = 本值 + 1；默认修订 1 次 ⇒ 首审 + 1 次复审） | `1` |
+| `EVIDENCE_MODEL_LIMIT` | 证据层每次运行的模型调用上限，按**逻辑调用**计（同一次调用的传输层重试不重复消耗）；命中后证据任务停止语义判定，保留已取回资料并转入写作 | `150` |
 | `CROSSREF_EMAIL` | CrossRef 礼貌池联系邮箱 | 空 |
 | `PDF_DOWNLOAD_LIMIT` | PDF 下载篇数上限（调试可调低至 5~10 提速） | `30` |
 | `OPENALEX_API_KEY` | OpenAlex API Key（注册后额度更高，避免 429） | 空 |

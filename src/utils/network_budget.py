@@ -46,7 +46,19 @@ else:
     _watchdog_clock = time.monotonic
 
 
-EVIDENCE_MODEL_LIMIT = 150
+DEFAULT_EVIDENCE_MODEL_LIMIT = 150
+
+
+def evidence_model_limit() -> int:
+    """证据层每次运行的模型调用额度（逻辑调用；重试不重复消耗）。"""
+    try:
+        from src.config import EVIDENCE_MODEL_LIMIT as configured
+    except Exception:  # 配置不可用时退回默认, 不让配额口径依赖导入顺序
+        return DEFAULT_EVIDENCE_MODEL_LIMIT
+    try:
+        return max(0, int(configured))
+    except (TypeError, ValueError):
+        return DEFAULT_EVIDENCE_MODEL_LIMIT
 
 
 @dataclass
@@ -74,6 +86,7 @@ class NetworkBudget:
     unavailable_notified: bool = False
     role: str = ""
     model_attempts: int = 0
+    logical_model_calls: int = 0
     stop_reason: str = ""
     deferred_reason: str = ""
     poll_interrupted: bool = False
@@ -148,20 +161,26 @@ def phase_event(phase: str, **data: Any) -> None:
 
 
 def model_call(fn: Callable[[], Any], *, timeout: float, phase: str) -> Any:
-    """Count SDK attempts once across BudgetedLLM/MeteredLLM, including KB helpers."""
+    """Count one logical model call once (transport retries do not re-consume quota)."""
     budget = current_budget()
     if budget is None or _in_model_call.get():
         return network_call(fn, timeout=timeout, phase=phase)
     token = _in_model_call.set(True)
     try:
+        budget.check()
+        if budget.role == "evidence":
+            limit = evidence_model_limit()
+            if budget.state.evidence_model_attempts >= limit:
+                budget.deferred = True
+                budget.stop_reason = (
+                    f"证据层累计模型调用达到 {limit} 次上限；保留资料，转入写作与缺口报告"
+                )
+                raise ModelBudgetExceeded(budget.stop_reason)
+        budget.logical_model_calls += 1
+        if budget.role == "evidence":
+            budget.state.evidence_model_attempts += 1
         for attempt in range(3):
             budget.check()
-            if budget.role == "evidence":
-                if budget.state.evidence_model_attempts >= EVIDENCE_MODEL_LIMIT:
-                    budget.deferred = True
-                    budget.stop_reason = "证据层累计模型调用达到 150 次上限；保留资料，转入写作与缺口报告"
-                    raise ModelBudgetExceeded(budget.stop_reason)
-                budget.state.evidence_model_attempts += 1
             budget.model_attempts += 1
             try:
                 return network_call(fn, timeout=timeout, phase=phase)

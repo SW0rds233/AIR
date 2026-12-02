@@ -21,7 +21,7 @@ from src.agents.protocol import (
 )
 from src.agents.registry import describe_team
 from src.agents.citation_repair import metadata_repair
-from src.utils.network_budget import EVIDENCE_MODEL_LIMIT
+from src.utils.network_budget import evidence_model_limit
 from src.agents.task_budget import task_budget_for
 from src.agents.runtime import AgentRuntime, CancelToken, InProcessExecutor
 from src.agents.supervisor import (
@@ -625,13 +625,16 @@ class TeamRun:
             return False
 
         self._enqueue_unverified_formal_claims()
+        network_state = self._network_state()
         decision = self.supervisor.decide(
             brief=state.brief, plan=state.plan, results=state.results,
             pending=[t for t in state.plan.task_ids() if t not in state.results],
             running=[], open_needs=state.open_needs,
             remaining_budget=self.runtime.run_budget,
             clarifications_asked=state.clarifications, objectives=state.objectives,
-            pending_retries=state.pending_retries, dispatched=state.dispatched)
+            pending_retries=state.pending_retries, dispatched=state.dispatched,
+            evidence_model_calls=(network_state.evidence_model_attempts
+                                  if network_state is not None else 0))
         # Review is a workflow checkpoint, not a side effect of an empty need queue.
         # Leave the final five rounds for synthesis -> review -> bounded revision.
         resumable = any(result.pending_resume for result in state.results.values())
@@ -715,7 +718,7 @@ class TeamRun:
                 if (task.agent == "evidence" and task.task_id not in state.results
                         and not metadata_repair(task.hints)
                         and network is not None
-                        and network.evidence_model_attempts >= EVIDENCE_MODEL_LIMIT):
+                        and network.evidence_model_attempts >= evidence_model_limit()):
                     self.runtime.emit("evidence_task_skipped", {
                         "task_id": task.task_id, "reason": "证据层模型调用额度已用尽",
                     })
@@ -1004,7 +1007,8 @@ class TeamRun:
         if task.agent == "evidence" and network is not None:
             network.evidence_model_attempts = max(
                 network.evidence_model_attempts,
-                sum(int(r.payload.get("model_attempts", r.usage.llm_calls))
+                sum(int(r.payload.get("model_calls",
+                                      r.payload.get("model_attempts", r.usage.llm_calls)))
                     for r in results.values() if r.agent == "evidence"))
         try:
             self.task_store.create(task, plan_id=self.outcome.plan.plan_id

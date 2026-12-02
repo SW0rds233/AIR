@@ -220,6 +220,10 @@ SEMANTIC_SCHOLAR_MAX_RESULTS = int(os.getenv("SEMANTIC_SCHOLAR_MAX_RESULTS", "50
 # 真正的生效点是 `TeamRun(max_review_revisions=...)`; 审阅次数上限 = 本值 + 1。
 MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "1"))
 
+# 证据层每次运行允许发起的模型调用数, 按"逻辑调用"计(一次调用的传输层重试不重复消耗)。
+# 命中后证据任务停止语义判定, 保留已取回资料并转入写作与缺口报告。
+EVIDENCE_MODEL_LIMIT = int(os.getenv("EVIDENCE_MODEL_LIMIT", "150"))
+
 HTTP_CONNECT_TIMEOUT = int(os.getenv("HTTP_CONNECT_TIMEOUT", "10"))
 HTTP_READ_TIMEOUT = int(os.getenv("HTTP_READ_TIMEOUT", "30"))
 HTTP_WRITE_TIMEOUT = int(os.getenv("HTTP_WRITE_TIMEOUT", "30"))

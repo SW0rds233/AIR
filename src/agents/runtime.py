@@ -662,10 +662,10 @@ class AgentRuntime:
         `stage` 留空时按**主控**解析 —— 它是"这次运行有没有模型"的代表, 与
         `TeamRun.runtime.llm_available()` 的既有语义一致 (审计就是用它判断 G02)。
         """
-        from src.utils.network_budget import EVIDENCE_MODEL_LIMIT, current_budget
+        from src.utils.network_budget import current_budget, evidence_model_limit
         task_budget = current_budget()
         if (task_budget and task_budget.role == "evidence"
-                and task_budget.state.evidence_model_attempts >= EVIDENCE_MODEL_LIMIT):
+                and task_budget.state.evidence_model_attempts >= evidence_model_limit()):
             return False
         return self._resolve_llm(stage or "supervisor") is not None
 
@@ -889,6 +889,7 @@ class InProcessExecutor:
             result.agent = role
         if network is not None:
             result.payload["model_attempts"] = network.model_attempts
+            result.payload["model_calls"] = network.logical_model_calls
         if self.runtime.cancel.cancelled:
             result.outcome = TaskOutcome.cancelled
             result.failure_reason = self.runtime.cancel.reason or "用户停止"
