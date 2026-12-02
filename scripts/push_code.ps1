@@ -85,6 +85,22 @@ function Get-Subject {
     return @($r.Lines | Where-Object { $_ })[0]
 }
 
+function Get-ParentCount {
+    param([string]$Sha)
+    # 合并提交（父提交数 > 1）不能直接 cherry-pick，必须用 -m 1 指定主线（第一父提交）
+    $line = @((Invoke-Git @("rev-list", "--parents", "-n", "1", $Sha)).Lines | Where-Object { $_ })[0]
+    if (-not $line) { return 0 }
+    return (@($line -split "\s+" | Where-Object { $_ }).Count - 1)
+}
+
+function Invoke-CherryPick {
+    param([Parameter(Mandatory)][string]$Sha)
+    $pick = @("cherry-pick")
+    if ((Get-ParentCount -Sha $Sha) -gt 1) { $pick += @("-m", "1") }
+    $pick += $Sha
+    return Invoke-Git $pick
+}
+
 Push-Location (& git rev-parse --show-toplevel).Trim()
 try {
     $dirty = @((Invoke-Git @("status", "--porcelain")).Lines | Where-Object { $_ -and $_ -notmatch '^\?\? ' })
@@ -157,12 +173,12 @@ try {
             if ($r.Code -ne 0) { throw "checkout $remoteRef 失败：$($r.Lines -join ' ')" }
             try {
                 foreach ($sha in $code) {
-                    $c = Invoke-Git @("cherry-pick", $sha)
+                    $c = Invoke-CherryPick -Sha $sha
                     if ($c.Code -ne 0) { throw "重放代码提交 $sha 冲突：`n  $($c.Lines -join "`n  ")" }
                 }
                 $tip = @((Invoke-Git @("rev-parse", "HEAD")).Lines)[0]
                 foreach ($sha in $report) {
-                    $c = Invoke-Git @("cherry-pick", $sha)
+                    $c = Invoke-CherryPick -Sha $sha
                     if ($c.Code -ne 0) { throw "重放报告提交 $sha 冲突：`n  $($c.Lines -join "`n  ")" }
                 }
                 $b = Invoke-Git @("branch", "-f", $Branch, "HEAD")
