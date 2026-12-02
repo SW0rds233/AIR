@@ -69,6 +69,7 @@ import {
   workbenchErrorHtml,
   workbenchMissingHtml,
   workbenchNoProjectHtml,
+  workbenchPendingHtml,
   workbenchUnboundHtml,
 } from './views/research-overview';
 // 取数入口: 页面装配层也不再自己拼 URL / 判错 / 重试 —— 全部走 api/ 层。
@@ -360,6 +361,15 @@ function refreshWorkbench() {
       if (token !== getState().ui.loadToken || binding !== artifactQuery(activeArtifactBinding())) return;
       if (status !== 200) {
         writeWorkbench(workbenchErrorHtml(status, body));
+        return;
+      }
+      if (body && body.pending === true) {
+        // 运行刚建立、team_run 尚未落盘: 说明现状并自动刷一次, 不把它当错误。
+        writeWorkbench(workbenchPendingHtml(body));
+        const pendingToken = getState().ui.loadToken;
+        window.setTimeout(() => {
+          if (pendingToken === getState().ui.loadToken) refreshWorkbench();
+        }, 3000);
         return;
       }
       if (body.problem_id && body.problem_id !== currentProblemId()) {

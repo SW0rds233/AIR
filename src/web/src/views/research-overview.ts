@@ -52,11 +52,20 @@ export function workbenchNewSessionHtml(): string {
     '启动一次理论研究，或在高级选项里填写项目 ID 后点「加载工作台」。</div>';
 }
 
+/** 「运行已启动、检查点未落盘」空态 (服务端 pending 骨架)。 */
+export function workbenchPendingHtml(body: any): string {
+  const runId = (body && body.run_id) ? String(body.run_id) : '';
+  const note = (body && body.note) ? String(body.note) : '运行已启动，首个检查点尚未落盘';
+  return '<div class="empty">' + wbEsc(note) + '…' +
+    (runId ? '（' + wbEsc(runId) + '）' : '') +
+    ' 首个检查点写入后会自动刷新。</div>';
+}
+
 /**
  * 读取工作台失败时的说明 + 按状态给出的提示。
  *
- * 409 (该项目含多个研究问题) 给出可点的 `selectProblem` 按钮; 404 明确说明
- * "该项目下没有这个研究问题"; 其它状态如实回显服务端 detail, 不伪装成空数据。
+ * 409 (该项目含多个研究问题) 给出可点的 `selectProblem` 按钮; 其它状态如实回显
+ * 服务端 detail, 不伪装成空数据、也不替服务端猜原因。
  */
 export function workbenchErrorHtml(status: number, body: any): string {
   let hint = '';
@@ -67,7 +76,9 @@ export function workbenchErrorHtml(status: number, body: any): string {
         wbEsc(p.problem_id) + '</button>')
         .join(' ') + '</div>';
   } else if (status === 404) {
-    hint = '<div class="wb-note">该项目下没有这个研究问题。</div>';
+    // 服务端 detail 已说明具体原因 (问题不存在 / 没有这次运行的记录), 不再补一句
+    // 容易误判的固定文案 (曾把"检查点尚未落盘"说成"没有这个研究问题")。
+    hint = '';
   }
   return '<div class="empty">读取工作台失败 (' + status + '): ' +
     wbEsc((body && body.detail) ? (body.detail.message || JSON.stringify(body.detail))

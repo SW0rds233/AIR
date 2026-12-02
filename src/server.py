@@ -407,6 +407,17 @@ def _research_state(project_id: str, problem_id: str = "", run_id: str = "") -> 
             legacy = store.get("runtime", problem_id) or {}
             if runs or legacy.get("run_id") != target:
                 connection.close()
+                if run_id and not runs and not legacy:
+                    # 会话一建立就有 run_id, 但 team_run 记录要等首个检查点落盘
+                    # (research_graph.save_state)。这属于"尚未落盘", 不是"没有这次运行",
+                    # 用 200 骨架表达, 免得工作台在启动那十几秒闪一张错误卡。
+                    return {
+                        "pending": True,
+                        "project_id": project_id,
+                        "problem_id": problem_id,
+                        "run_id": run_id,
+                        "note": "运行已启动，首个检查点尚未落盘",
+                    }
                 raise HTTPException(404, "所选问题没有这次运行的状态记录")
         else:
             store = RunInspectionStore(connection, target)
@@ -882,6 +893,12 @@ def index():
     # 因此脚本只能来自同源; 禁止内联脚本与 object, 限制连接/图片/字体来源。
     return HTMLResponse(WEB_BUILT_INDEX.read_text(encoding="utf-8-sig"),
                         headers=_csp_headers())
+
+
+@app.get("/health")
+def health() -> dict:
+    """外部探活: 只表示进程在, 不读研究库、不触发任何动作。"""
+    return {"ok": True}
 
 
 @app.get("/assets/{name:path}")
