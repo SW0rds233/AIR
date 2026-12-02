@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "src" / "web"
 
 
+@pytest.mark.browser
 def test_built_frontend_loads_without_script_or_research_404(tmp_path, monkeypatch):
     if not shutil.which("node") or not (WEB / "node_modules" / "playwright").is_dir():
         pytest.skip("需要 Node.js 与 Playwright")
@@ -64,8 +65,9 @@ try {
     if (response.url().includes('/api/research/') && response.status() >= 400)
       failures.push(`${response.status()} ${response.url()}`);
   });
-  await page.goto(process.argv[1], {waitUntil: 'networkidle'});
+  await page.goto(process.argv[1], {waitUntil: 'domcontentloaded'});
   if (!(await page.title()).includes('AIR智能体研究系统')) throw new Error('页面标题错误');
+  await page.locator('#btn-send').waitFor({state: 'visible', timeout: 15000});
   await page.locator('#reply').fill('证明一个数学命题');
   if (!(await page.locator('#btn-send').isVisible())) throw new Error('启动按钮不可见');
   await page.waitForTimeout(300);

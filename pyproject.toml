@@ -39,3 +39,13 @@ where = ["."]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.pytest.ini_options]
+# 浏览器冒烟用例会拉起 uvicorn + 真实 Chromium，在本机（Windows）跑全量时
+# 曾以 0x80000003 中止整个 pytest 进程，导致其后的用例一条都不执行。
+# 因此默认不随全量运行，需要时显式指定：
+#   pytest -m browser tests/test_browser_web_flow.py
+markers = [
+    "browser: 需要 Node.js + Playwright + Chromium 的真实浏览器冒烟测试 (默认不跑)",
+]
+addopts = "-m 'not browser'"
