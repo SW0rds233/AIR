@@ -117,7 +117,7 @@ class RetrievalFlowTest(unittest.TestCase):
         items, _ = self.gather(topic="readback")
         text = _read_source(items[0].source_id, topic="readback")
         self.assertIn(PAPER["abstract"], text)
-        self.assertIn("未找到全文", text)
+        self.assertIn("未定位到匹配的全文", text)
 
     def test_hit_survives_commit_snapshot_and_markdown_latex_citations(self):
         items, _ = self.gather(topic="publication")
