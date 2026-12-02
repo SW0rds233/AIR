@@ -173,6 +173,11 @@ try {
             if ($r.Code -ne 0) { throw "checkout $remoteRef 失败：$($r.Lines -join ' ')" }
             try {
                 foreach ($sha in $code) {
+                    if ((Get-ParentCount -Sha $sha) -gt 1) {
+                        # 合并提交的改动已由其分支提交带入（那些提交也在 $code 里），再重放会变成空提交
+                        Write-Host ("  [跳过] 合并提交 {0} {1}（内容由分支提交带入）" -f $sha.Substring(0, 7), (Get-Subject -Sha $sha)) -ForegroundColor DarkGray
+                        continue
+                    }
                     $c = Invoke-CherryPick -Sha $sha
                     if ($c.Code -ne 0) { throw "重放代码提交 $sha 冲突：`n  $($c.Lines -join "`n  ")" }
                 }
