@@ -4,6 +4,7 @@ Missing fields are not invented; passage locators belong in the audit ledger.
 """
 import json
 import re
+from html import unescape
 from typing import Any
 from pydantic import BaseModel
 
@@ -185,6 +186,12 @@ def format_reference(source: dict[str, Any]) -> str:
             entry += '(' + str(source['updated_date']) + ')'
         if source.get('accessed_date'):
             entry += '[' + str(source['accessed_date']) + ']'
+    # Publisher display fields may contain XML entities and inline emphasis.
+    # Decode only complete entities; identifiers and resource URLs are appended below.
+    entry = re.sub(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);",
+                   lambda match: unescape(match.group()), entry)
+    entry = re.sub(r"</?(?:jats:)?(?:i|b|em|strong|italic|bold)\s*>", "", entry,
+                   flags=re.IGNORECASE)
     doi = normalize_doi(source.get("doi", ""))
     entry = entry.rstrip(". ,") + "."
     if online and source.get('url'):

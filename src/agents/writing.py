@@ -36,7 +36,7 @@ from src.agents.writer_plan import (
     refine_outline,
     revision_section,
 )
-from src.publication.references import citation_suffix, research_citation_eligible
+from src.publication.references import research_citation_eligible
 from src.publication.claims import anchored_science_findings
 from src.publication.writing_checkpoints import (DraftInterrupted, WritingCheckpointService,
                                                 drafting_signature, checkpoint_progress)
@@ -128,6 +128,8 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
 表格引导段写出读者应比较的项目或由该表可见的限制。引用公式时说明用到哪一条关系以及推论所依赖的假设。
 不要在每节重抄同一公式、来源摘要和资料缺口。缺口在局限集中说明，其他章节只写相关影响。
 变量名称、含义、单位与效应尺度须全文一致；绝对变化与对数变化不能共用同一符号。
+推导必要条件时逐项写清约束的事件、需求水平与分配规则；违反约束所排除的仅是同时满足这些条件的情形。
+总量、人均或每单位可分配量、实际分配量须分别定义。比较成本时先统一数量和计费周期，再用同一差额定义核对符号与边界例。
 区分纯定义、建模假设、假设下推论和经验发现，不把自选函数形式包装成事实上的必要条件。
 摘要和结论同样受核验约束；“已完成证明”“归约已完整证明”也属于证明性断言。
 
@@ -622,8 +624,8 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 "结果解释比较哪两种状态、哪些量保持不变、差别由何而来，以及反例会破坏哪一步。"
                 "若模型只给出中间量，点明到研究对象的实际结果还缺哪条关系。"
                 "涉及作用机制时交代活动、信息变化、行为响应、可观测结果及反事实；技术要求须由具体业务约束推导，未知参数保留为假设。"
-                "净变化必须使用一致基线并计入仍然保留的旧成本；检查一个数值边界例，避免将少计成本误写为低估收益。"
-                "区分总量与比率、私人收益与社会收益、事件发生与检测报告；考虑溢出，不能把未采用者默认当作不受影响。"
+                "本节只展开大纲分配的论点。已在前节定义的符号、整组方程、成本边界例和口径区分，"
+                "沿用原符号并按章名指向首次推导；后文只补本节新增的推论、证据或不同前提。"
                 "结论给出这个问题的有限答案与最能区分解释的一项观测，不复述各章或逐条再列公式。"
                 "避免把多个模型、假设和结论塞进一个长段；每块最多关联两条命题，便于独立核查与修订。"
                 "正文只陈述研究内容，不叙述修订动作、版本和审阅过程。"
@@ -1206,9 +1208,15 @@ def _section_overview(section: dict) -> dict:
 
     blocks = section["blocks"]
     tables = []
+    definition_tables = []
     for block in blocks:
         data = block.get("data")
-        if valid_table(data):
+        if not valid_table(data):
+            continue
+        if any(re.search(r"符号|变量|量纲|单位|口径|symbol|variable|unit", str(cell), re.I)
+               for cell in data["header"]):
+            definition_tables.append(data)
+        else:
             tables.append({"title": block.get("heading"), "columns": data["header"],
                            "row_labels": [clip(str(row[0]), 80) for row in data["rows"][:30]]})
     # Preserve definitions and actual table entries across section calls. Row
@@ -1217,8 +1225,9 @@ def _section_overview(section: dict) -> dict:
                    if block.get("role") in {"definition", "method"}]
     return {"heading": section["heading"], "tables": tables,
             "definitions": definitions,
-            "definition_tables": [block["data"] for block in blocks if valid_table(block.get("data"))],
-            "paragraphs": [clip(str(block.get("text") or ""), 180) for block in blocks],
+            "definition_tables": definition_tables,
+            "paragraphs": [clip(str(block.get("text") or ""), 180) for block in blocks
+                           if block.get("role") not in {"method", "definition"} and block.get("text")],
             "equations": [block["math"] for block in blocks if block.get("math")]}
 
 
@@ -1399,7 +1408,7 @@ def _references_section(packet: WritingPacket, citations: dict[str, int]) -> Sec
     """
     section = Section(heading="参考文献", role="references")
     from src.publication.references import format_reference
-    sources = {str(s.get("source_id") or s.get("id")): s for s in packet.sources}
+    sources = _source_documents(packet.sources)
     if citations:
         for source_id, index in sorted(citations.items(), key=lambda item: item[1]):
             source = sources.get(source_id, {})
@@ -1622,9 +1631,18 @@ def _keywords_of(packet: WritingPacket) -> list[str]:
     return [topic] if topic else []
 
 
+def _source_documents(sources):
+    documents = {}
+    for row in sources:
+        source_id = str(row.get("source_id") or row.get("id") or "")
+        if source_id and (source_id not in documents or row.get("id") == source_id):
+            documents[source_id] = row
+    return documents
+
+
 def _source_versions(sources):
-    return {str(row.get("source_id") or row["id"]): int(row.get("version") or 1)
-            for row in sources if row.get("source_id") or row.get("id")}
+    return {source_id: int(row.get("version") or 1)
+            for source_id, row in _source_documents(sources).items()}
 
 
 def _manuscript_from_payload(payload: dict[str, Any],
@@ -1978,7 +1996,7 @@ def render_markdown(manuscript: Manuscript, *,
     """把稿件渲染为 Markdown (保守: 不执行任何来源文本, 编号在渲染时分配)。"""
     from src.publication.schemas import assign_render_numbers
 
-    from src.publication.tables import render_table_mentions, markdown_table
+    from src.publication.tables import cited_markdown_parts, render_table_mentions
     manuscript = render_table_mentions(manuscript)
     numbers = assign_render_numbers(manuscript)
     lines: list[str] = [f"# {manuscript.title}", ""]
@@ -1990,9 +2008,7 @@ def render_markdown(manuscript: Manuscript, *,
         lines.append(f"{'#' * (max(1, min(3, section.level)) + 1)} {section.heading}")
         lines.append("")
         for block in section.blocks:
-            text = block.text
-            from src.publication.references import citation_numbers, citation_group
-            text = citation_suffix(text, citation_group(citation_numbers(block, numbers['citations'])))
+            text, table = cited_markdown_parts(block, numbers)
             if block.math:
                 from src.publication.math_content import math_parts
                 for is_math, content in math_parts(block.math):
@@ -2000,8 +2016,7 @@ def render_markdown(manuscript: Manuscript, *,
             if text:
                 lines.append(text)
                 lines.append("")
-            if block.role == BlockRole.table:
-                lines.extend(markdown_table(block, numbers['tables'].get(block.block_id, '')))
+            lines.extend(table)
             # Formula/table-only blocks need the same trace anchors as paragraphs.
             lines.append(f"<!-- block:{block.block_id} -->")
             lines.append("")

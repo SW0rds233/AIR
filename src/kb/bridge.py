@@ -60,7 +60,7 @@ def _credibility(value: str) -> Credibility:
 
 
 def ref_to_evidence(service: KnowledgeService, ref: SourceRef,
-                    claim: Claim | None = None) -> SourceEvidence:
+                    claim: Claim | None = None, *, read: dict | None = None) -> SourceEvidence:
     """把可定位的检索引用转成候选证据 (不改写支持关系)。"""
     resolved = service.resolve(ref) if service.available else {}
     from src.publication.references import BIBLIO_FIELDS
@@ -71,7 +71,8 @@ def ref_to_evidence(service: KnowledgeService, ref: SourceRef,
         source_kind = SourceKind.other
 
     # 回到原文取完整上下文: 摘要不能替代完整条件
-    read = service.read(ref) if service.available else {}
+    if read is None:
+        read = service.read(ref) if service.available else {}
     excerpt = read.get("text") or ""
     locator = read.get("locator") or ref.locator
 

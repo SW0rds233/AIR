@@ -38,6 +38,7 @@ class RetrievalFlowTest(unittest.TestCase):
         self.patchers = [
             patch("src.config.DATA_DIR", Path(self.directory.name)),
             patch("src.kb.bridge._download_fulltext_for", side_effect=lambda papers, **kw: list(papers)),
+            patch("src.kb.bridge._embedding_enabled", return_value=False),
             patch.object(KnowledgeService, "_vector_hits", return_value=[]),
             patch("src.kb.publication.verify_publication", side_effect=lambda paper: dict(paper)),
         ]
@@ -112,12 +113,106 @@ class RetrievalFlowTest(unittest.TestCase):
         self.assertEqual(items[0].authors, PAPER["authors"])
         self.assertEqual(items[0].url, PAPER["url"])
 
+    def test_read_page_survives_front_matter_retrieval_judgement_and_snapshot(self):
+        from types import SimpleNamespace
+        from src.agents.evidence import _observed_materials
+        from src.agents.writer_plan import rank_sources
+        from src.agents.writing import _section_material, build_packet_from_context
+        from src.agents.tools import bind_library_tools, evidence_tools
+        from src.kb.schema import Chunk, LitRecord
+        from src.kb.store import KBStore
+        from src.kb.service import SourceRef
+        from src.research.schemas import RetrievalCoverage
+        from src.research.argument import build_argument
+
+        topic, doc = "authorized-reports", "doc-whitepaper"
+        cover = "本白皮书版权属于编写单位。未经书面同意，请勿擅自转载。前言介绍报告的编写背景、编写人员和参加单位。"
+        excerpt = "山东智慧渔港使用卫星定位及通信系统，将渔船的位置与航速传输至指挥中心。"
+        kb = KBStore(topic)
+        kb.upsert_document(LitRecord(doc_id=doc, title="卫星互联网白皮书", has_fulltext=True,
+                                     publication_type="report", publication_status="published",
+                                     publication_verified_by="fixture", authors="测试研究组",
+                                     publisher="测试研究组", year="2025"))
+        kb.upsert_document(LitRecord(doc_id="metadata", title="只有书目"))
+        kb.add_chunks([Chunk(doc_id=doc, index=i, text=text, page=page,
+                             char_start=0, char_end=len(text))
+                       for i, (page, text) in enumerate([(1, cover), (51, excerpt)])])
+        kb.close()
+        task = AgentTask(agent="evidence", objective="核读智慧渔港", source_policy="user_kb",
+                         source_set_ids=[topic], project_id="p", problem_id="q", run_id="r")
+        claim = Claim(id="claim", statement="星网使远洋渔船连续联网。")
+        model = SimpleNamespace(invoke=lambda *_: AIMessage(content='{"relation":"background","reason":"地方案例"}'))
+        runtime = AgentRuntime(llm_factory=lambda _: model)
+        context = ContextPack(objects={"claim": [claim.model_dump(mode="json")]}, grant=runtime.issue_grant(task))
+        loop = ToolLoop(bind_library_tools(evidence_tools(), [topic]))
+        call = {"name": "read_source", "args": {"source_id": doc}}
+        front = loop._execute(call, grant=context.grant)
+        page_ref = SourceRef(source_id=doc, chunk_id=doc+"#1", topic=topic, title="卫星互联网白皮书")
+        with patch.object(KnowledgeService, "search", return_value=SimpleNamespace(refs=[page_ref])):
+            focused = loop._execute({"name": "read_source", "args": {"source_id": doc, "query": "智慧渔港"}},
+                                    grant=context.grant)
+        denied = loop._execute({"name": "read_source", "args": {"source_id": doc, "topic": "outside"}},
+                               grant=context.grant)
+        self.assertEqual(denied.status, "blocked")
+        missing = loop._execute({"name": "read_source", "args": {"source_id": "missing"}}, grant=context.grant)
+        self.assertEqual(missing.status, "tool_error")
+        metadata = loop._execute({"name": "read_source", "args": {"source_id": "metadata"}}, grant=context.grant)
+        self.assertEqual(metadata.status, "tool_error")
+        wrong_task = task.model_copy(update={"task_id": "different"})
+        self.assertFalse(_observed_materials([focused], wrong_task, context))
+        material = _observed_materials([front], task, context)
+        self.assertEqual(material[0]["excerpt"], cover)
+        agent = EvidenceAgent()
+        plan = {"queries": [], "keywords": [], "concepts": []}
+        with (patch.object(agent, "plan_retrieval", return_value=plan),
+              patch.object(agent, "_novelty_records", return_value=[]),
+              patch.object(agent, "tool_loop", return_value=("伪造笔记：已经证明连续联网", [denied, missing, metadata, focused, focused])),
+              patch.object(agent, "retrieve", return_value=(material, RetrievalCoverage(policy="user_kb"), []))):
+            result = agent._run(task, context, runtime, UsageRecord(), [])
+            unbound = agent._run(task, context.model_copy(update={"objects": {}}), runtime, UsageRecord(), [])
+        unbound_page = next(proposal for proposal in unbound.proposed_changes
+                            if proposal.kind == "evidence" and proposal.payload.get("page") == 51)
+        self.assertTrue(unbound_page.object_id.startswith("material-"))
+        self.assertEqual(unbound_page.payload["support"], "insufficient")
+        self.assertFalse(any(proposal.kind == "evidence_link" for proposal in unbound.proposed_changes))
+        store = ResearchStore("p", Path(self.directory.name) / "research.sqlite")
+        try:
+            outcome = ResearchCommitService(store).commit(task, result, current_versions={claim.id: 1})
+            self.assertTrue(outcome.committed)
+            snapshot = snapshot_from_store(store, project_id="p", problem_id="q", run_id="r")
+            by_page = {row.page: row for row in snapshot.evidence}
+            self.assertEqual(len(snapshot.evidence), 2)
+            self.assertEqual((by_page[1].id, by_page[1].excerpt), (doc, cover))
+            self.assertEqual((by_page[51].source_id, by_page[51].excerpt), (doc, excerpt))
+            self.assertNotEqual(by_page[1].id, by_page[51].id)
+            self.assertEqual(by_page[1].independence_key, by_page[51].independence_key)
+            self.assertEqual(len(snapshot.evidence_links), 2)
+            link = next(link for link in snapshot.evidence_links if link.locator == by_page[51].location)
+            self.assertEqual((link.source_ref.id, link.claim_ref.id), (doc, claim.id))
+            self.assertEqual(link.source_material_fingerprint, by_page[51].source_material_fingerprint)
+            self.assertEqual(link.relation, "background")
+            projected = build_argument(snapshot, claim)
+            passages = {row["locator"]: row for row in projected.evidence_refs}
+            self.assertEqual(passages[link.locator]["id"], by_page[51].id)
+            self.assertEqual(passages[link.locator]["excerpt"], excerpt)
+            paper_context = ContextPack(objects={"claim": [claim.model_dump(mode="json")],
+                                                 "evidence": object_rows(store, "evidence", run_id="r")})
+            packet = build_packet_from_context(task, paper_context)
+            ranked = rank_sources(packet.sources)
+            self.assertEqual(len(ranked), 1)
+            self.assertEqual(ranked[0]["excerpt"], cover)
+            self.assertEqual({a["locator"] for a in ranked[0]["_support_assessments"]}, set(passages))
+            self.assertIn(excerpt, _section_material(packet, "result", ranked))
+        finally:
+            store.close()
+
     def test_ingested_abstract_can_be_read_without_pretending_it_is_fulltext(self):
         from src.agents.tools import _read_source
         items, _ = self.gather(topic="readback")
         text = _read_source(items[0].source_id, topic="readback")
         self.assertIn(PAPER["abstract"], text)
         self.assertIn("未定位到匹配的全文", text)
+        self.assertIn("仅可核对已登记摘要", text)
 
     def test_hit_survives_commit_snapshot_and_markdown_latex_citations(self):
         items, _ = self.gather(topic="publication")

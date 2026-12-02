@@ -209,7 +209,6 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
     def _assess_registered(self, task, context, runtime, usage):
         """Judge existing excerpts against one version without another retrieval pass."""
         from src.kb.publication import relevance_score
-        from src.research.schemas import stable_id
         from src.research.evidence_targets import material_fingerprint, target_coverage
 
         targets = _support_targets(task, context)
@@ -252,16 +251,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             if (row.get("claim_id") != claim.id or row.get("claim_version") != claim.version
                     or row.get("reviewer") != "llm"):
                 continue
-            source_id = row["source_id"]
-            fingerprint = material_fingerprint(row)
-            assessment_id = stable_id("assessment", source_id, claim.id, claim.version, fingerprint,
-                                      row.get("support_scope"), row.get("supported_link") or row.get("supported_target"))
-            payload = {k: v for k, v in row.items() if not k.startswith("_") and k != "abstract"}
-            # The source identity remains resolvable even when one document is
-            # independently assessed for multiple claims or scientific versions.
-            payload.update(id=assessment_id, version=1, source_material_fingerprint=fingerprint)
-            changes.append(build_proposal("evidence", object_id=assessment_id,
-                payload=payload, rationale=row["support_reason"], input_versions={claim.id: claim.version}))
+            changes.append(_passage_proposal(row))
             assessed.append(row)
         changes.extend(self._evidence_links(task, assessed, context))
         summary = f"复核 {claim.id} v{claim.version} 的既有资料，候选 {len(pool)} 篇，完成原文判定 {len(assessed)} 篇"
@@ -343,6 +333,10 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         collected = self.retrieve(task, context, runtime, topic=topic, query=query,
                                   policy=policy, selected_queries=selected_queries,
                                   search_cache=search_cache, usage=usage)
+        readings = _observed_materials(observations, task, context)
+        if collected is None and readings:
+            from src.research.schemas import RetrievalCoverage
+            collected = [], RetrievalCoverage(policy=policy), []
         if collected is None:
             return self.blocked(
                 task,
@@ -359,6 +353,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             )
 
         evidence_items, coverage, unresolved = collected
+        evidence_items = _merge_read_materials(evidence_items, readings, context)
         from src.kb.text_quality import quarantine_source_text
         reader_needs = _unreadable_source_needs(evidence_items)
         evidence_items = [quarantine_source_text(row) for row in evidence_items]
@@ -383,7 +378,12 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
 
         evidence_items = self.assess_sources(task, context, runtime, usage, evidence_items)
         locatable = [e for e in evidence_items if e.get("locator")]
-        changes = [self._evidence_proposal(task, e, topic) for e in evidence_items]
+        changes = []
+        for row in evidence_items:
+            if not row.get("_read_passage") or row.get("_document_record"):
+                changes.append(self._evidence_proposal(task, row, topic))
+            if row.get("_read_passage"):
+                changes.append(_passage_proposal(row))
         # 证据归属: 证据必须绑定到**具体命题版本**, 否则同一批证据会被所有命题
         # 共享 —— "这条来源支持哪个结论、适用条件是什么"就无从回答。这里由检索角色
         # 提交 `evidence_link` 候选 (relation 来自它自己的判定, 不是猜)。
@@ -461,7 +461,8 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             "topic": topic,
             "query": query,
             "policy": policy,
-            "sources": evidence_items,
+            "sources": [{key: value for key, value in row.items() if key not in {"_read_passage", "_document_record"}}
+                        for row in evidence_items],
             "locatable": len(locatable),
             "coverage": _coverage_dict(coverage),
             "retrieval_plan": retrieval_plan,
@@ -583,11 +584,11 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         """在团队路径真正调用语义审查；无模型/无引文时不提升关系。
 
         每份来源只登记一个具体命题的判断，其他命题仍需独立审查。
-        首轮还没有命题时只建立研究背景关系，不把研究问题当成已证结论。
+        首轮没有登记命题时保留检索材料，等有具体命题版本后再判读支持关系。
         """
         from src.research.evidence import build_support_judge, grade_evidence
         from src.publication.references import citation_eligible
-        from src.research.schemas import Claim, SourceEvidence, SupportKindOfEvidence
+        from src.research.schemas import SourceEvidence, SupportKindOfEvidence
         from src.kb.text_quality import quarantine_source_text, source_text_issues
         from src.research.evidence_targets import material_fingerprint
         rows = [quarantine_source_text(row) for row in rows]
@@ -599,12 +600,12 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             return rows
         claims = _support_targets(task, context)
         target = str(task.hints.get("claim_id") or "")
-        if target:
-            if not claims:
+        if not claims:
+            if target:
                 runtime.emit('evidence_target_unavailable', {'task_id':task.task_id,
                     'claim_id':target,'reason':'目标不存在或仅是命名/定义；不把定义登记为被经验资料支持'})
-                return rows
-        targets = claims[:4] or [Claim(statement=context.request or task.objective)]
+            return rows
+        targets = claims[:4]
         try:
             judge = build_support_judge(runtime.llm(task, usage, stage=stage))
         except RuntimeError:
@@ -615,6 +616,9 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         # 全文优先，单任务最多审查 12 个来源、每个最多 4 个命题。
         ordered = sorted(rows, key=lambda row: (
             not citation_eligible(row), row.get("content_level") != "fulltext"))
+        # A deliberate read gets a slot before generic retrieved front matter.
+        # The per-task limits below still apply to all passages together.
+        ordered.sort(key=lambda row: not row.get("_read_passage", False))
         result = []
         assessed = 0
         calls = 0
@@ -639,11 +643,6 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                 # 解析失败回落的词面匹配没有引文，不能作为已审查证据。
                 if item.reviewer != "llm":
                     item.support = SupportKindOfEvidence.insufficient
-                if not claims:
-                    if item.support != SupportKindOfEvidence.insufficient:
-                        item.support = SupportKindOfEvidence.background
-                        item.support_reason = "与研究问题相关的背景资料；尚未判定对具体命题的支持"
-                    item.claim_id = ""
                 if item.content_level == "abstract":
                     item.notes = (item.notes + " 支持关系判定仅基于摘要，未核对全文").strip()
                 item.evidence_grade = grade_evidence([item])
@@ -657,7 +656,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                 continue
             assessed += 1
             result.append({**row, **_evidence_row(chosen),
-                           "claim_version": chosen_claim.version if claims else 0})
+                           "claim_version": chosen_claim.version})
         runtime.emit("evidence_assessed", {
             "task_id": task.task_id, "agent": self.role, "assessed": assessed,
             "usable": sum(row.get("relation") in {"supports", "partially_supports", "contradicts", "background"}
@@ -821,7 +820,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             # 否则 link.source_ref 指向外部 ID，而库里只有自动生成的 eviobj-*。
             object_id=str(item.get("source_id") or ""),
             payload={
-                **item,
+                **{key: value for key, value in item.items() if key not in {"_read_passage", "_document_record"}},
                 "topic": topic,
                 "subquestion": task.subquestion,
             },
@@ -1144,6 +1143,75 @@ def _theorem_search_queries(context: ContextPack) -> list[str]:
             if theorem:
                 queries.append(f'"{theorem}" original source theorem')
     return list(dict.fromkeys(queries))
+
+
+def _observed_materials(observations, task, context):
+    """Accept only actual passages returned by this task's authorized reader."""
+    from src.research.schemas import SourceEvidence
+
+    grant = context.grant
+    if (not grant or grant.task_id != task.task_id or grant.agent != task.agent
+            or not grant.allows_read("fulltext")):
+        return []
+    allowed = set(authorized_source_sets(task, context))
+    rows = []
+    for observation in observations:
+        if observation.name != "read_source" or observation.status != "ok" or not observation.evidential:
+            continue
+        request = observation.arguments
+        for item in observation.source_materials:
+            if (isinstance(item, SourceEvidence) and item.source_set_id in allowed
+                    and item.source_id == request.get("source_id")
+                    and (not request.get("topic") or request["topic"] == item.source_set_id)
+                    and item.content_level in {"fulltext", "abstract"} and item.location and item.excerpt
+                    and (item.page > 0 or item.chunk_id or (
+                        item.char_start >= 0 and item.char_end - item.char_start == len(item.excerpt)))):
+                rows.append(_evidence_row(item))
+    return rows
+
+
+def _merge_read_materials(retrieved, readings, context):
+    """Keep the document record resolvable alongside its independently read passages."""
+    from src.research.evidence_targets import material_fingerprint
+
+    if not readings:
+        return retrieved
+    documents = {row.get("source_id") for row in retrieved}
+    documents.update(row.get("id") for row in context.objects.get("evidence") or [])
+    by_material = {material_fingerprint(row): row for row in retrieved}
+    seen, result = set(), []
+    for row in readings:
+        fingerprint = material_fingerprint(row)
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        source = row["source_id"]
+        # A new document read exclusively through a tool also needs a canonical
+        # source ID for links and one bibliography entry.
+        canonical = fingerprint in by_material or source not in documents
+        documents.add(source)
+        result.append({**row, **by_material.get(fingerprint, {}), "_read_passage": True,
+                       "_document_record": canonical})
+    return result + [row for row in retrieved if material_fingerprint(row) not in seen]
+
+
+def _passage_proposal(row):
+    from src.research.evidence_targets import material_fingerprint
+    from src.research.schemas import stable_id
+
+    fingerprint = material_fingerprint(row)
+    claim = row.get("claim_id")
+    versions = {}
+    if claim and row.get("reviewer") in {"llm", "human"}:
+        versions[claim] = row["claim_version"]
+        identity = stable_id("assessment", row["source_id"], claim, versions[claim], fingerprint,
+                             row.get("support_scope"), row.get("supported_link") or row.get("supported_target"))
+    else:
+        identity = stable_id("material", row["source_id"], fingerprint)
+    payload = {key: value for key, value in row.items() if not key.startswith("_") and key != "abstract"}
+    payload.update(id=identity, version=1, source_material_fingerprint=fingerprint)
+    return build_proposal("evidence", object_id=identity, payload=payload,
+                          rationale=row.get("support_reason", ""), input_versions=versions)
 
 
 def _observed_searches(observations: list[Any], policy: str

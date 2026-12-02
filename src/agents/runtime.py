@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from src.agents.protocol import (
     CAPABILITY_TOOLS,
@@ -26,6 +26,9 @@ from src.agents.protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from src.research.schemas import SourceEvidence
 
 __all__ = [
     "Agent",
@@ -98,6 +101,13 @@ class _NullSink:
 
 
 @dataclass
+class SourceReading:
+    """Model-facing tool text and the exact KB passages that produced it."""
+    text: str
+    materials: list[SourceEvidence]
+
+
+@dataclass
 class ToolObservation:
     """一次工具调用及其结果。
 
@@ -114,6 +124,7 @@ class ToolObservation:
     evidential: bool = False
     #: 由工具声明的后续需求 (工具可以告诉角色"这里缺什么")。
     notes: list[str] = field(default_factory=list)
+    source_materials: list[SourceEvidence] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -438,7 +449,9 @@ class ToolLoop:
                                    error=str(e),
                                    elapsed_ms=int((time.monotonic() - started) * 1000))
         return ToolObservation(
-            name=name, arguments=args, status="ok", result=result,
+            name=name, arguments=args, status="ok",
+            result=result.text if isinstance(result, SourceReading) else result,
+            source_materials=result.materials if isinstance(result, SourceReading) else [],
             elapsed_ms=int((time.monotonic() - started) * 1000),
             evidential=spec.evidential)
 

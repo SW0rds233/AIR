@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.agents.runtime import ToolSpec, tool_spec
+from src.agents.runtime import SourceReading, ToolSpec, tool_spec
 
 __all__ = [
     "evidence_tools",
@@ -87,7 +87,7 @@ def evidence_tools() -> list[ToolSpec]:
         tool_spec("search_local_kb", _search_local_kb,
                   description="在已授权资料库内检索可定位片段 (返回来源 id/定位/片段)",
                   read_scope="sources", evidential=True),
-        tool_spec("read_source", _read_source,
+        tool_spec("read_source", _read_source_material,
                   description="按来源 id 回原文取上下文 (返回定位与片段)",
                   read_scope="fulltext", evidential=True),
     ]
@@ -110,16 +110,21 @@ def bind_library_tools(tools: list[ToolSpec], topics: list[str]) -> list[ToolSpe
                 raise PermissionError("当前任务没有已授权资料库")
             outputs = []
             failures = []
+            materials = []
             for topic in selected:
                 try:
                     result = fn(*args, **{**kwargs, "topic": topic})
                 except Exception as error:
                     failures.append(f"资料库 {topic} 读取失败: {error}")
                     continue
+                if isinstance(result, SourceReading):
+                    materials.extend(result.materials)
+                    result = result.text
                 outputs.append(f"资料库 {topic}\n{result}" if len(allowed) > 1 else str(result))
             if not outputs:
                 raise LookupError("；".join(failures))
-            return "\n\n".join([*outputs, *failures])
+            text = "\n\n".join([*outputs, *failures])
+            return SourceReading(text, materials) if materials else text
         return call
 
     return [replace(spec, fn=scoped(spec.fn),
@@ -165,6 +170,12 @@ def _format_refs(refs: Any) -> str:
 
 def _read_source(source_id: str, topic: str = "", context_chars: int = 1200,
                  query: str = "") -> str:
+    return _read_source_material(source_id, topic, context_chars, query).text
+
+
+def _read_source_material(source_id: str, topic: str = "", context_chars: int = 1200,
+                          query: str = "") -> SourceReading:
+    from src.kb.bridge import ref_to_evidence
     from src.kb.service import KnowledgeService, RetrievalRequest
 
     service = KnowledgeService(topic, create_if_missing=False)
@@ -180,7 +191,7 @@ def _read_source(source_id: str, topic: str = "", context_chars: int = 1200,
         context_chars = max(200, min(int(context_chars), 12000))
         resolved = service.read(ref, context_chars=context_chars)
         locator = resolved.get("locator", "")
-        text = str(resolved.get("text") or ref.excerpt or "")
+        text = str(resolved.get("text") or "")
         if not text.strip():
             raise LookupError(f"来源 {source_id} 缺少可读取的原文或摘要")
         from src.kb.text_quality import text_quality_issues
@@ -188,7 +199,11 @@ def _read_source(source_id: str, topic: str = "", context_chars: int = 1200,
         if quality:
             raise ValueError(f"来源 {source_id} @ {locator} 原文不可读：" + "；".join(quality))
         limitation = str(resolved.get("failure") or "")
-        return f"来源 {source_id} @ {locator}\n{text[:context_chars]}\n核读限制: {limitation or '当前仅展示原文片段，请核对结论的条件和适用范围'}"
+        display = f"来源 {source_id} @ {locator}\n{text[:context_chars]}\n核读限制: {limitation or '当前仅展示原文片段，请核对结论的条件和适用范围'}"
+        item = ref_to_evidence(service, ref, read=resolved)
+        if query:
+            item.retrieval_queries = [query]
+        return SourceReading(display, [item])
     finally:
         if service.store is not None:
             service.store.close()

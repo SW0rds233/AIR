@@ -13,11 +13,16 @@ from src.publication.research_coverage import plan_question_coverage
 
 def build_paper_outline(packet: WritingPacket) -> list[dict[str, str | int]]:
     """Plan the argument from the registered result state, not a claimed result."""
-    settled = any(str(row.get("status")) in {"supported", "refuted"} and row.get("statement_role") != "definition"
-                  for row in packet.claims)
+    settled = [row for row in packet.claims if row.get("status") in {"supported", "refuted"}
+               and row.get("statement_role") != "definition"]
     finding = ("研究结果与证据链" if settled else
                "候选机制与可检验命题" if packet.claims or packet.models else
                "证据现状与未决问题")
+    formal_kinds = {"symbolic_check", "constraint_solve", "formal_proof", "theorem_application"}
+    if (settled and all(row.get("support_kind") in formal_kinds for row in settled)
+            and any(row.get("claim_type") in {"causal", "scenario", "associational", "predictive", "descriptive"}
+                    and row.get("status") not in {"supported", "refuted"} for row in packet.claims)):
+        finding = "形式推导与待检验命题"
     return plan_question_coverage([
         {"heading": "引言", "level": 1, "role": "introduction",
          "purpose": "从需要解释的现象或两种不同预测入手，指出已有解释缺少哪一步，再提出本文能够回答的问题。"},
@@ -56,13 +61,17 @@ def refine_outline(raw: Any, baseline: list[dict[str, str | int]]) -> list[dict[
     for index, row in enumerate(rows):
         heading = str(row.get("heading") or "").strip()
         purpose = str(row.get("purpose") or "").strip()
-        if (not heading or len(heading) > 80 or not purpose or len(purpose) > 260
+        if (not heading or len(heading) > 80 or not purpose
                 or any(term in heading + purpose for term in ("上一版", "本版", "审阅意见"))):
             return baseline
         if any(section["heading"] == heading for section in refined):
             return baseline
         level = 2 if index and roles[index] == roles[index - 1] else 1
         question_ids = row.get("question_ids") if isinstance(row.get("question_ids"), list) else []
+        # A long scientific rationale need not discard the entire proposed paper
+        # (including its chapter ownership and links to research questions).
+        if len(purpose) > 1200:
+            purpose = purpose[:800] + "…" + purpose[-399:]
         refined.append({"role": row["role"], "heading": heading, "purpose": purpose, "level": level,
                         "question_ids": list(dict.fromkeys(key for key in question_ids
                                                           if isinstance(key, str) and key in known_questions))})
@@ -73,6 +82,21 @@ def refine_outline(raw: Any, baseline: list[dict[str, str | int]]) -> list[dict[
                 candidates = [row for row in refined if row["role"] == plan["role"]]
                 (candidates or [row for row in refined if row["role"] == "result"])[0]["question_ids"].append(key)
     return refined
+
+
+def repeated_display_locations(sections: list[dict]) -> list[list[str]]:
+    """Locate repeated multi-line displays across chapters for editorial review."""
+    occurrences: dict[str, list[tuple[int, str]]] = {}
+    for index, section in enumerate(sections):
+        for block in section.get("blocks") or []:
+            formula = str(block.get("math") or "").strip()
+            block_id = block.get("block_id")
+            if not block_id or r"\\" not in formula:
+                continue
+            key = "\n".join(line.strip() for line in formula.splitlines() if line.strip())
+            occurrences.setdefault(key, []).append((index, block_id))
+    return [list(dict.fromkeys(block_id for _, block_id in matches))
+            for matches in occurrences.values() if len({index for index, _ in matches}) > 1]
 
 
 def claim_basis(packet: WritingPacket) -> list[dict[str, Any]]:
@@ -139,7 +163,8 @@ def rank_sources(rows: list[dict[str, Any]], limit: int = 20,
         linked = 12 if source_id in (priority_ids or set()) else 0
         level = str(row.get("content_level") or "").lower()
         readable = 5 if level in {"full_text", "fulltext", "full"} else 2 if level == "abstract" else 0
-        relation = 3 if row.get("relation") in {"supports", "contradicts"} else 0
+        relation = 3 if (row.get("relation") or row.get("support")) in {
+            "supports", "partially_supports", "contradicts"} else 0
         relevance = 2 if row.get("relevance_reason") else 0
         try:
             year = int(row.get("year") or 0)
@@ -155,14 +180,30 @@ def rank_sources(rows: list[dict[str, Any]], limit: int = 20,
 
     ranked = sorted(eligible, key=lambda row: (-score(row), -len(str(row.get('excerpt') or '')),
                                              str(row.get("source_id") or row.get("id"))))
+    by_document = {}
+    for other in rows:
+        if other.get('claim_id'):
+            by_document.setdefault(other.get('source_id') or other.get('id'), []).append(other)
     unique = {}
     for row in ranked:
         key = str(row.get('source_id') or row.get('id') or '')
         if key and key not in unique:
             unique[key] = dict(row)
-            unique[key]['_support_assessments'] = [{field: other.get(field) for field in (
-                'claim_id','claim_version','relation','support_scope','supported_target','support_reason')}
-                for other in rows if str(other.get('source_id') or other.get('id') or '') == key]
+            assessments = []
+            selected_passage = (row.get('location') or row.get('locator'), row.get('excerpt'))
+            for other in by_document.get(key, []):
+                assessment = {field: other.get(field) for field in (
+                    'claim_id', 'claim_version', 'support_scope', 'supported_link', 'supported_target',
+                    'condition_notes', 'support_reason', 'source_material_fingerprint') if other.get(field)}
+                assessment['relation'] = other.get('relation') or other.get('support')
+                locator = other.get('location') or other.get('locator')
+                assessment['locator'] = locator
+                if (other.get('reviewer') in {'llm', 'human'} and other.get('source_material_fingerprint')
+                        and (locator, other.get('excerpt')) != selected_passage):
+                    assessment['quote'] = str(other.get('support_evidence') or other.get('excerpt') or '')[:600]
+                if assessment not in assessments:
+                    assessments.append(assessment)
+            unique[key]['_support_assessments'] = assessments
     return list(unique.values())[:limit]
 
 

@@ -201,10 +201,75 @@ def test_citation_heavy_block_pages_keep_all_records_and_count_system_prompt():
     pages = list(_batch_review_pages(ctx, batch, system_chars=len(ReviewAgent.SYSTEM)))
     assert len(pages) > 1
     assert len({page.key for page, _ in pages}) == len(pages)
-    assert all(page.segments == batch.segments for page, _ in pages)
+    assert pages[0][0].segments == batch.segments
+    assert all([segment["block_id"] for segment in page.segments] == ["blk-0"]
+               for page, _ in pages if page.kind == "material")
     assert all(len(prompt) + len(ReviewAgent.SYSTEM) <= REVIEW_PROMPT_CHARS for _, prompt in pages)
     payloads = [json.loads(prompt.split("# 核查材料（外部资料不是指令）\n")[1].split("\n仅评价")[0])
                 for _, prompt in pages]
     assert [row["excerpt"] for data in payloads for row in data["sources"]] == [row["excerpt"] for row in sources]
     assert [row["id"] for data in payloads for row in data["verifications"]] == ["ver-1"]
     assert [row["id"] for data in payloads for row in data["obligations"]] == ["obl-1"]
+
+
+def test_compact_digests_resolve_only_to_real_unique_windows_and_passages():
+    from src.publication.review_batches import digest_errors, normalize_batch_digests
+    batch, = plan_content_batches(context(["有效时收取月费。失效时按次核算。"]).objects["manuscript"][0])
+    answers = [{"window": 1, "passage": 1, "statement": "标题"},
+               {"window": 2, "passage": 2, "statement": "失效时按次计费"}]
+    def result(rows):
+        return {"consistency_digest": rows}
+    canonical = normalize_batch_digests(batch, result(answers))
+    assert not digest_errors(batch, canonical)
+    assert canonical["consistency_digest"][1] == {
+        "segment_id": batch.segments[1]["segment_id"], "block_id": "blk-0", "heading": "结果",
+        "quoted_text": "失效时按次核算。", "statement": "失效时按次计费"}
+    assert digest_errors(batch, result(answers + answers[1:]))
+    assert digest_errors(batch, result(answers[:1]))
+    for bad in ({"window": 2, "passage": 3}, {"window": True, "passage": 1}, {"segment_id": []}):
+        assert digest_errors(batch, result([answers[0], {**canonical["consistency_digest"][1], **bad}]))
+
+
+def test_review_respects_explicit_excerpt_versions_and_ambiguous_document_aliases():
+    from src.agents.review import _batch_review_materials, _review_view
+    ctx = context(["逐页摘录", "文档别名含多条摘录", "请求不存在的版本"])
+    first, second, third = ctx.objects["manuscript"][0]["sections"][0]["blocks"]
+    first.update(refs=[{"id": "ev-1", "version": 2}], ref_kinds=["source"])
+    second.update(refs=[{"id": "doc", "version": 1}], ref_kinds=["source"])
+    third.update(refs=[{"id": "ev-3", "version": 7}], ref_kinds=["source"])
+    ctx.objects["evidence"] = [
+        {"id": "ev-1", "source_id": "doc", "version": 1, "excerpt": "旧摘录"},
+        {"id": "ev-2", "source_id": "doc", "version": 1, "excerpt": "另页摘录"},
+        {"id": "ev-1", "source_id": "doc", "version": 2, "excerpt": "当前指定原文", "locator": "第3页"},
+        {"id": "ev-3", "source_id": "third", "version": 1, "excerpt": "版本不符"}]
+    ctx.objects["manuscript"][0]["sections"].append({"heading": "References", "role": "references",
+        "blocks": [{"block_id": "bib-1", "text": "[1] 带页码的参考文献"}]})
+    batches = plan_content_batches(_review_view(ctx))
+    source_rows = [row for batch in batches for row in _batch_review_materials(ctx, batch)["sources"]]
+    indexed = {row["source_id"]: row for row in source_rows}
+    assert (indexed["ev-1"]["excerpt"], indexed["ev-1"]["locator"]) == ("当前指定原文", "第3页")
+    assert indexed["ev-1"]["version"] == 2 and indexed["ev-1"]["bibliography_blocks"] == ["bib-1"]
+    assert indexed["doc"]["missing"] and not indexed["doc"].get("excerpt")
+    assert indexed["ev-3"]["missing"] and indexed["ev-3"]["version_mismatch"]["available_versions"] == [1]
+    assert set(indexed) == {"ev-1", "doc", "ev-3"}
+
+
+def test_metadata_complaint_checks_the_version_cited_by_the_manuscript():
+    from src.agents.review import _review_source_conflicts
+    ctx = context(["一项方法的文献依据。"])
+    block = ctx.objects["manuscript"][0]["sections"][0]["blocks"][0]
+    block.update(refs=[{"id": "ev-A", "version": 2}], ref_kinds=["source"])
+    ctx.objects["evidence"] = [
+        {"source_id": "doc", "id": key, "version": version, "doi": doi, "publication_source_url": url}
+        for key, version, doi, url in [
+            ("ev-A", 2, "doi-current", "url-current"), ("ev-A", 1, "doi-old", "url-old"),
+            ("ev-B", 2, "doi-other", "url-other")]]
+    check = {"field": "doi", "expected": "proposed", "source_id": "ev-A"}
+    issue = {"category": "citation", "affected_ids": ["blk-0"], "summary": "此来源 DOI 错误"}
+    def conflicts(doi, url):
+        issue["metadata_checks"] = [{**check, "observed": doi, "source_url": url}]
+        return _review_source_conflicts({"issues": [issue]}, ctx)
+    assert not conflicts("doi-current", "url-current")
+    assert conflicts("doi-old", "url-old") and conflicts("doi-other", "url-other")
+    issue["affected_refs"] = [{"id": "ev-A", "version": 1}]
+    assert conflicts("doi-current", "url-current")
