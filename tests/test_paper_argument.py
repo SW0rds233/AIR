@@ -1,7 +1,43 @@
 import json
 
-from src.agents.writer_plan import build_paper_outline, refine_outline
+from src.agents.writer_plan import build_paper_outline, refine_outline, repeated_display_locations
 from src.publication.schemas import WritingPacket
+
+
+def test_outline_distinguishes_a_formal_result_from_open_empirical_claims():
+    claims = [{"status": "supported", "support_kind": "constraint_solve", "claim_type": "descriptive"},
+              {"status": "proposed", "support_kind": "none", "claim_type": "causal"}]
+    def results_heading():
+        return next(row["heading"] for row in build_paper_outline(WritingPacket(claims=claims))
+                    if row["role"] == "result")
+
+    assert results_heading() == "形式推导与待检验命题"
+    claims[1].update(status="supported", support_kind="statistical_estimate")
+    assert results_heading() == "研究结果与证据链"
+
+
+def test_long_chapter_purpose_keeps_the_planned_chapters_and_question_ids():
+    baseline = build_paper_outline(WritingPacket())
+    baseline[2]["question_ids"] = ["sq-method"]
+    research_design = "交代研究对象、指标单位与条件。" * 24
+    rows = [{"role": role, "heading": heading, "purpose": purpose, "question_ids": ids}
+            for role, heading, purpose, ids in (
+                ("introduction", "两种预测", "提出问题", []),
+                ("method", "分析框架与识别边界", research_design, ["sq-method"]),
+                ("result", "证据可支持的条件", "推导有限结论", []),
+                ("conclusion", "可区分的预测", "说明边界", []))]
+    result = refine_outline({"sections": rows}, baseline)
+    assert [item["heading"] for item in result] == [item["heading"] for item in rows]
+    assert result[1]["purpose"] == research_design and result[1]["question_ids"] == ["sq-method"]
+
+
+def test_repeated_display_review_points_to_distinct_chapters_without_merging_different_formulas():
+    formula = r"\begin{aligned}x &= y \\ y &= z\end{aligned}"
+    groups = repeated_display_locations([
+        {"blocks": [{"block_id": "a", "math": formula}, {"block_id": "same-section", "math": "x=y"}]},
+        {"blocks": [{"block_id": "b", "math": formula}, {"block_id": "different", "math": formula.replace("z", "-z")},
+                    {"block_id": "short", "math": "x=y"}]}])
+    assert groups == [["a", "b"]]
 
 
 def test_a_short_argument_can_integrate_related_work_and_discussion():

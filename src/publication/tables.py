@@ -86,11 +86,26 @@ def render_table_mentions(manuscript: Manuscript) -> Manuscript:
     return rendered
 
 
-def markdown_table(block, number):
+def markdown_table(block, number, *, citation=""):
     data = block.data
     if not valid_table(data):
         return []
     def line(cells):
         return '| ' + ' | '.join(str(cell).replace('|', r'\|').replace('\n', '<br>') for cell in cells) + ' |'
-    return [f'**表 {number} {table_title(block.heading) or "数据表"}**', '',
+    return [f'**表 {number} {table_title(block.heading) or "数据表"}{citation}**', '',
             line(data['header']), line(['---']*len(data['header'])), *[line(row) for row in data['rows']], '']
+
+
+def cited_markdown_parts(block, numbers):
+    """Use the same citation placement in the reader's manuscript and the reviewer's copy."""
+    from src.publication.references import citation_group, citation_numbers, citation_suffix
+
+    mark = citation_group(citation_numbers(block, numbers["citations"]))
+    text = block.text or ""
+    table = []
+    if block.role == BlockRole.table:
+        table = markdown_table(block, numbers["tables"].get(block.block_id, ""),
+                               citation=mark if not text.strip() else "")
+        if table and not text.strip():
+            return "", table
+    return citation_suffix(text, mark), table

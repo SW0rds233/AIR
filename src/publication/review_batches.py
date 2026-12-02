@@ -10,9 +10,11 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import combinations
 import json
+import re
 
-REVIEW_BATCH_VERSION = "grounded-review-batches/v4"
+REVIEW_BATCH_VERSION = "grounded-review-batches/v5"
 REVIEW_PROMPT_CHARS = 28000
+MAX_DIGEST_WINDOWS = 9
 FRONT_MATTER_BLOCKS = {"title": "blk-manuscript-title", "abstract": "blk-manuscript-abstract"}
 
 
@@ -65,7 +67,7 @@ def plan_content_batches(manuscript: dict, *, max_chars: int = 6000) -> list[Rev
                 continue
             for start in range(0, len(text), max_chars):
                 part = text[start:start + max_chars]
-                if current and length + len(part) > max_chars:
+                if current and (length + len(part) > max_chars or len(current) >= MAX_DIGEST_WINDOWS):
                     batches.append(ReviewBatch("content", segments=current))
                     current, length = [], 0
                 current.append({"segment_id": f"{block_id}:{start}:{start + len(part)}",
@@ -81,7 +83,7 @@ def plan_content_batches(manuscript: dict, *, max_chars: int = 6000) -> list[Rev
 def _pack(rows: list[dict], max_chars: int):
     groups, current, length = [], [], 0
     for row in rows:
-        size = len(_json(row))
+        size = len(_json(row)) + 1  # Include the comma separating rows in the serialized array.
         if current and length + size > max_chars:
             groups.append(current)
             current, length = [], 0
@@ -92,7 +94,7 @@ def _pack(rows: list[dict], max_chars: int):
     return groups
 
 
-def followup_batches(history: list[dict], digests: list[dict]) -> list[ReviewBatch]:
+def followup_batches(history: list[dict], digests: list[dict], *, max_global_chars=15000) -> list[ReviewBatch]:
     batches = []
     for rows in _pack(history, 6000):
         targets = {ref.get("id") for row in rows for ref in row.get("affected_refs") or []
@@ -100,7 +102,9 @@ def followup_batches(history: list[dict], digests: list[dict]) -> list[ReviewBat
         relevant = [row for row in digests if row.get("block_id") in targets]
         # Unanchored historical issues need the manuscript-wide map, not omission.
         batches.append(ReviewBatch("history", history=rows, digests=relevant or digests))
-    groups = _pack(digests, 4500)
+    # Two groups plus the system instructions, coverage map and figure/citation
+    # metadata fit the usual prompt. Every pair is still reviewed.
+    groups = _pack(digests, max(1, max_global_chars // 2))
     if len(groups) <= 2:
         batches.append(ReviewBatch("global", digests=digests))
     else:
@@ -110,10 +114,43 @@ def followup_batches(history: list[dict], digests: list[dict]) -> list[ReviewBat
     return batches
 
 
+def passage_anchors(text: str) -> list[str]:
+    """Literal spans for compact, one-based sentence references in a review response."""
+    sentences = re.split(r"(?<=[。！？；])|(?<=[.!?;])\s+|\n+", text)
+    return [part.strip()[start:start + 160] for part in sentences if part.strip()
+            for start in range(0, len(part.strip()), 160)]
+
+
+def normalize_batch_digests(batch: ReviewBatch, payload: dict) -> dict:
+    """Resolve the reviewer's selected window and passage against the exact input."""
+    rows = payload.get("consistency_digest")
+    if batch.kind != "content" or not isinstance(rows, list):
+        return payload
+    normalized = []
+    by_segment = {segment["segment_id"]: segment for segment in batch.segments}
+    for row in rows:
+        if isinstance(row, dict) and "window" in row:
+            window, passage = row.get("window"), row.get("passage")
+            statement = row.get("statement")
+            row = {"window": window, "passage": passage, "statement": statement}
+            if type(window) is int and 1 <= window <= len(batch.segments):
+                segment = batch.segments[window - 1]
+                choices = passage_anchors(segment["text"])
+                if type(passage) is int and 1 <= passage <= len(choices):
+                    row = {"segment_id": segment["segment_id"], "block_id": segment["block_id"],
+                           "quoted_text": choices[passage - 1], "statement": statement}
+        if isinstance(row, dict) and isinstance(row.get("segment_id"), str):
+            segment = by_segment.get(row["segment_id"])
+            if segment:
+                row = {**row, "heading": segment.get("heading", "")}
+        normalized.append(row)
+    return {**payload, "consistency_digest": normalized}
+
+
 def digest_errors(batch: ReviewBatch, payload: dict) -> list[str]:
     if batch.kind != "content":
         return []
-    rows = payload.get("consistency_digest")
+    rows = normalize_batch_digests(batch, payload).get("consistency_digest")
     if not isinstance(rows, list):
         return ["正文批次缺少供跨章节复核的 consistency_digest"]
     expected = {row["segment_id"]: row for row in batch.segments}
@@ -123,12 +160,15 @@ def digest_errors(batch: ReviewBatch, payload: dict) -> list[str]:
         if not isinstance(row, dict):
             errors.append("一致性摘要不是结构化对象")
             continue
-        segment = expected.get(row.get("segment_id"))
+        key = row.get("segment_id")
+        segment = expected.get(key) if isinstance(key, str) else None
         if (not segment or row.get("block_id") != segment["block_id"]
                 or not normalize(row.get("quoted_text"))
                 or normalize(row["quoted_text"]) not in normalize(segment["text"])
-                or not str(row.get("statement") or "").strip()):
+                or not isinstance(row.get("statement"), str) or not row["statement"].strip()):
             errors.append("一致性摘要未锚定本批正文窗口")
+        elif key in seen:
+            errors.append("一致性摘要重复覆盖同一正文窗口")
         else:
             seen.add(row["segment_id"])
     if set(expected) - seen:
@@ -159,21 +199,22 @@ class ReviewCheckpointService:
     def _id(self, signature, batch):
         return "rvbatch-" + _hash([self.problem_id, self.run_id, signature, batch.key])[:32]
 
-    def load(self, signature: str, batch: ReviewBatch) -> dict | None:
+    def load(self, signature: str, batch: ReviewBatch, *, draft=False) -> dict | None:
         if self.store is None:
             return None
         row = self.store.get("review_checkpoint", self._id(signature, batch))
         if (row and row.get("signature") == signature and row.get("batch_id") == batch.key
-                and row.get("schema") == REVIEW_BATCH_VERSION):
+                and row.get("schema") == REVIEW_BATCH_VERSION
+                and bool(row.get("draft")) == draft):
             return row.get("response")
         return None
 
-    def save(self, signature: str, batch: ReviewBatch, response: dict):
+    def save(self, signature: str, batch: ReviewBatch, response: dict, *, draft=False):
         if self.store is not None:
             self.store.put("review_checkpoint", self._id(signature, batch), {
                 "schema": REVIEW_BATCH_VERSION, "signature": signature, "batch_id": batch.key,
                 "problem_id": self.problem_id, "run_id": self.run_id,
-                "scope": batch.scope, "response": response})
+                "scope": batch.scope, "response": response, "draft": draft})
 
 
 def aggregate_responses(responses: list[dict]) -> dict:

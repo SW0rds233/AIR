@@ -218,21 +218,44 @@ def build_argument(snapshot: ResearchSnapshot, claim: Claim) -> Argument:
     # 证据引用: 只列属于本命题的证据 (逐命题归属)
     links = [lk for lk in snapshot.evidence_links if lk.claim_ref.id == claim.id
              and lk.claim_ref.version == claim.version]
-    linked_ids = {lk.source_ref.id for lk in links}
+    from src.research.evidence_targets import material_fingerprint
+    by_id = {item.id: item for item in snapshot.evidence}
+    by_material = {}
+    bound = {}
     for item in snapshot.evidence:
-        if item.claim_id != claim.id and item.id not in linked_ids:
-            continue
-        relation = item.support
-        scope, target, conditions = item.support_scope, item.supported_link or item.supported_target, item.condition_notes
-        for link in links:
-            if link.source_ref.id == item.id:
-                relation = link.relation
-                scope, target, conditions = link.support_scope, link.supported_link or link.supported_target, link.scope_conditions
-                break
+        source_id = item.source_id or item.id
+        fingerprint = item.source_material_fingerprint or material_fingerprint(item.model_dump(mode="json"))
+        key = (source_id, fingerprint)
+        by_material.setdefault(key, item)
+        if item.claim_id == claim.id and item.claim_version == claim.version:
+            bound[key] = item
+    linked_material = set()
+    for link in links:
+        source_id = link.source_ref.id
+        key = (source_id, link.source_material_fingerprint)
+        item = (bound.get(key) or by_material.get(key)) if key[1] else by_id.get(source_id)
+        document = item or by_id.get(source_id)
+        if item:
+            linked_material.add((source_id, item.source_material_fingerprint
+                                 or material_fingerprint(item.model_dump(mode="json"))))
+        # Some older snapshots retained only the link's quoted passage. In
+        # that case, use its own locator rather than another page of the book.
         argument.evidence_refs.append({
-            "id": item.id, "title": item.title or item.literature_id,
-            "locator": item.location, "relation": relation.value,
-            "support_scope": scope, "supported_target": target, "scope_conditions": conditions,
+            "id": item.id if item else source_id, "source_id": source_id,
+            "title": document.title if document else "", "locator": link.locator or (item.location if item else ""),
+            "excerpt": link.excerpt or (item.excerpt if item else ""), "relation": link.relation.value,
+            "support_scope": link.support_scope, "supported_target": link.supported_link or link.supported_target,
+            "scope_conditions": link.scope_conditions, "source_material_fingerprint": key[1],
+            "existence_verified": bool(document and document.existence_verified),
+        })
+    for (source_id, fingerprint), item in bound.items():
+        if (source_id, fingerprint) in linked_material:
+            continue
+        argument.evidence_refs.append({
+            "id": item.id, "source_id": source_id, "title": item.title or item.literature_id,
+            "locator": item.location, "excerpt": item.support_evidence or item.excerpt, "relation": item.support.value,
+            "support_scope": item.support_scope, "supported_target": item.supported_link or item.supported_target,
+            "scope_conditions": item.condition_notes, "source_material_fingerprint": fingerprint,
             "existence_verified": bool(item.existence_verified),
         })
 

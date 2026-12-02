@@ -31,13 +31,13 @@ _EXPERIMENT_RESULT_ASSERTION = re.compile(
 
 def _asserts_experiment_result(text: str) -> bool:
     # A disclaimer cannot join a later clause to manufacture an assertion.
-    for clause in re.split(r"[。！？!?；;\n]", text):
+    for clause in re.split(r"[。！？!?；;，,\n]|然而|但是|不过|反而|(?<!不)但", text):
         for match in _EXPERIMENT_RESULT_ASSERTION.finditer(clause):
             prefix = clause[:match.start()]
             statement = match.group()
             if re.search(r"(?:若|如果|假如|假设|倘若|一旦)[^，,]*$", prefix):
                 continue
-            if re.search(r"(?:并非|不是|不属于|不能声称|尚未|未曾|并未|没有)[^，,]*$", prefix):
+            if re.search(r"(?:并非|不是|不属于|不能声称|尚未|未曾|并未|没有|尚无|未获得|未取得)[^，,]*$", prefix):
                 continue
             if re.search(r"(?:本文|本研究|我们).{0,5}(?:尚未|未曾|没有|并未).{0,5}(?:实验|实测|试验|仿真)", statement):
                 continue

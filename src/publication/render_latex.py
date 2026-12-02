@@ -928,13 +928,16 @@ def _render_block(block: Block, citations: dict[str, int],
     from src.publication.references import citation_suffix, citation_numbers
     ordered = citation_numbers(block, citations)
     marks = "\\cite{" + ",".join(f"ref{n}" for n in ordered) + "}" if ordered else ""
-    if text:
+    table = []
+    if block.role.value == "table" and block.data:
+        table = _render_table(block.data, block.heading, block.block_id,
+                              citation=marks if not text.strip() else "")
+    if text.strip():
         out.append(citation_suffix(text, marks))
         out.append("")
-    elif marks:
+    elif marks and not table:
         out.append(marks)
-    if block.role.value == "table" and block.data:
-        out.extend(_render_table(block.data, block.heading, block.block_id))
+    out.extend(table)
     for kind, ref in zip(block.ref_kinds, block.refs):
         if kind == RefKind.figure.value and ref.id:
             path = figures.get(ref.id, "")
@@ -990,7 +993,7 @@ def _table_formula(value: str, pieces: list[tuple[bool, str]]) -> str:
     return ''
 
 
-def _render_table(data: dict[str, Any], heading: str = '', block_id: str = '') -> list[str]:
+def _render_table(data: dict[str, Any], heading: str = '', block_id: str = '', *, citation: str = '') -> list[str]:
     """Page-breakable table with fixed total width and repeated column headings."""
     header = [str(h) for h in (data.get("header") or [])]
     rows = data.get("rows") or []
@@ -1006,7 +1009,7 @@ def _render_table(data: dict[str, Any], heading: str = '', block_id: str = '') -
     out = [r"\begingroup", r"\small",
            r"\renewcommand{\arraystretch}{1.2}",
            f"\\begin{{longtable}}{{{columns}}}",
-           f"\\caption{{{escape_latex(table_title(heading) or '数据表')}}}"
+           f"\\caption{{{escape_latex(table_title(heading) or '数据表')}{citation}}}"
            f"\\label{{table:{re.sub(r'[^A-Za-z0-9_-]', '', block_id)}}}" + r"\\",
            r"\toprule", header_row, r"\midrule", r"\endfirsthead",
            r"\toprule", header_row, r"\midrule", r"\endhead",
