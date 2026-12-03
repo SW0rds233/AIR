@@ -39,6 +39,11 @@ def apply_review_gate(delivery: dict[str, Any], review: dict[str, Any]) -> dict[
     result = dict(delivery)
     review = dict(review)
     from src.publication.review_status import review_state
+    latest = review.get("latest_attempt") or {}
+    if (latest.get("review_coverage") or {}).get("status") == "incomplete" and (
+            latest.get("reviewed_manuscript") and latest["reviewed_manuscript"] == review.get("reviewed_manuscript")):
+        # A new partial review can have different evidence for the same draft.
+        review.update(latest, decision="unreviewed", semantic_reviewed=False)
     review["state"] = review_state(review)
     if review.get("semantic_reviewed") is False or review.get("decision") == "unreviewed":
         review.update(score=None, accepted=False, current=False)

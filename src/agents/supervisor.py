@@ -485,6 +485,15 @@ class SupervisorAgent:
                        "列出变量的域、约束和仍未知的条件"],
             )
         # 资料需求: 只要需要检索就必须有一条独立子问题
+        applied_model = any(sub.kind == "model_construction" for sub in brief.subquestions) and any(
+            sub.kind in {"mechanism", "case_comparison", "data_availability"} and sub.purpose == "research"
+            for sub in brief.subquestions)
+        if applied_model and "full_paper" in deliverables and not any(
+                sub.owner == "validation" for sub in brief.subquestions):
+            brief.add_subquestion(
+                statement="为本研究的机制与模型设计可区分竞争解释的测量或验证方案",
+                kind="validation_plan", owner="validation", priority=8, purpose="workflow",
+                needs=["指定待检验对象、观测量及数据缺口", "区分拟执行方案与已有结果"])
         if "existence_proof" in kinds or "literature_synthesis" in kinds \
                 or "mechanism" in kinds or autonomous_retrieval:
             brief.add_subquestion(
@@ -816,6 +825,67 @@ class SupervisorAgent:
                     or (row.get("agent") == "figures" and not self.enable_figures)
                     or (row.get("agent") == "reasoning" and not reasoning_allowed(row.get("hints") or {}))}
         ready_ids = set(plan.ready(settled, running_set))
+        # A literature/citation need may request a first draft without any plan
+        # dependencies. Give the agreed scientific questions their turn first.
+        first_draft = not any(r.agent == "writing" and r.outcome in
+                               (TaskOutcome.completed, TaskOutcome.partial) for r in results.values())
+        def ancestors(task_id):
+            seen = set()
+            pending_ids = list(plan.edges.get(task_id, []))
+            while pending_ids:
+                parent = pending_ids.pop()
+                if parent not in seen:
+                    seen.add(parent)
+                    pending_ids.extend(plan.edges.get(parent, []))
+            return seen
+
+        publishing_ids = {row["task_id"] for row in plan.tasks if row["agent"] in {"writing", "review"}}
+        planned_science = [row for row in plan.tasks if row.get("subquestion")
+                           and row.get("agent") in {"modeling", "reasoning", "validation"}
+                           and not publishing_ids.intersection(ancestors(row["task_id"]))
+                           and not (row.get("hints") or {}).get("science_recovery_of")]
+        pending_science = [row for row in planned_science if row["task_id"] not in settled]
+        def claim_repair(hints):
+            return bool(hints.get("repair_claim") or hints.get("rejected_candidate") or hints.get("repair_encoding"))
+
+        if first_draft:
+            retry = self._recover_science_task(plan, planned_science, results)
+            if retry and not (remaining_budget and remaining_budget.exhausted_reasons()):
+                original = results[retry.hints["science_recovery_of"]]
+                repair_inputs = needs_to_tasks(original.followup_needs, brief=brief, plan_version=plan.version,
+                                               limit=len(original.followup_needs))
+                for source in repair_inputs:
+                    if (source.agent == "evidence" and evidence_slots > 0 and
+                            source.idempotency_key not in known_keys and source.hints.get("need_assignment") not in known_keys):
+                        source.hints["planned_science"] = True
+                        return SupervisorDecision(decision=DecisionKind.dispatch, tasks=[source],
+                                                  reason="先补齐原研究任务列明的来源缺口，再重做该任务")
+                return SupervisorDecision(decision=DecisionKind.dispatch, tasks=[retry],
+                    reason="根据未登记研究对象的诊断，限一次重做原子问题")
+            science = [row["task_id"] for row in pending_science if row["task_id"] in ready_ids
+                       and plan_keys.get(row["task_id"]) not in dispatched_keys]
+            if not science and pending_science:
+                prerequisites = set.union(*(ancestors(row["task_id"]) for row in pending_science))
+                science = [row["task_id"] for row in plan.tasks if row["task_id"] in ready_ids & prerequisites
+                           and row["agent"] == "evidence" and plan_keys[row["task_id"]] not in dispatched_keys]
+            # Preserve the remaining per-role allowance if several questions
+            # of the same type become ready together.
+            science_tasks, _ = self._tasks_for(plan, science, remaining_budget)
+            admitted = []
+            for task in science_tasks:
+                if task.agent == "evidence":
+                    if evidence_slots <= 0:
+                        continue
+                    evidence_slots -= 1
+                if task.agent == "reasoning":
+                    if not reasoning_allowed(task.hints):
+                        continue
+                    reasoning_slots -= 1
+                task.hints["planned_science"] = True
+                admitted.append(task)
+            if admitted:
+                return SupervisorDecision(decision=DecisionKind.dispatch, tasks=admitted,
+                                          reason="先完成依赖已满足的计划内研究子问题")
         closing = [row["task_id"] for row in plan.tasks
                    if row.get("agent") in {"writing", "review"}
                    and row["task_id"] in ready_ids and row["task_id"] not in completed
@@ -862,8 +932,8 @@ class SupervisorAgent:
                     tasks=checks[:min(self.max_tasks_per_round, evidence_slots)],
                     reason="成稿前完成已登记命题的证据复核与有界目标补检索")
 
-        if closing and not any((need.owner == 'evidence' and metadata_repair(need.hints)
-                               and metadata_slots > 0) or need.hints.get('repair_claim')
+        if closing and not (first_draft and pending_science) and not any((need.owner == 'evidence' and metadata_repair(need.hints)
+                               and metadata_slots > 0) or claim_repair(need.hints)
                                or model_repair(need) for need in open_needs):
             tasks, _ = self._tasks_for(plan, closing[:1], remaining_budget)
             if tasks:
@@ -871,7 +941,8 @@ class SupervisorAgent:
                     reason="先完成已就绪的写作/审阅检查点，研究缺口继续保留")
 
         # 2. 需求 -> 任务 (只派"计划里还没有的")
-        needs = list(open_needs)
+        needs = [need for need in open_needs if not (
+            first_draft and pending_science and need.owner in {"writing", "review"})]
         if evidence_exhausted:
             needs = [need.model_copy(update={
                 'kind':NeedKind.manuscript_revision, 'owner':'writing',
@@ -880,7 +951,7 @@ class SupervisorAgent:
                          'repair_key':'citation-budget-closure:' + need.hints.get('repair_key', need.need_id)}
             }) if need.owner == 'evidence' and need.hints.get('repair_action') == 'replace_source'
                 else need for need in needs]
-        needs.sort(key=lambda need: 0 if metadata_repair(need.hints) or need.hints.get('repair_claim') or model_repair(need) else
+        needs.sort(key=lambda need: 0 if metadata_repair(need.hints) or claim_repair(need.hints) or model_repair(need) else
                    1 if need.kind == NeedKind.review else
                    2 if need.owner == "evidence" and need.hints.get("root_cause_kind") == "citation" else
                    3 if need.kind == NeedKind.manuscript_revision and need.hints.get("review_cycle") else 4)
@@ -931,7 +1002,7 @@ class SupervisorAgent:
                     limited.append(task)
                 tasks = limited[: self.max_tasks_per_round]
                 metadata_tasks = [task for task in tasks if metadata_repair(task.hints)]
-                claim_repairs = [task for task in tasks if task.hints.get('repair_claim')]
+                claim_repairs = [task for task in tasks if claim_repair(task.hints)]
                 model_repairs = [task for task in tasks if task.agent == 'modeling'
                                  and task.hints.get('review_issue_ids')
                                  and task.hints.get('repair_action') == 'research']
@@ -976,6 +1047,7 @@ class SupervisorAgent:
                     if row.get("agent") == "figures" and not self.enable_figures}
         ready = [t for t in plan.ready(settled, running_set)
                  if t not in completed
+                 and not (first_draft and pending_science and t in publishing_ids)
                  and not any(row.get("task_id") == t and row.get("agent") == "figures"
                              and not self.enable_figures for row in plan.tasks)
                  and not any(row.get("task_id") == t and row.get("agent") == "reasoning"
@@ -1053,6 +1125,31 @@ class SupervisorAgent:
             decision=DecisionKind.stop_with_report,
             reason="没有可派发的任务, 且交付形态要求未满足",
             note="未满足: " + "; ".join(missing))
+
+    @staticmethod
+    def _recover_science_task(plan, planned, results):
+        retried = {(row.get("hints") or {}).get("science_recovery_of") for row in plan.tasks}
+        for row in planned:
+            kind = {"modeling": "model", "validation": "validation_plan"}.get(row["agent"])
+            tid = row["task_id"]
+            result = results.get(tid)
+            if not kind or result is None or tid in retried or result.pending_resume:
+                continue
+            registered = result.payload.get("registered_science_artifact")
+            if registered is None:  # Older checkpoints have only proposals and rejection receipts.
+                rejected = {item.get("proposal_id") for item in result.rejected_changes}
+                registered = any(p.kind == kind and p.proposal_id not in rejected
+                                 for p in result.proposed_changes) and result.outcome in (
+                                     TaskOutcome.completed, TaskOutcome.partial)
+            if registered:
+                continue
+            diagnostic = result.failure_reason or "；".join(result.unresolved) or result.summary
+            return AgentTask(**{**row, "task_id": new_id("task"), "idempotency_key": "",
+                "objective": "补做未登记的研究对象：" + row["objective"],
+                "hints": {**(row.get("hints") or {}), "science_recovery_of": tid,
+                          "previous_failure": diagnostic[:1200]},
+                "expected_gain": "按原子问题和具体诊断修复；材料不足时列明未决条件。 " + diagnostic[:600]})
+        return None
 
     def _tasks_for(self, plan: TeamPlan, ready: list[str],
                    remaining: RunBudget | None) -> tuple[list[AgentTask], list[str]]:

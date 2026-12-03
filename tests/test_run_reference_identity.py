@@ -41,6 +41,33 @@ def test_export_resolves_bibliography_from_the_same_evidence_as_the_snapshot(tmp
         store.close()
 
 
+def test_unresolved_export_uses_final_claim_count_and_preserves_research_notes(tmp_path, monkeypatch):
+    from src import config
+    from src.graph.research_graph import TeamRun
+    from src.graph.team_session import TeamSession
+    from src.research.schemas import Claim
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path / "out")
+    team = TeamRun(project_id="project", problem_id="question", run_id="run")
+    store = team.task_store.store
+    try:
+        for index in range(3):
+            claim = Claim(statement=f"待验证假说 {index}")
+            store.put("claim", claim.id, {**claim.model_dump(mode="json"),
+                      "_scope": {"problem_id": "question", "run_id": "run"}})
+        preliminary = "没有任何已确定结论 (快照里没有命题), 只能作为研究备忘录导出"
+        team.outcome.delivery = {"unresolved": [preliminary]}
+        team.outcome.unresolved_report = {"unresolved": [preliminary, "仍缺少船端测量"]}
+        team.outcome.status = "stopped"
+        package = TeamSession(team).export()
+        notes = json.loads((package / "unresolved-details.json").read_text("utf8"))
+        assert preliminary not in notes and "仍缺少船端测量" in notes
+        assert any("已登记 3 条命题" in note for note in notes)
+    finally:
+        store.close()
+
+
 def test_publication_gate_requires_the_printed_bibliography():
     from src.research.acceptance import publication_gate
     from src.research.schemas import ResearchSnapshot

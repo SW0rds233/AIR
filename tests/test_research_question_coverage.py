@@ -90,6 +90,29 @@ def test_changed_brief_invalidates_current_score_even_without_manuscript_edit():
     assert result["question_coverage"]["mapped"] == 2
 
 
+def test_partial_review_replaces_past_grade_and_shows_only_committed_current_findings():
+    from src.research.delivery import apply_review_gate
+    draft = Manuscript(manuscript_id="ms", title="已改证据").to_dict()
+    identity = manuscript_identity(draft)
+    issues = [{"issue_id": key, "summary": key, "quoted_text": "原句"} for key in ["fresh", "old", "missing"]]
+    attempt = {"semantic_reviewed": False, "reviewed_manuscript": identity, "issues": issues,
+               "partial_finding_ids": [row["issue_id"] for row in issues],
+               "review_coverage": {"signature": "new", "completed": 2, "total": 18, "status": "incomplete"}}
+    old = {"reviewed_manuscript": identity, "semantic_reviewed": True, "score": 92, "accepted": True,
+           "decision": "accepted", "current": True, "latest_attempt": attempt}
+    delivery = apply_review_gate({"level": "完整论文", "accepted": True}, old)
+    assert not delivery["accepted"] and delivery["review"]["state"] == "incomplete"
+    assert delivery["review"]["score"] is None
+    rows = {"manuscript": [{"problem_id": "p", "manuscript": draft}],
+            "team_run": [{"run_id": "r", "problem_id": "p", "delivery": {"review": old, "accepted": True}}],
+            "review_issue": [{**issues[i], "_scope": {"run_id": "r", "problem_id": "p"},
+                              "review_scope": "partial", "reviewed_manuscript": identity,
+                              "review_signature": sig, "status": "open"} for i, sig in enumerate(["new", "past"])]}
+    quality = quality_from_store(SimpleNamespace(list_latest=lambda kind: rows[kind]), problem_id="p")
+    assert not quality["delivery"]["accepted"] and quality["review"]["score"] is None
+    assert [item["issue_id"] for item in quality["review"]["partial_findings"]] == ["fresh"]
+
+
 def test_missing_question_is_added_without_rewriting_existing_blocks():
     prior = Manuscript(manuscript_id="ms", sections=[Section(role="introduction", blocks=[Block(text="保留原文")]),
                                                          Section(role="conclusion", blocks=[Block(text="原有结论")])])

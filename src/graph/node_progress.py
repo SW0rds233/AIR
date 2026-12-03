@@ -83,9 +83,17 @@ def describe_node(node_name: str, node_state: dict) -> str:
         if event == "task_result":
             outcome = state.get("outcome", "")
             summary = state.get("summary", "")
-            if outcome in {"partial", "blocked", "failed", "cancelled"}:
+            if outcome in {"partial", "blocked", "failed", "cancelled"} and not (agent == "review" and summary):
                 summary = state.get("failure_reason") or next(iter(state.get("unresolved") or []), "") or summary
             return (f"[团队] {agent} 结果: {outcome}" + (f" · {summary}" if summary else ""))[:180]
+        if event in {"review_batch_started", "review_batch_completed", "review_batch_failed"}:
+            action = {"review_batch_started": "开始", "review_batch_completed": "已核准",
+                      "review_batch_failed": "本次未通过"}[event]
+            if event == "review_batch_completed" and state.get("reused"):
+                action = "已复用核准结果"
+            elapsed = state.get("elapsed_seconds")
+            duration = f" · 本次 {elapsed:.1f} 秒" if isinstance(elapsed, (int, float)) else ""
+            return f"[审阅] {state.get('batch_id') or state.get('kind') or '批次'} {action}{duration}"
         if event == "llm_started":
             return f"[{agent or '模型'} · 模型] 正在生成本步骤的回应…"
         if event == "task_heartbeat":

@@ -12,7 +12,7 @@ from itertools import combinations
 import json
 import re
 
-REVIEW_BATCH_VERSION = "grounded-review-batches/v5"
+REVIEW_BATCH_VERSION = "grounded-review-batches/v6"
 REVIEW_PROMPT_CHARS = 28000
 MAX_DIGEST_WINDOWS = 9
 FRONT_MATTER_BLOCKS = {"title": "blk-manuscript-title", "abstract": "blk-manuscript-abstract"}
@@ -215,6 +215,22 @@ class ReviewCheckpointService:
                 "schema": REVIEW_BATCH_VERSION, "signature": signature, "batch_id": batch.key,
                 "problem_id": self.problem_id, "run_id": self.run_id,
                 "scope": batch.scope, "response": response, "draft": draft})
+
+    def failure(self, signature, batch, epoch):
+        if self.store is None:
+            return {}
+        row = self.store.get("review_page_failure", self._id(signature, batch)) or {}
+        return row if row.get("epoch") == epoch else {}
+
+    def record_failure(self, signature, batch, epoch, reasons, blockers):
+        previous = self.failure(signature, batch, epoch)
+        fingerprint = _hash([sorted(set(reasons)), sorted(set(blockers))])
+        count = 1 + (previous.get("count", 0) if previous.get("fingerprint") == fingerprint else 0)
+        row = {"run_id": self.run_id, "problem_id": self.problem_id, "batch_id": batch.key,
+               "epoch": epoch, "fingerprint": fingerprint, "count": count, "reasons": reasons}
+        if self.store is not None:
+            self.store.put("review_page_failure", self._id(signature, batch), row)
+        return row
 
 
 def aggregate_responses(responses: list[dict]) -> dict:

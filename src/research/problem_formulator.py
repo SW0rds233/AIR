@@ -239,7 +239,7 @@ def _obligations_for(claim: Claim, wants_equality: bool, method_available: dict[
         return _applied_obligations(claim, ver, method_available) + [
             _rule_obligation(claim, ver, "说明中介条件及尚未排除的混淆或替代解释",
                              "control_confound", "候选机制不得升级为已识别的因果效应")]
-    from src.verification.definitions import is_definition_assignment, is_notation_definition
+    from src.verification.definitions import definition_repair_detail, is_definition_assignment, is_notation_definition
     if is_notation_definition(claim):
         return [ProofObligation(statement="披露记号定义的变量域与适用条件（非待证结论）",
             kind="notation_scope", acceptance_method="disclosure", required=False,
@@ -248,7 +248,7 @@ def _obligations_for(claim: Claim, wants_equality: bool, method_available: dict[
     if claim.statement_role == "definition" and not is_definition_assignment(claim):
         return [ProofObligation(statement="复合等式须保留所依赖的定义，不能把各量当独立自由变量核验",
             kind="formal_argument", acceptance_method="formal_encoding", claim_id=claim.id, claim_version=ver,
-            detail="拆为单个命名对象的定义；或用 assertion + formal_spec 将定义约束列为前提，再证明复合等式")]
+            detail=definition_repair_detail(claim))]
     if theoretical and claim.formal_spec and claim.claim_type in {ClaimType.definitional, ClaimType.descriptive}:
         return [ProofObligation(statement="核验显式前提下的结论；前提的现实适用性不在证明范围内",
                     kind="check_implication", acceptance_method="z3",

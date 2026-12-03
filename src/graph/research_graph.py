@@ -109,6 +109,8 @@ def _review_recovery(state, task_order, manuscript):
     if last < 0 or state.results[task_order[last]].payload.get("semantic_reviewed"):
         return None, ""
     latest = state.results[task_order[last]].payload
+    if latest.get("partial_revision_ready"):
+        return None, ""
     if latest.get("recovery_blocked"):
         return None, str(latest.get("recovery_required") or "审阅服务不可用，需要外部恢复后继续")
     from src.publication.manuscript_state import manuscript_identity
@@ -133,7 +135,8 @@ def _review_before_delivery(state, task_order, max_revisions, max_rounds, remain
         return None, ""
     review_id, result = reviews[-1]
     verdict = result.payload
-    if verdict.get("accepted") or not verdict.get("semantic_reviewed"):
+    partial_ids = set(verdict.get("partial_finding_ids") or []) if verdict.get("checkpoint_repair_stalled") else set()
+    if verdict.get("accepted") or not (verdict.get("semantic_reviewed") or partial_ids):
         return None, ""
     if state.review_revisions >= max_revisions:
         return None, "审阅未通过；已达到修订次数上限，保留未解决问题"
@@ -148,7 +151,8 @@ def _review_before_delivery(state, task_order, max_revisions, max_rounds, remain
     if any((row.get("hints") or {}).get("review_task_id") == review_id for row in state.plan.tasks):
         return None, "审阅未通过；本轮修订已尝试但仍有未解决问题"
     from src.agents.review import repair_owner
-    issues = [issue for issue in result.issues if repair_owner(issue) == "writing"]
+    issues = [issue for issue in result.issues if repair_owner(issue) == "writing"
+              and (verdict.get("semantic_reviewed") or issue.issue_id in partial_ids)]
     if not issues:
         return None, "审阅未通过；剩余问题需补充科学依据或修正模型，不能靠文字修订解决"
     attempts: dict[str, int] = {}
@@ -643,7 +647,7 @@ class TeamRun:
         closing = closing and any(row.get("agent") == "writing" for row in state.plan.tasks)
         if not resumable and decision.decision in {
                 DecisionKind.dispatch, DecisionKind.deliver, DecisionKind.stop_with_report}:
-            writer_pos, _, written = _review_positions(state.results, self.outcome.task_order)
+            writer_pos, review_pos, written = _review_positions(state.results, self.outcome.task_order)
             manuscript = self._latest_manuscript() or written
             final_review = _final_review_task(state.results, self.outcome.task_order, manuscript)
             review_retry, review_stop = _review_recovery(state, self.outcome.task_order, manuscript)
@@ -656,12 +660,22 @@ class TeamRun:
                                   for row in state.plan.tasks)
             if review_stop:
                 decision = SupervisorDecision(decision=DecisionKind.stop_with_report, reason=review_stop)
+            elif (final_review is None and review_pos >= 0 and
+                  state.results[self.outcome.task_order[review_pos]].payload.get("partial_revision_ready")):
+                revision, reason = _review_before_delivery(state, self.outcome.task_order,
+                    self.max_review_revisions, self.max_rounds, self.runtime.run_budget)
+                decision = (SupervisorDecision(decision=DecisionKind.dispatch, tasks=[revision],
+                            reason="修订已核准页的问题，再对新版本进行独立审阅") if revision else
+                            SupervisorDecision(decision=DecisionKind.stop_with_report, reason=reason))
             elif review_retry and review_capacity:
                 decision = SupervisorDecision(decision=DecisionKind.stop_with_report,
                                               reason=review_capacity)
             elif review_retry:
                 decision = SupervisorDecision(decision=DecisionKind.dispatch, tasks=[review_retry],
                     reason="当前审阅无效，先完成一次有界恢复，不继续检索")
+            elif writer_pos < 0 and any(task.hints.get("planned_science") or
+                                        task.hints.get("science_recovery_of") for task in decision.tasks):
+                pass  # Soft closure must honor the scientific prerequisites of the first draft.
             elif (final_review is None and decision.tasks
                   and all(task.hints.get("verification_only") for task in decision.tasks)
                   and state.rounds <= self.max_rounds - 2):
@@ -767,6 +781,13 @@ class TeamRun:
                 if result.pending_resume:
                     if self._recover_checkpoint_task(task, result, state) or self._recover_network_task(task,result,state):
                         return True
+                    if result.payload.get("checkpoint_repair_stalled") and not self.cancel.cancelled:
+                        revision, _ = _review_before_delivery(state, self.outcome.task_order,
+                            self.max_review_revisions, self.max_rounds, self.runtime.run_budget)
+                        if revision:
+                            result.payload.update(pending_resume=False, partial_revision_ready=True)
+                            self.save_state()
+                            break
                     if self.cancel.cancelled:
                         self._finish(state,self.cancel.reason or '用户停止',status='stopped')
                         return False
@@ -1046,11 +1067,23 @@ class TeamRun:
                     "objective": task.objective, "outcome": result.outcome.value,
                     "summary": result.summary})])
         except Exception as e:  # noqa: BLE001 - 提交失败必须可见, 不能静默丢成果
+            if task.agent in {"modeling", "validation"}:
+                result.payload["registered_science_artifact"] = False
+                result.unresolved.append(f"研究对象提交失败：{type(e).__name__}: {e}")
             self.runtime.emit("commit_failed",
                               {"task_id": task.task_id, "agent": task.agent,
                                "reason": f"{type(e).__name__}: {e}"})
             return
 
+        science_kind = {"modeling": "model", "validation": "validation_plan"}.get(task.agent)
+        if science_kind:
+            rows = self.task_store.store.list_latest(science_kind, run_id=self.run_id)
+            registered = any(row.get("_task_id") == task.task_id for row in rows)
+            result.payload["registered_science_artifact"] = registered
+            if not registered:
+                result.unresolved.extend(str(item["reason"])[:500] for item in outcome.rejected
+                                         if item.get("kind") == science_kind and item.get("reason"))
+                result.unresolved.append(f"本任务未登记 {science_kind}，后续写作须保留此缺口")
         if outcome.stale:
             # 依据的输入在派工之后换代了: 拒绝合入并交给主控决定重做 (不是静默丢弃)
             self.runtime.emit("input_version_conflict", {
@@ -1439,6 +1472,10 @@ class TeamRun:
 
     def _recover_checkpoint_task(self, task, result, state) -> bool:
         """Continue saved publication work, bounded by progress and real run limits."""
+        if result.payload.get("checkpoint_repair_stalled"):
+            self.runtime.emit("checkpoint_failure_repeated", {"task_id": task.task_id,
+                "failures": (result.payload.get("review_coverage") or {}).get("repeated_failures", {})})
+            return False
         if (task.agent not in {"writing", "review"} or self.cancel.cancelled
                 or state.rounds >= self.max_rounds or self._budget_exhausted()
                 or result.payload.get("deferred_kind") == "budget"):
@@ -1537,6 +1574,10 @@ class TeamRun:
         for row in self.loop.plan.tasks:
             if row.get("task_id") not in pending:
                 continue
+            if row.get("agent") == "review" and self.loop.results[row["task_id"]].payload.get("checkpoint_repair_stalled"):
+                hints = row.setdefault("hints", {})
+                hints["review_retry_epoch"] = int(hints.get("review_retry_epoch") or 0) + 1
+                hints.pop("checkpoint_resume", None)
             key = assignment_key(self.loop.brief, row["agent"], row["objective"])
             if key not in self.loop.pending_retries:
                 self.loop.pending_retries.add(key)

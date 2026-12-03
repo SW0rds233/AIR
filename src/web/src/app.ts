@@ -826,9 +826,10 @@ function team(): TeamMount {
 
 /* ---------------- 事件流 ---------------- */
 let activityRunId = '';
+const reviewBatchEvents = ['review_batch_started', 'review_batch_completed', 'review_batch_failed'];
 function showLiveActivity(ev: any, kind: string): void {
   if (!['supervisor_decision', 'task_started', 'task_result',
-        'review_issue', 'run_finished'].includes(kind)) return;
+        'review_issue', 'run_finished', ...reviewBatchEvents].includes(kind)) return;
   const target = byId('live-activity');
   if (!target) return;
   const runId = String(ev.run_id || selectionOf().runId || '');
@@ -838,7 +839,10 @@ function showLiveActivity(ev: any, kind: string): void {
   }
   const item = document.createElement('div');
   item.className = 'live-activity-item';
-  item.textContent = String(ev.text || '');
+  const timestamp = ev.team_event?.at ? new Date(ev.team_event.at) : null;
+  const time = timestamp && Number.isFinite(timestamp.getTime())
+    ? timestamp.toLocaleTimeString('zh-CN', { hour12: false }) + ' ' : '';
+  item.textContent = time + String(ev.text || '');
   target.prepend(item);
   while (target.children.length > 6) target.lastElementChild?.remove();
 }
@@ -851,7 +855,7 @@ function handleEvent(ev: any) {
         const kind = String(ev.team_event?.event || '');
         if (['supervisor_decision', 'task_started', 'task_result',
              'llm_started', 'llm_result', 'tool_started', 'tool_run',
-             'review_issue', 'task_heartbeat', 'llm_deferred', 'network_unavailable', 'network_recovered',
+             ...reviewBatchEvents, 'review_issue', 'task_heartbeat', 'llm_deferred', 'network_unavailable', 'network_recovered',
              'harvest_download', 'ingest_parse', 'embed_batch'].includes(kind)) setText('live-summary', String(ev.text || ''));
         showLiveActivity(ev, kind);
         const cls = ['llm_error', 'llm_timeout'].includes(kind) ? 'msg-error'
@@ -895,7 +899,8 @@ function handleEvent(ev: any) {
           });
           if (effect.kind === 'apply') {
             refreshTeamSection();
-            if (effect.refresh.includes('overview') || effect.refresh.includes('sources'))
+            if (effect.refresh.includes('overview') || effect.refresh.includes('sources')
+                || (type === 'task_result' && source.agent === 'review'))
               refreshWorkbench();
           } else if (effect.kind === 'resync' || effect.kind === 'incompatible') {
             void team().mount(currentProjectId(), selectionOf().runId);

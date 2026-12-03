@@ -35,6 +35,8 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
     questions = assess_research_coverage(draft, expected_questions=declared or None)
     if questions["scope_changed"] or questions["scope_untracked"]:
         current = False
+    if attempt_current and coverage.get("status") == "incomplete":
+        current = False
     state = "completed" if current else review_state(
         {**attempt, "semantic_reviewed": False}, attempted=attempt_current)
     blocking = list(delivery.get("blocking") or [])
@@ -51,6 +53,11 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
     level = delivery.get("level") or ("论文草稿（尚未评估）" if draft else "尚无稿件")
     if not accepted and level == "完整论文":
         level = "论文草稿（待复核）"
+    partial_ids = set(attempt.get("partial_finding_ids") or []) if (
+        state == "incomplete" and coverage.get("signature") and not questions["scope_changed"]
+        and not questions["scope_untracked"]) else set()
+    findings = [{key: issue.get(key) for key in ("issue_id", "severity", "summary", "quoted_text")}
+                for issue in attempt.get("issues") or [] if issue.get("issue_id") in partial_ids]
     return {
         "manuscript": {"version": draft.get("version"), "title": draft.get("title") or "",
                        "document_kind": draft.get("document_kind")},
@@ -59,12 +66,14 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
                     "metadata_completed": writing_progress.get("metadata_completed"),
                     "checkpoint_available": bool(writing_progress)},
         "delivery": {"level": level, "accepted": accepted, "blocking": list(dict.fromkeys(blocking))},
-        "review": {"state": state, "score": semantic.get("score"),
+        "review": {"state": state, "score": None if attempt_current and coverage.get("status") == "incomplete" else semantic.get("score"),
                    "threshold": run.get("review_threshold", stored_review.get("threshold")),
                    "current": current if semantic else None, "semantic_reviewed": bool(current and semantic),
                    "decision": semantic.get("decision") if current else "unreviewed",
                    "reviewed_version": reviewed.get("version"),
-                   "coverage": {"completed": coverage.get("completed"), "total": coverage.get("total"),
+                   "partial_findings": findings,
+                   "coverage": {"signature": coverage.get("signature"),
+                                "completed": coverage.get("completed"), "total": coverage.get("total"),
                                 "status": coverage.get("status"),
                                 "followup_plan_pending": coverage.get("followup_plan_pending", False)}},
         "question_coverage": questions,
@@ -75,4 +84,16 @@ def quality_from_store(store, *, problem_id: str) -> dict:
     from src.research.snapshot import latest_manuscript_row
     rows = [row for row in store.list_latest("team_run") or [] if row.get("problem_id") == problem_id]
     run = max(rows, key=lambda row: str(row.get("saved_at") or "")) if rows else {}
-    return publication_quality(latest_manuscript_row(store, problem_id=problem_id), run)
+    manuscript = latest_manuscript_row(store, problem_id=problem_id)
+    quality = publication_quality(manuscript, run)
+    review = quality["review"]
+    if review["partial_findings"]:
+        identity = manuscript_identity(manuscript)
+        signature = review["coverage"]["signature"]
+        open_ids = {row.get("issue_id") for row in store.list_latest("review_issue") or []
+                    if row.get("status") == "open" and row.get("review_scope") == "partial"
+                    and row.get("review_signature") == signature and row.get("reviewed_manuscript") == identity
+                    and (row.get("_scope") or {}).get("problem_id") == problem_id
+                    and (row.get("_scope") or {}).get("run_id") == run.get("run_id")}
+        review["partial_findings"] = [item for item in review["partial_findings"] if item["issue_id"] in open_ids]
+    return quality

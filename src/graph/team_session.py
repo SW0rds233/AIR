@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 from collections.abc import Iterable, Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,8 @@ class TeamApp:
         payload = record.get("payload") or {}
         name = str(record.get("type") or "team_event")
         state: dict[str, Any] = {"node": name, "event": name, **payload}
+        if record.get("at"):
+            state["at"] = record["at"]
         # 任务成果要能被"进度/描述"读成一句话
         if name in ("task_result", "task_started"):
             state["action"] = {"agent": payload.get("agent", ""),
@@ -171,7 +174,7 @@ class _EventBridge:
     def event(self, kind: str, payload: dict[str, Any]) -> None:
         from src.utils.event_redaction import redact_event_value
 
-        record = {"type": kind, "payload": redact_event_value(payload)}
+        record = {"type": kind, "at": datetime.now(timezone.utc).isoformat(), "payload": redact_event_value(payload)}
         self.events.append(record)
         try:
             self._emit(record)
@@ -229,7 +232,7 @@ class TeamSession:
             try:
                 append_run_event(project_id=team.project_id, problem_id=team.problem_id,
                                  run_id=team.run_id, kind=record["type"],
-                                 payload=record.get("payload") or {})
+                                 payload=record.get("payload") or {}, at=record["at"])
             except Exception as exc:
                 emit({"type": "log", "text": f"过程日志写盘失败: {exc}"})
             emit({"type": "node", "name": "research_team",
@@ -421,8 +424,11 @@ class TeamSession:
                 spec = ResearchSpec.model_validate(raw)
         except Exception:  # noqa: BLE001 - 规格缺失不阻断导出
             spec = None
+        prior_delivery = self.team.outcome.delivery
+        preliminary = set([*prior_delivery.get("blocking", []), *prior_delivery.get("unresolved", [])])
         package_notes = [
-            *(self.team.outcome.unresolved_report.get("unresolved") or []),
+            *(note for note in self.team.outcome.unresolved_report.get("unresolved") or []
+              if note not in preliminary),
             *[str(gap.get("detail") or gap.get("kind") or "")
               for gap in (manuscript_obj.gaps if manuscript_obj else [])],
         ]

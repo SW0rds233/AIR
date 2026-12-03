@@ -63,6 +63,42 @@ def test_library_hits_retain_only_the_queries_that_found_each_document(library):
     assert {r.source_id: r.retrieval_queries for r in items} == {"a": ["buoy", "vessel"], "b": ["vessel"]}
 
 
+def test_degraded_indexes_recover_a_locatable_abstract_without_claim_support(monkeypatch):
+    from types import SimpleNamespace
+    import httpx
+    from src.kb.bridge import _harvest_external
+    from src.research.schemas import RetrievalCoverage
+    from src.tools import search_tools
+
+    requests = []
+    def respond(url, *, params, **kwargs):
+        requests.append((url, params))
+        if 'crossref.org' in url:
+            return SimpleNamespace(json=lambda: {"message": {"items": [{
+                "title": ["Harbor communications"], "DOI": "10.1234/harbor",
+                "abstract": "<jats:p>Measured harbor traffic.</jats:p>"}]}})
+        if 'semanticscholar.org' in url:
+            assert 'retractionReason' not in params['fields'] and 'isRetracted' not in params['fields']
+            assert kwargs["headers"]["x-api-key"] == "fixture-key"
+            return SimpleNamespace(json=lambda: {"data": [{"title": "Harbor communications",
+                "authors": None, "year": None, "externalIds": None}]})
+        if 'arxiv.org' in url:
+            httpx.Response(429, request=httpx.Request("GET", url)).raise_for_status()
+        raise TimeoutError("offline index")
+
+    monkeypatch.setenv("SEMANTIC_SCHOLAR_API_KEY", "fixture-key")
+    monkeypatch.setattr(search_tools, "get_with_retry", respond)
+    coverage = RetrievalCoverage()
+    hits = _harvest_external(["harbor"], SourcePolicy.autonomous, coverage, topic="test-fallback",
+                             search_fn=search_tools.search_all_sources.func, per_query=2, ingest=False)
+    assert len(hits) == 1 and hits[0].excerpt == "Measured harbor traffic."
+    assert hits[0].location and hits[0].content_level == "abstract"
+    assert hits[0].support.value != "supports"
+    assert set(coverage.engines) == {"Crossref", "Semantic Scholar"}
+    assert len(coverage.failures) == 2 and len(requests) == 4
+    assert any("HTTP 429" in reason for reason in coverage.failures)
+
+
 def test_offline_external_indexes_do_not_report_successful_empty_search(monkeypatch):
     from src.kb.bridge import _harvest_external
     from src.research.schemas import RetrievalCoverage

@@ -70,6 +70,7 @@ export function renderPublicationQuality(data: {
     : accepted ? '打开「论文与追溯」，检查最终正文、引用与可用产物。'
     : '核对全文审阅覆盖与交付检查结果。';
   const items = questions.items || [];
+  const findings = review.state === 'incomplete' ? review.partial_findings || [] : [];
   return `<section class="publication-quality ${tone}" aria-labelledby="publication-quality-title">
     <div class="quality-heading"><div><span class="quality-eyebrow">论文交付检查</span>
       <h2 id="publication-quality-title">${status}</h2></div>
@@ -86,6 +87,8 @@ export function renderPublicationQuality(data: {
     <div class="quality-next"><span class="quality-label">${accepted ? '交付前确认' : '下一步'}</span><p>${esc(next)}</p>
       <a href="#wb-feedback">${accepted ? '提出补充要求' : '调整研究要求'}</a></div>
     ${blockers.length ? `<details class="quality-blockers" data-disclosure="delivery-blockers"><summary>交付阻碍 <span>${blockers.length} 项</span></summary><ul>${blockers.map(item => `<li>${esc(item)}</li>`).join('')}</ul></details>` : ''}
+    ${findings.length ? `<details class="quality-blockers" data-disclosure="partial-review-findings"><summary>已核准批次及规则检查的意见 <span>${findings.length} 项</span></summary><ul>${findings.map(finding =>
+      `<li>${esc(finding.summary)}${finding.quoted_text ? `<blockquote>${esc(finding.quoted_text)}</blockquote>` : ''}</li>`).join('')}</ul><p>全文审阅仍待完成。</p></details>` : ''}
     ${items.length ? `<details class="quality-questions" data-disclosure="question-coverage"><summary>逐项查看研究问题 <span>${items.length} 项</span></summary><ol>${items.map(item => {
       const mappedItem = item.status === 'mapped' || (!item.status && !!item.section_ids?.length);
       const label = ['scope_changed', 'scope_untracked'].includes(item.status || '') ? '待复核'

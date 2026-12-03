@@ -217,6 +217,8 @@ class ModelingAgent(AgentBase):
                 model['open_conditions'] = as_list_of_str(model.get('open_conditions')) + ['需明确关联的已登记命题']
             elif not claim_id and len(claim_rows) == 1:
                 model["claim_id"] = str(claim_rows[0]["id"])
+            model["claim_version"] = next((row.get("version", 1) for row in claim_rows
+                                           if row["id"] == model.get("claim_id")), None)
             try:
                 # Persist the validated aliases too (not merely the unnormalised input).
                 model = ResearchModel.model_validate(model).model_dump(mode="json")
@@ -375,7 +377,8 @@ class ModelingAgent(AgentBase):
 
         changes = [build_proposal(
             "model",
-            payload={**model, "index": index,
+            payload={**model, "index": index, "claim_id": claim.id, "claim_version": claim.version,
+                     "distinguishing": outcome.payload["distinguishing"] if model.get("selected") else [],
                      "question_ids": question_ids_for(model, task, context),
                      "why_chosen": bool(model.get("selected")),
                      "subquestion": task.subquestion},

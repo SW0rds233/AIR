@@ -125,7 +125,10 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
 公式内不要用 text 罗列超过三个中文路径名；索引取短符号，中文释义放正文或表格。
 同一模型只在方法节完整定义一次；结果节推演其含义，讨论节比较替代解释，结论直接回答问题。
 同一组变量集中在一张定义表。后续章节引用该表，只为新量或不同观测层级补充定义。
-表格引导段写出读者应比较的项目或由该表可见的限制。引用公式时说明用到哪一条关系以及推论所依赖的假设。
+表格引导段直接陈述比较结果、量纲或限制。只给同一关系一次完整解释，后文引用该结果，勿指导读者如何审稿。
+每个来源支撑的陈述单独成块，引用紧随该陈述；另用未归因于该来源的段落说明作者的类比、条件假设和反例。
+直接引语必须能在相应来源的登记摘录中逐字定位；不能定位时仅作有依据的转述。摘要的术语、测量口径与结论须可在正文找到。
+引用公式时说明用到哪一条关系以及推论所依赖的假设。案例只列实际有出处的对象，变量术语首次定义后保持一致。
 不要在每节重抄同一公式、来源摘要和资料缺口。缺口在局限集中说明，其他章节只写相关影响。
 变量名称、含义、单位与效应尺度须全文一致；绝对变化与对数变化不能共用同一符号。
 推导必要条件时逐项写清约束的事件、需求水平与分配规则；违反约束所排除的仅是同时满足这些条件的情形。
@@ -222,6 +225,16 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             elif repair_note:
                 problems.append("章节修订失败: " + repair_note)
         needs = self._needs_from(manuscript, packet, problems)
+        from src.publication.writing_checks import manuscript_findings
+        findings = manuscript_findings(manuscript, packet)
+        if findings:
+            corrections = [f"{block_id}：{detail}" for block_id, detail in findings]
+            problems.extend(corrections)
+            needs.append(ResearchNeed(kind=NeedKind.manuscript_revision, owner="writing",
+                statement="逐段修订稿件中可定位的引语、归因或论证问题",
+                why="写作校对发现具体段落需要核对或修改", acceptance=corrections,
+                hints={"focus_blocks": list(dict.fromkeys(block for block, _ in findings)),
+                       "trigger_id": stable_id("writing-check", *corrections)}))
         if packet.is_revision() and targeted_revision:
             needs.insert(0, ResearchNeed(
                 kind=NeedKind.review,
@@ -305,6 +318,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             return None, "标题/摘要修订模型不可用或预算已耗尽"
         prompt = ("仅修订指定的论文标题/摘要字段。正文、公式、表格、引用及其他字段只读，不能修改。\n"
             + json.dumps({"allowed_fields": fields, "current": {key: getattr(prior, key) for key in fields},
+                "acceptance": task.acceptance_criteria,
                 "issues": [issue for issue in packet.review_issues if _metadata_revision_fields(prior, issue)],
                 "body_context": [_section_overview(section.to_dict()) for section in prior.sections
                                  if section.role != "references"]}, ensure_ascii=False)
@@ -486,7 +500,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             messages = [
                 SystemMessage(content=self.SYSTEM),
                 HumanMessage(content="只局部修订给定正文块，保持科学对象身份和证据边界。不得改写全稿。\n"
-                    + json.dumps({"objective": task.objective, "issues": packet.review_issues,
+                    + json.dumps({"objective": task.objective, "acceptance": task.acceptance_criteria, "issues": packet.review_issues,
                                   "blocks": [b.to_dict() for b in targets], "section_context": neighbors}, ensure_ascii=False)
                     + "\n本批各块可核对的当前命题版本：" + json.dumps(reviewed_claims, ensure_ascii=False)
                     + ("\n对照修正后的推论核查摘要。如原摘要仍相符，返回 abstract_checked=true；如需修订，返回完整的顶层 abstract。原摘要："
@@ -1087,7 +1101,19 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         from src.publication.references import author_metadata_problems
         withdrawn = {gap.get('source_id') for gap in manuscript.gaps
                      if gap.get('kind') == 'ineligible_reference' and gap.get('source_id')}
-        sources = {str(row.get('source_id') or row.get('id')):row for row in packet.sources}
+        sources = _source_documents(packet.sources)
+        cited = {ref.id for section in manuscript.sections if section.role != "references"
+                 for block in section.blocks for kind, ref in zip(block.ref_kinds, block.refs) if kind == "source"}
+        for source_id in sorted(cited):
+            row = sources.get(source_id, {})
+            if (row.get("publication_type") == "journal-article" and row.get("doi")
+                    and not any(row.get(field) for field in ("volume", "issue", "pages"))):
+                needs.append(ResearchNeed(kind=NeedKind.more_sources, owner="evidence",
+                    statement="核对已引期刊文章的卷期、页码或文章号", why=str(row.get("title") or source_id),
+                    acceptance=["依 DOI 匹配正式出版记录，补录可核准字段；在线优先或无卷期时按实际记录保留"],
+                    blocked_refs=[ObjectRef(id=source_id)], hints={"root_cause_kind":"citation",
+                        "repair_action":"verify_source", "metadata_only":True, "focus_blocks":[source_id],
+                        "trigger_id":"journal-locator:" + source_id}, blocking=False))
         for source_id in sorted(withdrawn):
             if author_metadata_problems(sources.get(source_id, {})):
                 needs.append(ResearchNeed(kind=NeedKind.more_sources, owner='evidence',

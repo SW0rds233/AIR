@@ -450,7 +450,7 @@ def delivery_gate(manuscript: str, snapshot: ResearchSnapshot,
         unresolved.append("没有任何已确定结论 (快照里没有命题), 只能作为研究备忘录导出")
     elif not any(c.status == ClaimStatus.supported for c in snapshot.claims) \
             and not any(c.status == ClaimStatus.refuted for c in snapshot.claims):
-        unresolved.append("没有任何已确定结论, 只能作为研究备忘录导出")
+        unresolved.append(f"已登记 {len(snapshot.claims)} 条命题，没有任何已确定结论，只能作为研究备忘录导出")
 
     if theory_gate is not None and not theory_gate.passed:
         unresolved.append("研究有效性门槛未通过, 只能作为研究备忘录/条件性报告导出")
