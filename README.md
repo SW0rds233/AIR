@@ -167,7 +167,7 @@ cp .env.example .env             # Windows: copy .env.example .env
 | `LLM_TIMEOUT` | 单次模型请求上限，仍受任务及运行剩余时间约束 | `300` 秒 |
 | `LLM_MAX_RETRIES` | SDK 层兼容配置，固定为 0；重试由共享网络预算管理，避免多层叠加 | `0` |
 | `TASK_MAX_WALL_SECONDS` | 单次任务执行窗口；写作、审阅可以从检查点续跑 | `600` 秒 |
-| `WRITING_TASK_MAX_WALL_SECONDS` / `REVIEW_TASK_MAX_WALL_SECONDS` | 可选角色执行窗口；未设置时沿用任务窗口 | 未设置 |
+| `WRITING_TASK_MAX_WALL_SECONDS` / `REVIEW_TASK_MAX_WALL_SECONDS` | 写作和审阅的单次执行窗口，受整轮剩余时间约束 | 通用窗口的 2 倍 / 3 倍 |
 | `RESEARCH_MAX_TOKENS` / `RESEARCH_MAX_COST_USD` / `RESEARCH_MAX_WALL_SECONDS` | 整轮 token、费用及累计活跃研究时间上限；恢复不重置已用量 | `0` 表示不限 |
 
 `review_threshold` 和 `max_review_revisions` 是请求参数；未指定修订次数时使用 `MAX_REVISIONS`（默认 1），显式指定 0 表示不自动修订，仍须审阅已有完整稿件。旧的 `STAGNATION_LIMIT`、`THEORY_PROPOSER*` 不再作为当前团队图的配置入口。
@@ -308,7 +308,7 @@ DeepSeek 等不提供 embedding API 时 RAG 自动降级（主流程不受影响
 推理模型审稿/写作耗时长，调大 `LLM_TIMEOUT`（默认 900s）；网络波动会自动重试 `LLM_MAX_RETRIES` 次。
 
 **8. 中断后如何继续**
-Web 界面顶部「历史会话」→ 未完成会话点「继续」。CLI 是一次性启动入口，目前不提供续跑参数；请勿把再次调用 CLI 当作恢复旧会话。
+Web 界面顶部「历史会话」会显示各次运行的状态。原会话仍在运行、等待答复，或保留了可恢复的团队检查点且剩余预算允许时，可点「继续」。部分完成的会话也可随时回看。新研究输入框需要具体题面，单独输入「继续」会提示打开历史会话。CLI 是一次性启动入口。
 
 **9. 没有生成 PDF，只有 .tex**
 需本机安装 LaTeX（MiKTeX / TeX Live）并提供 `xelatex`；首次编译拉取 ctexart 等包可能超时，重试或更换网络。

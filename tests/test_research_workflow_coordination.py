@@ -152,17 +152,20 @@ def test_task_window_checkpoint_continues_then_reaches_independent_review():
     from src.publication.manuscript_state import manuscript_identity
 
     brief = ResearchBrief(main_question="星网渔业", deliverables=["full_paper"])
-    writer = AgentTask(agent="writing", objective="写稿")
+    from src.utils.network_budget import evidence_model_limit
+    source = AgentTask(agent="evidence", objective="未执行的补检索")
+    writer = AgentTask(agent="writing", objective="写稿", depends_on=[source.task_id])
     reviewer = AgentTask(agent="review", objective="审稿", depends_on=[writer.task_id])
     plan = TeamPlan()
-    for task in (writer, reviewer):
+    for task in (source, writer, reviewer):
         plan.add_task(task)
     team = TeamRun.__new__(TeamRun)
     team.loop = TeamLoopState(brief=brief, plan=plan)
     team.outcome = TeamRunOutcome(run_id="r")
     team.prepare = lambda: None
     team.cancel = CancelToken()
-    team.runtime = SimpleNamespace(run_budget=None, emit=lambda *args: None)
+    team.runtime = SimpleNamespace(run_budget=None, emit=lambda *args: None,
+                                   network_state=SimpleNamespace(evidence_model_attempts=evidence_model_limit()))
     team.max_rounds, team.max_review_revisions = 12, 2
     team.supervisor = SupervisorAgent()
     team.save_state = lambda **kwargs: True

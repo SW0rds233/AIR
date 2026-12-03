@@ -678,7 +678,9 @@ class AgentRuntime:
         from src.utils.network_budget import current_budget, evidence_model_limit
         task_budget = current_budget()
         if (task_budget and task_budget.role == "evidence"
-                and task_budget.state.evidence_model_attempts >= evidence_model_limit()):
+                and (task_budget.state.evidence_model_attempts >= evidence_model_limit()
+                     or (task_budget.evidence_task_allowance
+                         and task_budget.logical_model_calls >= task_budget.evidence_task_allowance))):
             return False
         return self._resolve_llm(stage or "supervisor") is not None
 

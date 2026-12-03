@@ -97,18 +97,22 @@ def write_review_plan(*, project_id: str, problem_id: str, run_id: str, plan: di
 
 
 def write_run_progress(store: Any, *, project_id: str, problem_id: str,
-                       run_id: str, task: Any, result: Any) -> Path:
+                       run_id: str, task: Any, result: Any, written_files: list[str] | None = None) -> Path:
     """After each committed task, publish readable, non-authoritative views."""
     root = progress_dir(project_id, run_id)
-    kinds = ("evidence", "model", "claim", "obligation", "verification",
+    def publish(path: Path, content: str) -> None:
+        _atomic_text(path, content)
+        if written_files is not None:
+            written_files.append(path.name)
+
+    kinds = ("evidence", "evidence_link", "model", "claim", "obligation", "verification",
              "validation_plan", "figure", "review_issue", "manuscript")
     counts: dict[str, int] = {}
     for kind in kinds:
-        rows = object_rows(store, kind, limit=100, run_id=run_id)
+        rows = object_rows(store, kind, limit=None, run_id=run_id)
         counts[kind] = len(rows)
         if rows:
-            _atomic_text(root / f"{kind}.json",
-                         json.dumps(rows, ensure_ascii=False, indent=2))
+            publish(root / f"{kind}.json", json.dumps(rows, ensure_ascii=False, indent=2))
         if kind == "manuscript" and rows:
             from src.agents.writing import render_markdown
             from src.publication.manuscript_state import manuscript_identity
@@ -117,7 +121,7 @@ def write_run_progress(store: Any, *, project_id: str, problem_id: str,
             payload = rows[-1].get("manuscript") or rows[-1]
             manuscript = Manuscript.model_validate(
                 {key: value for key, value in payload.items() if not key.startswith("_")})
-            _atomic_text(root / "manuscript-draft.md", render_markdown(manuscript))
+            publish(root / "manuscript-draft.md", render_markdown(manuscript))
             history_path = root / "manuscript-history.json"
             if task.agent == "writing" or not history_path.is_file():
                 history = []
@@ -131,7 +135,7 @@ def write_run_progress(store: Any, *, project_id: str, problem_id: str,
                 # and its revisions. Keep their original identities for auditing.
                 history.sort(key=lambda row: (row.get("_submitted_at", ""),
                                               row.get("version", 1), row["_storage_revision"]))
-                _atomic_text(history_path, json.dumps(history, ensure_ascii=False, indent=2))
+                publish(history_path, json.dumps(history, ensure_ascii=False, indent=2))
     report = {
         "project_id": project_id, "problem_id": problem_id, "run_id": run_id,
         "latest_task": {"task_id": task.task_id, "agent": task.agent,
@@ -144,28 +148,33 @@ def write_run_progress(store: Any, *, project_id: str, problem_id: str,
     if task.agent == "review":
         attempt_path = root / "review-attempt.json"
         if result.payload.get("reviewed_manuscript") or not attempt_path.is_file():
-            _atomic_text(attempt_path, json.dumps(dict(result.payload or {}), ensure_ascii=False, indent=2))
+            publish(attempt_path, json.dumps(dict(result.payload or {}), ensure_ascii=False, indent=2))
         if result.payload.get("semantic_reviewed"):
-            _atomic_text(root / "review-report.json",
+            publish(root / "review-report.json",
                          json.dumps(dict(result.payload), ensure_ascii=False, indent=2))
     if task.agent == "writing" and result.payload.get("checkpoint_progress"):
         progress = dict(result.payload["checkpoint_progress"])
         progress["state"] = "incomplete"
-        _atomic_text(root / "writing-progress.json", json.dumps(progress, ensure_ascii=False, indent=2))
+        publish(root / "writing-progress.json", json.dumps(progress, ensure_ascii=False, indent=2))
         from src.publication.writing_checkpoints import WritingCheckpointService
         draft = WritingCheckpointService(store, problem_id=problem_id, run_id=run_id).load(progress["signature"])
         if draft:
-            _atomic_text(root / "writing-sections.json", json.dumps({
-                "note": "可续写的章节检查点，尚非最终论文或通过审阅的成果", **draft}, ensure_ascii=False, indent=2))
+            publish(root / "writing-sections.json", json.dumps({
+                **draft, "signature": progress["signature"], "run_id": run_id, "problem_id": problem_id,
+                "note": "可续写的章节检查点，尚非最终论文或通过审阅的成果"}, ensure_ascii=False, indent=2))
+            from src.agents.writing import render_markdown, writing_checkpoint_preview
+            preview = writing_checkpoint_preview(draft)
+            if preview is not None:
+                publish(root / "writing-preview.md", render_markdown(preview))
     elif task.agent == "writing" and result.payload.get("manuscript"):
         from src.publication.manuscript_state import manuscript_identity
         draft = result.payload["manuscript"]
         sections = [s for s in draft.get("sections") or [] if s.get("role") != "references"]
-        _atomic_text(root / "writing-progress.json", json.dumps({
+        publish(root / "writing-progress.json", json.dumps({
             "state": "completed", "completed": len(sections), "total": len(sections),
             "metadata_completed": True, "document_kind": draft.get("document_kind", "paper"),
             "manuscript": manuscript_identity(draft), "semantic_reviewed": False}, ensure_ascii=False, indent=2))
-        _atomic_text(root / "writing-sections.json", json.dumps({
+        publish(root / "writing-sections.json", json.dumps({
             "note": "稿件已组装，权威正文见 manuscript.json；尚需独立审阅", "sections": sections}, ensure_ascii=False, indent=2))
     if (root / "review-report.json").is_file():
         try:
@@ -179,5 +188,5 @@ def write_run_progress(store: Any, *, project_id: str, problem_id: str,
             report["review"] = attempt
         except (OSError, ValueError):
             pass
-    _atomic_text(root / "progress.json", json.dumps(report, ensure_ascii=False, indent=2))
+    publish(root / "progress.json", json.dumps(report, ensure_ascii=False, indent=2))
     return root

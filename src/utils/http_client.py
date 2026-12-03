@@ -40,6 +40,7 @@ class CircuitBreaker:
         self.threshold = threshold
         self.cooldown = cooldown
         self._failures: dict[str, int] = {}
+        self._rate_limits: dict[str, int] = {}
         self._open_until: dict[str, float] = {}
         # 每个主机的失败原因分布 (用于断路器开启时区分 429/超时/连接失败)
         self._failure_reasons: dict[str, dict[str, int]] = {}
@@ -51,11 +52,20 @@ class CircuitBreaker:
 
     def success(self, host: str):
         self._failures[host] = 0
+        self._rate_limits.pop(host, None)
         self._failure_reasons.pop(host, None)
         self._open_until.pop(host, None)
 
-    def rate_limited(self, host: str, wait: float):
-        self._open_until[host] = max(self._open_until.get(host, 0), time.monotonic() + wait)
+    def rate_limited(self, host: str, wait: float) -> float:
+        now = time.monotonic()
+        strikes = self._rate_limits.get(host, 0)
+        if self.allow(host):  # Concurrent responses in the same cooldown count as one probe.
+            self._rate_limits[host] = min(strikes + 1, 8)
+        strikes = self._rate_limits.get(host, 1)
+        if strikes > 1:
+            wait = max(wait, min(900.0, self.cooldown * 2 ** (strikes - 1)))
+        self._open_until[host] = max(self._open_until.get(host, 0), now + wait)
+        return self._open_until[host] - now
 
     def failure(self, host: str, reason: str = ""):
         count = self._failures.get(host, 0) + 1
@@ -220,8 +230,7 @@ def get_with_retry(
                 method, url, timeout=httpx.Timeout(connect, read=read, write=write, pool=connect),
                 **kwargs), timeout=min(connect + read + write, 120), phase="http", failure_scope=host)
             if resp.status_code == 429:
-                wait = _retry_after(resp)
-                _breaker.rate_limited(host, wait)
+                wait = _breaker.rate_limited(host, _retry_after(resp))
                 phase_event("http_rate_limited", host=host, status=429,
                             retry_after_seconds=wait, action="skip_host")
                 if raise_on_status:
@@ -284,6 +293,7 @@ def head_with_retry(
 def reset_circuit_breaker():
     """重置断路器状态（用于测试）"""
     _breaker._failures.clear()
+    _breaker._rate_limits.clear()
     _breaker._open_until.clear()
     _breaker._failure_reasons.clear()
 

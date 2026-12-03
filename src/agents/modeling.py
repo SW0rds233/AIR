@@ -96,6 +96,11 @@ class ModelingAgent(AgentBase):
         parse_note = ""
         from src.research.classification import is_formal_question
 
+        target_id, version = task.hints.get("claim_id"), task.hints.get("claim_version")
+        if target_id and version is not None and not any(
+                row.get("id") == target_id and row.get("version", 1) == version
+                for row in context.objects.get("claim") or []):
+            return self.blocked(task, "建模所针对的命题版本已变化，需依据新版本的判读重新比较", usage=usage)
         question = str((context.objects.get("brief") or [{}])[0].get("main_question")
                        or context.request)
         grounded_evidence = _model_grounding_evidence(context)
@@ -207,6 +212,8 @@ class ModelingAgent(AgentBase):
         known_claim_ids = {str(row["id"]) for row in claim_rows}
         for index, model in enumerate(candidates):
             model = normalise_model_candidate(model)
+            # This path proposes conditional models. Selection requires the independent evidence comparison above.
+            model["selected"] = False
             model["question_ids"] = question_ids_for(model, task, context)
             claim_id = str(model.get('claim_id') or '')
             if claim_id and claim_id not in known_claim_ids:
@@ -343,6 +350,7 @@ class ModelingAgent(AgentBase):
                         if mentions(anchors, f"{item.title} {item.excerpt}")]
         grounded_ids = {str(row.get("id")) for row in _model_grounding_evidence(context)
                         if _has_checked_support(row) and row.get("claim_id") == claim.id
+                        and row.get("support_scope", "claim") == "claim"
                         and row.get("claim_version", 1) == claim.version}
         evidence = [item for item in evidence if item.id in grounded_ids]
         if is_theoretical_claim(claim) or (is_formal_question(question) and not has_empirical_context(claim)):
@@ -517,7 +525,8 @@ def _modelling_subject(context: ContextPack, task: AgentTask | None = None):
     与 `ReasoningAgent` 的还原口径一致: 图状态只放引用, 角色侧按引用重建领域对象,
     因此内核只接受领域对象 (类型层面保证它不会被喂进自由文本当命题)。
     """
-    from src.research.schemas import Claim, SourceEvidence
+    from src.research.schemas import Claim
+    from src.research.snapshot import _evidence_of
 
     claim: Claim | None = None
     rows = list(context.objects.get("claim") or [])
@@ -526,6 +535,14 @@ def _modelling_subject(context: ContextPack, task: AgentTask | None = None):
                                                 if any(row.get("id") == ref.id for row in rows)]
     if requested_ids:
         rows = [row for row in rows if row.get("id") in requested_ids]
+    else:
+        question_ids = set(question_ids_for({}, task, context)) if task else set()
+        if question_ids:
+            rows = [row for row in rows if question_ids.intersection(row.get("question_ids") or [])]
+        supported = {(row.get("claim_id"), row.get("claim_version", 1))
+                     for row in _model_grounding_evidence(context)
+                     if row.get("support_scope", "claim") == "claim" and _has_checked_support(row)}
+        rows.sort(key=lambda row: (row.get("id"), row.get("version", 1)) not in supported)
     for row in rows:
         candidate = _parse(Claim, row)
         if candidate is not None and candidate.statement:
@@ -533,9 +550,14 @@ def _modelling_subject(context: ContextPack, task: AgentTask | None = None):
             break
     if claim is None:
         return None, []
-    evidence = [e for e in (_parse(SourceEvidence, row)
-                            for row in context.objects.get("evidence") or [])
-                if e is not None and e.excerpt]
+    evidence = []
+    for row in context.objects.get("evidence") or []:
+        try:
+            item = _evidence_of(row)
+        except (TypeError, ValueError):
+            continue
+        if item.excerpt:
+            evidence.append(item)
     return claim, evidence
 
 

@@ -9,6 +9,7 @@ import {
   type HistoryLogEntry,
 } from './views/project-navigation';
 import { artifactNameFromPath, basename } from './views/artifacts';
+import { isResumable, statusLabel } from './views/conversation';
 import {
   ENDPOINTS,
   client as defaultApi,
@@ -152,12 +153,13 @@ export function createSessionController(deps: SessionDeps): SessionController {
       renderHistoryToLog(rec);
       deps.switchTab('workbench');
       if (req.project_id) deps.refreshWorkbench();
-      if (forceResume || (rec.status || '') !== 'done') {
+      const canResume = isResumable(rec.status, rec.resumable);
+      if (canResume && (forceResume || rec.active === true)) {
         resumeSession(sid);
       } else {
         dispatch({ type: 'selection/patch', patch: { threadId: '' } });
         deps.setMode('idle');
-        deps.setStatus(rec.summary?.delivery_accepted ? '交付通过' : '本轮运行结束', 'done');
+        deps.setStatus(rec.summary?.delivery_accepted ? '交付通过' : statusLabel(rec.status), rec.status || 'done');
       }
     }).catch(() => { if (navigation === visit) deps.addMsg('加载历史会话失败', 'msg-error'); });
   }
@@ -173,7 +175,8 @@ export function createSessionController(deps: SessionDeps): SessionController {
     if (!log) return;
     log.innerHTML = '';
     deps.addMsg('[历史会话] ' + (rec.topic || rec.session_id || ''), 'msg-agent');
-    const html = conversationEntries(rec, true).map((entry: HistoryLogEntry) => entry.html).join('');
+    const html = conversationEntries(rec, rec.active === true && rec.status === 'waiting')
+      .map((entry: HistoryLogEntry) => entry.html).join('');
     if (html) log.insertAdjacentHTML('beforeend', html);
     log.scrollTop = log.scrollHeight;
   }
@@ -291,7 +294,11 @@ export function createSessionController(deps: SessionDeps): SessionController {
   // 结束 / 停止 / 删除
   function onDone(state: any) {
     const accepted = state?.delivery_accepted === true || state?.delivery?.accepted === true;
-    deps.setStatus(state?.error ? '运行出错' : accepted ? '交付通过' : '本轮运行结束', state?.error ? 'error' : 'done');
+    const outcome = state?.summary?.status;
+    const incomplete = ['partial', 'interrupted'].includes(outcome);
+    const label = incomplete ? statusLabel(outcome) : '本轮运行结束';
+    deps.setStatus(state?.error ? '运行出错' : accepted ? '交付通过' : label, state?.error ? 'error' : incomplete ? outcome : 'done');
+    if (state?.resumable) deps.addMsg('本轮进度已保存，可从历史会话选择“继续”。', 'msg-agent');
     if (state && state.error) {
       deps.addMsg('错误: ' + state.error, 'msg-error');
     } else if (state) {

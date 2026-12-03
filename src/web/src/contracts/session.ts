@@ -9,7 +9,7 @@
 /** 服务端引擎标识 (仅用于显示; 前端不据此分支任何行为)。 */
 export type EngineId = string;
 
-export type RunStatus = 'idle' | 'running' | 'waiting' | 'done' | 'stopped' | 'error';
+export type RunStatus = 'idle' | 'running' | 'waiting' | 'done' | 'stopped' | 'error' | 'partial' | 'interrupted';
 
 /** SSE 事件 (后端 `/api/sessions/{id}/events`)。 */
 export interface SessionEvent {

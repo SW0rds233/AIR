@@ -396,6 +396,10 @@ class SupervisorAgent:
         输入精确时保持用户的定义与边界; 输入仅是方向时提出少量有区别的路线
 。未知字段**保留为未知**并列出 —— 不因一个关键词强行设定类型。
         """
+        from src.research.query_planner import CONTINUE_GUIDANCE, continuation_only
+
+        if continuation_only(request, attachment_text):
+            raise ValueError(CONTINUE_GUIDANCE)
         main_question = _compose_main_question(request, attachment_text)
         attachment_question = _compose_main_question("", attachment_text)
         kinds, deliverables, basis = classify_request(main_question)
@@ -717,12 +721,13 @@ class SupervisorAgent:
         evidence_count = sum(r.agent == "evidence" for r in results.values())
         # 逻辑调用数由 NetworkState 统一记账; 重试不重复消耗额度。
         # 旧结果载荷只有 model_attempts, 作为兼容口径保留读取。
-        calls_used = evidence_model_calls or sum(
+        calls_used = max(evidence_model_calls, sum(
             int(r.payload.get("model_calls", r.payload.get("model_attempts", r.usage.llm_calls)))
-            for r in results.values() if r.agent == "evidence")
+            for r in results.values() if r.agent == "evidence"))
         from src.utils.network_budget import evidence_model_limit
-        evidence_exhausted = evidence_count >= 8 or calls_used >= evidence_model_limit()
-        evidence_slots = max(0, 8 - evidence_count)
+        from src.agents.research_focus import EVIDENCE_TASK_LIMIT
+        evidence_exhausted = evidence_count >= EVIDENCE_TASK_LIMIT or calls_used >= evidence_model_limit()
+        evidence_slots = 0 if evidence_exhausted else EVIDENCE_TASK_LIMIT - evidence_count
         from src.agents.citation_repair import metadata_repair
         # This lane has no LLM calls and a separate small run cap. It never
         # reopens bulk retrieval after the evidence model budget is exhausted.
@@ -797,24 +802,8 @@ class SupervisorAgent:
             return SupervisorDecision(decision=DecisionKind.stop_with_report,
                                       reason="运行被停止", note="已封存已有成果")
         deferred_ids = {tid for tid, result in results.items() if result.pending_resume}
-        if deferred_ids:
-            retry_keys = set(pending_retries)
-            resume_ready = [tid for tid in plan.ready(set(results) - deferred_ids, running_set)
-                            if tid in deferred_ids and plan_keys.get(tid) in retry_keys]
-            if resume_ready:
-                tasks, skipped = self._tasks_for(plan, resume_ready, remaining_budget)
-                if tasks:
-                    return SupervisorDecision(decision=DecisionKind.dispatch, tasks=tasks,
-                        reason="恢复暂缓任务，保留已提交成果后补做未完成步骤")
-            return SupervisorDecision(decision=DecisionKind.stop_with_report,
-                reason="网络或等待预算受限，研究未完成（可恢复）",
-                note="待恢复任务: " + ", ".join(sorted(deferred_ids)))
-        if delivered:
-            return SupervisorDecision(decision=DecisionKind.deliver,
-                                      reason="交付条件已满足")
-
-        # Finished (including blocked) prerequisites release downstream work. In
-        # particular, a ready manuscript/review must not wait for an endless need queue.
+        # A skipped prerequisite releases the dependency without being counted
+        # as a research result. All dispatch paths use the same release rules.
         attempted_keys = {_assignment_key(brief, result.agent, _objective_of(task_id))
                           for task_id, result in results.items()
                           if result.agent and _objective_of(task_id)}
@@ -824,7 +813,49 @@ class SupervisorAgent:
                     if (row.get("agent") == "evidence" and evidence_exhausted)
                     or (row.get("agent") == "figures" and not self.enable_figures)
                     or (row.get("agent") == "reasoning" and not reasoning_allowed(row.get("hints") or {}))}
-        ready_ids = set(plan.ready(settled, running_set))
+        deferred_keys = {plan_keys[tid] for tid in deferred_ids if tid in plan_keys}
+        settled.difference_update(tid for tid, key in plan_keys.items() if key in deferred_keys and tid not in done_ids)
+        ready = plan.ready(settled, running_set)
+        ready_ids = set(ready)
+        retry_keys = set(pending_retries)
+        if deferred_ids:
+            permitted = {tid for tid in deferred_ids if plan_keys.get(tid) in retry_keys}
+            budget_limits = remaining_budget.exhausted_reasons() if remaining_budget else []
+            if budget_limits:
+                return SupervisorDecision(decision=DecisionKind.stop_with_report, reason="运行总预算已耗尽",
+                                          note=", ".join(budget_limits))
+            resume_ids = [tid for tid in ready if tid in permitted]
+            if resume_ids:
+                tasks, skipped = self._tasks_for(plan, resume_ids, remaining_budget)
+                if tasks:
+                    return SupervisorDecision(decision=DecisionKind.dispatch, tasks=tasks,
+                        reason="恢复暂缓任务，保留已提交成果后补做未完成步骤")
+                return SupervisorDecision(decision=DecisionKind.stop_with_report,
+                    reason="续跑任务记录无法派发", note="；".join(skipped))
+            missing = {tid: [dep for dep in plan.edges.get(tid, []) if dep not in settled]
+                       for tid in sorted(permitted)}
+            blocked = [f"{tid} 等待 {', '.join(deps)}" for tid, deps in missing.items() if deps]
+            if blocked:
+                return SupervisorDecision(decision=DecisionKind.stop_with_report,
+                    reason="续跑所需的前置依赖尚未满足", note="；".join(blocked))
+            if permitted & running_set:
+                return SupervisorDecision(decision=DecisionKind.wait, reason="恢复任务正在执行")
+            if not deferred_ids.intersection(plan_keys):
+                return SupervisorDecision(decision=DecisionKind.stop_with_report,
+                    reason="研究计划缺少待恢复任务", note=", ".join(sorted(deferred_ids)))
+            reasons = {"network": "模型或网络服务暂不可用", "deadline": "任务执行窗口已用尽",
+                       "budget": "任务预算已用尽", "watchdog_gap": "任务执行被中断"}
+            details = []
+            for tid in sorted(deferred_ids):
+                result = results[tid]
+                cause = result.payload.get("deferred_reason") or result.failure_reason or result.summary
+                details.append(f"{tid}：{cause or '任务尚未完成'}")
+            kinds = {results[tid].payload.get("deferred_kind") for tid in deferred_ids}
+            reason = reasons.get(next(iter(kinds))) if len(kinds) == 1 else None
+            return SupervisorDecision(decision=DecisionKind.stop_with_report,
+                reason=f"{reason or '暂缓任务等待继续运行'}（可恢复）", note="；".join(details))
+        if delivered:
+            return SupervisorDecision(decision=DecisionKind.deliver, reason="交付条件已满足")
         # A literature/citation need may request a first draft without any plan
         # dependencies. Give the agreed scientific questions their turn first.
         first_draft = not any(r.agent == "writing" and r.outcome in
@@ -886,6 +917,16 @@ class SupervisorAgent:
             if admitted:
                 return SupervisorDecision(decision=DecisionKind.dispatch, tasks=admitted,
                                           reason="先完成依赖已满足的计划内研究子问题")
+            pending_sources = [row["task_id"] for row in plan.tasks
+                               if row["task_id"] in ready_ids and row["agent"] == "evidence"
+                               and (row.get("hints") or {}).get("question_purpose") == "research"
+                               and plan_keys[row["task_id"]] not in dispatched_keys]
+            source_tasks, _ = self._tasks_for(plan, pending_sources[:evidence_slots], remaining_budget)
+            if source_tasks:
+                for task in source_tasks:
+                    task.hints["planned_science"] = True
+                return SupervisorDecision(decision=DecisionKind.dispatch, tasks=source_tasks,
+                    reason="先检索研究计划中尚未执行的证据子问题")
         closing = [row["task_id"] for row in plan.tasks
                    if row.get("agent") in {"writing", "review"}
                    and row["task_id"] in ready_ids and row["task_id"] not in completed
@@ -1026,26 +1067,7 @@ class SupervisorAgent:
         # 过滤用**"角色+目标"键**而不是任务 id: 补派任务会拿到新 task_id, 用 id 过滤
         # 会把"已尝试过的那件事"再派一遍, 同时把"已完成"误判成"没做过"。
         # 依赖判定也按同一把尺子 —— 否则补派成功解锁不了下游.
-        retry_keys = {str(k) for k in pending_retries if k}
-        attempted_keys = {_assignment_key(brief, result.agent, _objective_of(task_id))
-                          for task_id, result in results.items()
-                          if result.agent and _objective_of(task_id)}
-        # 依赖判定用 `settled`: **已尝试过**的任务不再阻塞下游。
-        # 与"完成"不同: 任务失败/受阻后它自己不会被重派 (由上面的闸门保证), 但下游
-        # 不能永远等一个已经确定失败的前置。否则"补检索受阻 → 写作永不派发"会让整个
-        # 交付卡死。依赖阻塞只针对**还没跑过**的任务。
-        settled = completed | {tid for tid, key in plan_keys.items()
-                               if key and key in attempted_keys}
-        # 目标文本可能变化；有成果记录即表示前置任务已经尝试过。
-        settled |= {tid for tid in results if tid in plan_keys}
-        if evidence_exhausted:
-            # Exhausted research may remain unresolved, but must not starve the manuscript.
-            settled |= {row["task_id"] for row in plan.tasks if row.get("agent") == "evidence"}
-        settled |= {row["task_id"] for row in plan.tasks if row.get("agent") == "reasoning"
-                    and not reasoning_allowed(row.get("hints") or {})}
-        settled |= {row["task_id"] for row in plan.tasks
-                    if row.get("agent") == "figures" and not self.enable_figures}
-        ready = [t for t in plan.ready(settled, running_set)
+        ready = [t for t in ready
                  if t not in completed
                  and not (first_draft and pending_science and t in publishing_ids)
                  and not any(row.get("task_id") == t and row.get("agent") == "figures"

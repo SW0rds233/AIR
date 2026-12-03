@@ -166,7 +166,7 @@ def _review_before_delivery(state, task_order, max_revisions, max_rounds, remain
     from src.agents.review import _revision_need
     review_context = ContextPack(objects={"manuscript": [verdict.get("reviewed_manuscript") or {}]})
     need = _revision_need(review_context, issues, {"decision": "revision", **verdict})
-    return AgentTask(agent="writing", objective="按最后一轮审阅修订相关章节并重新提交审阅",
+    return AgentTask(agent="writing", budget=task_budget_for("writing"), objective="按最后一轮审阅修订相关章节并重新提交审阅",
         hints={**need.hints, "need_kind": "manuscript_revision", "review_task_id": review_id},
         acceptance_criteria=need.acceptance), ""
 
@@ -204,6 +204,14 @@ class TeamLoopState:
     watchdog_recoveries: int = 0
     stop_reason: str = ""
     finished: bool = False
+
+    def can_resume(self, max_rounds: int, status: str = "") -> bool:
+        if not self.brief or not self.plan or self.rounds >= max_rounds:
+            return False
+        return not self.finished or status == "waiting_user" or any(
+            (result := self.results.get(row.get("task_id"))) and result.pending_resume
+            for row in self.plan.tasks
+        )
 
     def snapshot(self) -> dict[str, Any]:
         """给会话引擎/界面用的**只读摘要** (不含正文, 只含身份与状态)。"""
@@ -562,7 +570,7 @@ class TeamRun:
                 spec=self.task_store.store.get("spec", self.problem_id))
             self.runtime.emit("progress_saved", {
                 "stage": "planned", "path": str(root),
-                "files": ["brief.json", "plan.json", "research_spec.json"]})
+                "files": ["brief.json", "plan.json", "research_spec.json", "progress.json"]})
         except Exception as e:  # noqa: BLE001 - presentation must not block research
             self.runtime.emit("progress_export_failed", {
                 "stage": "planned", "reason": f"{type(e).__name__}: {e}"})
@@ -686,7 +694,7 @@ class TeamRun:
                 pass  # Repair the reviewed claim before verification, synthesis and review.
             elif closing and not synthesis_tried and (writer_pos < 0 or research_pos > writer_pos):
                 decision = SupervisorDecision(decision=DecisionKind.dispatch,
-                    tasks=[AgentTask(agent="writing", objective="汇总最终推导、证据边界与可执行实验建议，提交完整稿件供独立审阅",
+                    tasks=[AgentTask(agent="writing", budget=task_budget_for("writing"), objective="汇总最终推导、证据边界与可执行实验建议，提交完整稿件供独立审阅",
                         hints={"closing_synthesis": True},
                         acceptance_criteria=["区分已核验定理、定义、模型假设和未决问题；不得将待验证建议写成已执行结果"])],
                     reason="预留收尾轮次，停止扩展研究需求并综合已有成果")
@@ -836,7 +844,8 @@ class TeamRun:
             return False
 
         # stop_with_report
-        self._finish(state, decision.reason, status=TaskStatus.partial.value)
+        stop_reason = "；".join(part for part in (decision.reason, decision.note) if part)
+        self._finish(state, stop_reason, status=TaskStatus.partial.value)
         return False
 
     def _recheck_evidence(self, parent: AgentTask, result: AgentResult,
@@ -922,7 +931,7 @@ class TeamRun:
         try:
             assessment = assess_delivery(
                 store, project_id=self.project_id, problem_id=self.problem_id,
-                run_id=self.run_id, manuscript_md=manuscript_markdown(store, problem_id=self.problem_id),
+                run_id=self.run_id, manuscript_md=manuscript_markdown(store, problem_id=self.problem_id, run_id=self.run_id),
                 research_questions=(research_questions_from_brief(self.outcome.brief.to_dict()) or None
                                     if hasattr(self.outcome.brief, "to_dict") else None),
                 compile_status="deferred",
@@ -1014,6 +1023,11 @@ class TeamRun:
             task.source_policy = self.source_policy
         if task.agent == "review":
             task.hints["review_threshold"] = self.review_threshold
+        if task.agent == "evidence":
+            from src.agents.research_focus import EVIDENCE_TASK_LIMIT
+
+            used_slots = sum(r.agent == "evidence" and tid != task.task_id for tid, r in results.items())
+            task.hints["evidence_slots_remaining"] = max(1, EVIDENCE_TASK_LIMIT - used_slots)
         if "max_wall_seconds" not in task.budget.model_fields_set:
             task.budget.max_wall_seconds = task_budget_for(task.agent).max_wall_seconds
         run_budget = getattr(getattr(self, "runtime", None), "run_budget", None)
@@ -1051,6 +1065,9 @@ class TeamRun:
                         key: measured[key] for key in ("reviewed_manuscript", "review_coverage",
                             "semantic_reviewed", "issues", "partial_finding_ids") if key in measured}
             # Same task, new attempt: keep spent usage without re-committing old changes.
+            result.payload["model_calls"] = sum(int(r.payload.get(
+                "model_calls", r.payload.get("model_attempts", r.usage.llm_calls)))
+                for r in (previous, result))
             result.payload["model_attempts"] = (int(previous.payload.get("model_attempts", previous.usage.llm_calls))
                                                + int(result.payload.get("model_attempts", result.usage.llm_calls)))
             result.usage = previous.usage.merge(result.usage)
@@ -1125,13 +1142,14 @@ class TeamRun:
             try:
                 from src.research.progress import write_run_progress
 
+                written_files = []
                 root = write_run_progress(
                     self.task_store.store, project_id=self.project_id,
                     problem_id=self.problem_id, run_id=self.run_id,
-                    task=task, result=result)
+                    task=task, result=result, written_files=written_files)
                 self.runtime.emit("progress_saved", {
                     "task_id": task.task_id, "agent": task.agent,
-                    "path": str(root), "files": ["progress.json", "manuscript-draft.md"]})
+                    "path": str(root), "files": written_files})
             except Exception as e:  # noqa: BLE001 - a view failure must not roll back committed science
                 self.runtime.emit("progress_export_failed", {
                     "task_id": task.task_id, "reason": f"{type(e).__name__}: {e}"})
@@ -1284,12 +1302,11 @@ class TeamRun:
         主控只能从零重新画像并重新派工, 于是"已提交的动作"会被再做一遍。
         """
         view = self.task_store.recoverable()
-        restored = self._load_loop_state()
-        can_reopen = bool(restored and restored.rounds < self.max_rounds and
-                          any(result.pending_resume for result in restored.results.values()))
+        payload = self._load_run_payload()
+        restored = rebuild_loop_state(payload) if payload else None
         return {"summary": summarize_recovery(view), **view,
                 "loop_state_restorable": restored is not None,
-                "resumable": bool(restored and restored.plan and (not restored.finished or can_reopen))}
+                "resumable": saved_run_resumable(payload, restored)}
 
     # ---- 持久化与恢复 ----
     def save_state(self, *, status: str = "") -> bool:
@@ -1304,6 +1321,7 @@ class TeamRun:
         state = self.loop
         payload: dict[str, Any] = {
             "run_id": self.run_id,
+            "session_id": self.session_id,
             "project_id": self.project_id,
             "problem_id": self.problem_id,
             "spec_version": self.task_store.store.latest_version(KIND_SPEC, self.problem_id),
@@ -1586,7 +1604,7 @@ class TeamRun:
     def reopen_deferred(self) -> bool:
         """Explicit resume re-enables original task identities, never successful tasks."""
         pending = {tid for tid, result in self.loop.results.items() if result.pending_resume}
-        if not pending or self.loop.rounds >= self.max_rounds:
+        if not pending or not self.loop.can_resume(self.max_rounds) or self._budget_exhausted():
             return False
         found = []
         for row in self.loop.plan.tasks:
@@ -1632,6 +1650,7 @@ class TeamRun:
         if restored is None:
             return False
         self.loop = restored
+        self.max_rounds = int(payload.get("max_rounds", self.max_rounds))
         self._elapsed_base = max(0., float(payload.get("elapsed_seconds") or 0.))
         self._clock_started = None
         if isinstance(payload.get("run_budget"), dict):
@@ -1754,6 +1773,21 @@ def rebuild_loop_state(payload: dict[str, Any]) -> TeamLoopState | None:
         return state
     except Exception:  # noqa: BLE001 - 载荷不完整就按不可恢复处理
         return None
+
+
+def saved_run_resumable(payload: dict, loop: TeamLoopState | None = None) -> bool:
+    loop = loop or rebuild_loop_state(payload)
+    try:
+        if not loop or not loop.can_resume(int(payload.get("max_rounds", 24)), payload.get("status", "")):
+            return False
+        if payload.get("run_budget") is None:
+            return True
+        budget = RunBudget.model_validate(payload["run_budget"])
+        limit = budget.total.max_seconds
+        return not budget.exhausted_reasons() and (
+            not limit or float(payload.get("elapsed_seconds") or 0) < limit)
+    except (TypeError, ValueError):
+        return False
 
 
 def make_context_builder(*, brief_getter: Callable[[], ResearchBrief | None],

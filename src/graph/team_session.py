@@ -49,8 +49,10 @@ class TeamApp:
                 return
 
         if inputs is None and self.session.team.loop.brief is None:
-            self.session.team.restore_state()
-        if inputs is None:
+            restored = self.session.team.restore_state()
+            if not restored and (config or {}).get("configurable", {}).get("resume_existing_run"):
+                raise RuntimeError("原运行检查点无法读取，未能恢复会话。")
+        if inputs is None and not self.session._clarification_pending():
             self.session.team.reopen_deferred()
         if self.session._clarification_pending():
             payload = self.session._clarify_payload()
@@ -100,6 +102,8 @@ class TeamApp:
     def get_state(self, config: Any = None) -> Any:
         """终态视图: `_run_session` 只读 `values`, 因此这里给一个最小对象。"""
         summary = self.session.outcome_summary()
+        from src.graph.research_graph import saved_run_resumable
+
         delivery = self.session.team.outcome.delivery
         package = Path(getattr(self.session, "package_dir", "") or "")
         # 交付包目录名就是冻结快照 id (`snap-…`); 会话终态要把它交出去, 否则
@@ -119,6 +123,7 @@ class TeamApp:
             "package_dir": getattr(self.session, "package_dir", ""),
             "snapshot_id": snapshot_id,
             "summary": summary,
+            "resumable": saved_run_resumable(self.session.team._load_run_payload()),
             "project_id": self.session.team.project_id,
             "problem_id": self.session.team.problem_id,
             # 交付摘要的既有字段 (前端契约) 也一并给出: 团队路径没有"研究门槛通过"
@@ -366,10 +371,10 @@ class TeamSession:
 
         store = self.team.task_store.store
         from src.research.snapshot import manuscript_markdown
-        manuscript_md = manuscript_markdown(store, problem_id=self.team.problem_id)
+        manuscript_md = manuscript_markdown(store, problem_id=self.team.problem_id, run_id=self.team.run_id)
         # 先渲染 .tex 并**真编译**: 出版门槛要的是"能不能交付 .pdf"这个事实,
         # 不能用"尚未尝试"占位。
-        manuscript_obj = _manuscript_object(store, problem_id=self.team.problem_id)
+        manuscript_obj = _manuscript_object(store, problem_id=self.team.problem_id, run_id=self.team.run_id)
         figure_sources, figure_warnings = _figure_sources(store, self.team.run_id)
         figure_paths = {figure_id: f"figures/{figure_id}.png"
                         for figure_id in figure_sources}
@@ -470,6 +475,7 @@ class TeamSession:
             _copy_figure_assets(package, figure_sources, figure_warnings)
         except Exception as e:  # noqa: BLE001 - 图文件必须真实进入交付包
             raise ExportError(f"图表打包失败: {type(e).__name__}: {e}") from e
+        checkpoint = self._export_writing_checkpoint(package) if manuscript_obj is None else None
         if tex_text:
             compile_status, compile_log = self._compile_package(package, tex_text)
             # 编译结论要**回头改写**交付等级: 出版层产物是在第一次评估之后才落盘的,
@@ -488,6 +494,8 @@ class TeamSession:
         package_notes = [note for note in package_notes
                          if "尚未尝试编译 .tex" not in note]
         delivery_result = self.delivery.to_dict()
+        if checkpoint:
+            delivery_result["writing_checkpoint"] = checkpoint
         if stopped:
             delivery_result.update(accepted=False, level="部分成果（运行已停止）")
             delivery_result.setdefault("unresolved", []).append(
@@ -541,7 +549,43 @@ class TeamSession:
             "compilation_status": compilation_status, "run_status": outcome.status,
         })
 
-    def _compile_package(self, package: Path, tex_text: str) -> tuple[str, str]:
+    def _export_writing_checkpoint(self, package: Path) -> dict | None:
+        """Publish a reading copy of the last writing receipt without registering a manuscript."""
+        from src.agents.writing import render_markdown, writing_checkpoint_preview
+        from src.publication.render_latex import render_latex
+        from src.publication.writing_checkpoints import WritingCheckpointService, checkpoint_progress
+
+        team = self.team
+        last_writer = next((r for tid in reversed(team.outcome.task_order)
+                            if (r := team.loop.results.get(tid)) and r.agent == "writing"), None)
+        progress = (last_writer.payload.get("checkpoint_progress") or {}) if last_writer else {}
+        signature = progress.get("signature")
+        ledger = team.task_store.store
+        if not signature:
+            # A user stop can interrupt a writer after a section commit and before its task receipt.
+            rows = ledger.list_latest("writing_checkpoint", run_id=team.run_id)
+            signature = next((row["signature"] for row in reversed(rows) if row.get("signature")
+                              and row.get("problem_id") == team.problem_id and row.get("draft", {}).get("sections")), None)
+            if not signature:
+                return None
+        store = WritingCheckpointService(ledger, problem_id=team.problem_id, run_id=team.run_id)
+        draft = store.load(signature)
+        preview = writing_checkpoint_preview(draft)
+        if preview is None:
+            return None
+        receipt = {**checkpoint_progress(signature, draft), "state": "incomplete",
+                   "sections": "writing-sections.json", "markdown": "writing-preview.md",
+                   "semantic_reviewed": False, "run_id": team.run_id, "problem_id": team.problem_id}
+        (package / receipt["sections"]).write_text(json.dumps({**draft, "signature": signature,
+            "run_id": team.run_id, "problem_id": team.problem_id}, ensure_ascii=False, indent=2), encoding="utf-8")
+        (package / receipt["markdown"]).write_text(render_markdown(preview), encoding="utf-8")
+        status, _log = self._compile_package(package, render_latex(preview), stem="writing-preview")
+        receipt["compilation_status"] = status
+        if status == "ok":
+            receipt["pdf"] = "writing-preview.pdf"
+        return receipt
+
+    def _compile_package(self, package: Path, tex_text: str, *, stem: str = "manuscript") -> tuple[str, str]:
         """把 `.tex` 写进交付包并编译为 PDF; 返回 `(编译状态, 日志)`。
 
         状态取值与出版门槛的约定一致: `ok` / `unavailable` / `failed: …`。
@@ -550,10 +594,10 @@ class TeamSession:
         """
         from src.publication.compiler import compile_latex
 
-        tex_path = Path(package) / "manuscript.tex"
+        tex_path = Path(package) / f"{stem}.tex"
         tex_path.write_text(tex_text, encoding="utf-8")
         ok, log = compile_latex(str(tex_path), workdir=str(package))
-        pdf_path = Path(package) / "manuscript.pdf"
+        pdf_path = tex_path.with_suffix(".pdf")
         # 编译器的"成功"以**PDF 真的存在**为准: 只信返回值会让 manifest 写
         # `compilation ok` 而包里没有 PDF, 那正是"看起来完整"。
         has_pdf = pdf_path.is_file() and pdf_path.stat().st_size > 1024
@@ -562,7 +606,7 @@ class TeamSession:
         # 失败时保留部分 PDF 供诊断，但不得让它冒充交付件。
         if pdf_path.is_file():
             try:
-                pdf_path.replace(pdf_path.with_name("manuscript.failed.pdf"))
+                pdf_path.replace(pdf_path.with_suffix(".failed.pdf"))
             except OSError:                     # 改名失败不掩蔽真正的编译失败原因
                 pass
         if "未安装" in (log or ""):
@@ -692,13 +736,13 @@ def _manuscript_markdown(store) -> str:
     return manuscript_markdown(store)
 
 
-def _manuscript_object(store, *, problem_id: str = ""):
+def _manuscript_object(store, *, problem_id: str = "", run_id: str = ""):
     """取唯一稿件 IR (渲染 `.tex` 与算 `writing_map` 用的是同一份对象)。"""
     from src.publication.schemas import Manuscript
 
     try:
         from src.research.snapshot import latest_manuscript_row
-        row = latest_manuscript_row(store, problem_id=problem_id)
+        row = latest_manuscript_row(store, problem_id=problem_id, run_id=run_id)
     except Exception:  # noqa: BLE001 - 读不出来就没有可渲染的稿件
         return None
     if not row:
@@ -777,6 +821,8 @@ def _record_delivery_verdict(package: Path, delivery: dict, **run_fields: Any) -
     manifest["delivery_blocking"] = list(delivery.get("blocking") or [])
     if "review" in delivery:
         manifest["review"] = delivery["review"]
+    if "writing_checkpoint" in delivery:
+        manifest["writing_checkpoint"] = delivery["writing_checkpoint"]
     path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
 

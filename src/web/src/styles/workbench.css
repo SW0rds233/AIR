@@ -90,7 +90,7 @@
     background: #fff; color: var(--primary); cursor: pointer; white-space: nowrap;
   }
   .hist-resume:hover { background: var(--primary); color: #fff; }
-  .st-running { background: var(--warn-soft); color: var(--warn); }
+  .st-running, .st-partial, .st-interrupted { background: var(--warn-soft); color: var(--warn); }
   .st-waiting { background: var(--primary-soft); color: var(--primary); }
   .st-done { background: var(--success-soft); color: var(--success); }
   .st-stopped { background: #f3f4f6; color: var(--muted); }

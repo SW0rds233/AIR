@@ -15,7 +15,7 @@ __all__ = ["EVENT_LOG_LIMIT", "Session", "SessionStatus"]
 #: 事件重放日志的长度上限 (与 `events.DEFAULT_LOG_LIMIT` 同源, 不各写一份)。
 EVENT_LOG_LIMIT = 500
 
-#: 会话状态机取值 (running / waiting / done / stopped / error)。
+#: 会话状态机取值 (running / waiting / done / partial / interrupted / stopped / error)。
 SessionStatus = str
 
 

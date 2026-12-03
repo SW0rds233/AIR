@@ -5,6 +5,20 @@ from src.publication.manuscript_state import manuscript_identity
 from src.research.delivery import apply_review_gate
 
 
+def test_explicit_project_configuration_keeps_endpoint_and_key_together(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    selected = tmp_path / "project.env"
+    selected.write_text("OPENAI_BASE_URL=https://example.invalid/v1\nOPENAI_API_KEY=file-fixture\n", "utf-8")
+    monkeypatch.setenv("AIR_ENV_FILE", str(selected))
+    monkeypatch.setenv("OPENAI_API_KEY", "inherited-fixture")
+    probe = ("from src.config import LLM_CONFIG; "
+             "assert (LLM_CONFIG['base_url'], LLM_CONFIG['api_key']) == ('https://example.invalid/v1', 'file-fixture')")
+    subprocess.run([sys.executable, "-c", probe], env=os.environ.copy(), check=True)
+
+
 def test_task_budget_factory_uses_role_defaults_and_preserves_explicit_limits(monkeypatch):
     import src.config as config
     from src.agents.task_budget import task_budget_for

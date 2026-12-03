@@ -142,25 +142,37 @@ def snapshot_from_store(store: Any, *, project_id: str, problem_id: str, run_id:
     # 正文位置映射必须**真的**算出来: 交付门槛用 `writing_map` 判断
     # "核心结论能否在正文里反查到"。留空会让一份明明写了结论的稿件被判成
     # "主要结论未映射到正文位置" —— 那不是内容缺失, 是映射没做。
-    snapshot.writing_map = _writing_map_from_store(store, problem_id=problem_id)
+    snapshot.writing_map = _writing_map_from_store(store, problem_id=problem_id, run_id=run_id)
     return snapshot
 
 
-def latest_manuscript_row(store: Any, *, problem_id: str = "") -> dict:
-    """Select the actual latest draft within a problem, without cross-problem fallback."""
-    rows = list(store.list_latest("manuscript") or [])
+def latest_manuscript_row(store: Any, *, problem_id: str = "", run_id: str = "") -> dict:
+    """Resolve a publication against the run that actually registered its draft."""
     def owner(row):
         return str(row.get("problem_id") or (row.get("_scope") or {}).get("problem_id") or "")
+    if run_id and isinstance(store, ResearchStore):
+        scoped = store.list_latest("manuscript", run_id=run_id)
+        if scoped:
+            return next((row for row in reversed(scoped) if not problem_id or owner(row) in ("", problem_id)), {})
+    rows = list(store.list_latest("manuscript") or [])
     if problem_id:
         foreign = any(owner(row) and owner(row) != problem_id for row in rows)
         rows = [row for row in rows if owner(row) == problem_id or (not owner(row) and not foreign)]
+    if run_id and rows:
+        def run(row):
+            return (row.get("_scope") or {}).get("run_id") or row.get("run_id")
+        if any(run(row) for row in rows):
+            rows = [row for row in rows if run(row) == run_id]
+        elif any(owner(row) == problem_id and run(row) and run(row) != run_id
+                 for row in store.list_latest("team_run") or []):
+            return {}  # A legacy unscoped draft has multiple possible owners.
     return rows[-1] if rows else {}
 
 
-def _writing_map_from_store(store: Any, *, problem_id: str = "") -> dict[str, str]:
+def _writing_map_from_store(store: Any, *, problem_id: str = "", run_id: str = "") -> dict[str, str]:
     """由最新稿件块的**引用**反推 `claim_id -> 正文锚点` (零 LLM)。"""
     try:
-        row = latest_manuscript_row(store, problem_id=problem_id)
+        row = latest_manuscript_row(store, problem_id=problem_id, run_id=run_id)
     except Exception:  # noqa: BLE001 - 读不出来就是没有映射, 门槛会如实报缺
         return {}
     if not row:
@@ -186,14 +198,14 @@ def _row_payload(row: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in row.items() if not k.startswith("_")}
 
 
-def manuscript_markdown(store: Any, *, problem_id: str = "") -> str:
+def manuscript_markdown(store: Any, *, problem_id: str = "", run_id: str = "") -> str:
     """取已登记的稿件 Markdown (唯一 Manuscript IR 优先, 退回已有文本)。
 
     交付门槛判的是"正文有没有如实表达结论", 因此这里必须给出**真实正文**, 而不是
     一句摘要 —— 拿摘要去判门槛会让"正文过短/缺条件"这类问题全部漏过。
     """
     try:
-        row = latest_manuscript_row(store, problem_id=problem_id)
+        row = latest_manuscript_row(store, problem_id=problem_id, run_id=run_id)
     except Exception:  # noqa: BLE001 - 读不出来按"没有正文"处理 (门槛会如实报缺)
         return ""
     if not row:

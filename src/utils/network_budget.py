@@ -87,6 +87,7 @@ class NetworkBudget:
     role: str = ""
     model_attempts: int = 0
     logical_model_calls: int = 0
+    evidence_task_allowance: int = 0
     stop_reason: str = ""
     deferred_reason: str = ""
     poll_interrupted: bool = False
@@ -176,6 +177,8 @@ def model_call(fn: Callable[[], Any], *, timeout: float, phase: str) -> Any:
                     f"证据层累计模型调用达到 {limit} 次上限；保留资料，转入写作与缺口报告"
                 )
                 raise ModelBudgetExceeded(budget.stop_reason)
+            if budget.evidence_task_allowance and budget.logical_model_calls >= budget.evidence_task_allowance:
+                raise ModelBudgetExceeded("本次证据任务的模型额度已用完；保留原文与未决项")
         budget.logical_model_calls += 1
         if budget.role == "evidence":
             budget.state.evidence_model_attempts += 1

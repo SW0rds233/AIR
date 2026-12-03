@@ -119,7 +119,7 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
     from src.research.snapshot import latest_manuscript_row
     from src.publication.schemas import Manuscript
     from src.publication.references import cited_reference_rows
-    row = latest_manuscript_row(store, problem_id=problem_id)
+    row = latest_manuscript_row(store, problem_id=problem_id, run_id=run_id)
     from src.publication.research_coverage import assess_research_coverage
     from src.research.questions import research_questions_from_brief
     runs = [r for r in store.list_latest("team_run") or [] if r.get("problem_id") == problem_id
@@ -154,6 +154,7 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
         compile_status=compile_status, blocks=blocks, checklist=checklist,
         latex_source=latex_source)
     is_memo = draft_payload.get("document_kind") == "research_memo"
+    has_text = bool((manuscript_md or "").strip())
     if is_memo:
         publication.passed = False
         publication.reasons.append("当前产物为研究备忘录，尚未形成论文正文")
@@ -188,11 +189,11 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
                 publication.reasons.append(reason)
                 publication.passed = False
     level = classify_deliverable(theory, delivery, publication)
-    if is_memo:
+    if is_memo or not has_text:
         level = "研究备忘录"
     assessment = DeliveryAssessment(
         level=level,
-        accepted=bool(theory.passed and delivery.passed and publication.passed),
+        accepted=bool(has_text and theory.passed and delivery.passed and publication.passed),
         theory=theory, delivery=delivery, publication=publication,
         question_coverage=question_coverage,
         blocking=[*theory.reasons, *delivery.reasons, *publication.reasons],
@@ -205,7 +206,7 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
             "evidence": len(snapshot.evidence),
             "manuscript_chars": len(manuscript_md or ""),
         })
-    if not (manuscript_md or "").strip():
+    if not has_text:
         assessment.notes.append("没有正文: 只能作为研究备忘录导出")
     if assessment.unresolved:
         assessment.notes.append(

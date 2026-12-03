@@ -55,6 +55,7 @@ def final_summary(final: dict) -> dict:
         # 界面才能按同一套字段显示"跑了几轮 / 派了哪些任务 / 包在哪里"。
         "engine": final.get("engine", ""),
         "summary": final.get("summary", {}),
+        **({"resumable": final["resumable"]} if "resumable" in final else {}),
     }
 
 

@@ -282,9 +282,9 @@ def test_review_quote_survives_serialization():
 def test_resume_replaces_stopped_session_but_reuses_live_worker(monkeypatch, status):
     from src import server
     from src.sessions.controller import Session
-    previous = Session('resume-thread', app=None)
+    previous = Session('resume-thread', session_id='conversation', app=None)
     previous.status = status
-    fresh = Session('resume-thread', app=None)
+    fresh = Session('resume-thread', session_id='conversation', app=None)
     started = []
     class Worker:
         def __init__(self, **kwargs):
@@ -295,6 +295,7 @@ def test_resume_replaces_stopped_session_but_reuses_live_worker(monkeypatch, sta
             return True
     monkeypatch.setattr(server, 'SESSIONS', {'resume-thread':previous})
     monkeypatch.setattr(server, 'load_conversation', lambda _: {'thread_id':'resume-thread'})
+    monkeypatch.setattr(server, 'conversation_recovery', lambda _: {'resumable': True})
     monkeypatch.setattr(server, '_make_checkpointer', lambda _: (None, None))
     monkeypatch.setattr(server, '_make_session', lambda *a, **k: fresh)
     monkeypatch.setattr(server.threading, 'Thread', Worker)

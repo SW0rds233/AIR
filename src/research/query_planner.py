@@ -66,6 +66,15 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", research_question_text(text)).strip()
 
 
+CONTINUE_GUIDANCE = "请从原项目的历史会话选择“继续”，或填写具体研究问题。"
+
+
+def continuation_only(request: str, attachment_text: str = "") -> bool:
+    command = r"(?:请\s*)?(?:继续(?:运行|研究)?|接着(?:运行)?|再来(?:一次)?|续跑|continue|resume)[。.!！?？\s]*"
+    return bool(re.fullmatch(command, str(request or "").strip(), re.I)
+                and not research_question_text(attachment_text))
+
+
 # 核心意图词 (研究与结论强相关的谓词)。带这些词的术语最值得进英文检索式。
 _INTENT_TERMS = ("nonexistence", "non-existence", "does not exist", "impossible",
                  "existence", "classification", "construction", "construct",

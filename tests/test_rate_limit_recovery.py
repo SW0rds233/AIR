@@ -165,13 +165,14 @@ def test_first_deferred_task_stops_batch_without_consuming_another_revision(resu
 
 def test_resumed_attempt_preserves_usage_and_model_attempts():
     from src.agents.protocol import AgentResult, AgentTask, ContextPack, UsageRecord
+    from src.agents.research_focus import EVIDENCE_TASK_LIMIT
     from src.graph.research_graph import TeamRun, TeamRunOutcome
-    task = AgentTask(agent='reasoning', objective='derive', attempt=2)
+    task = AgentTask(agent='evidence', objective='复核证据', attempt=2)
     prior = AgentResult(task_id=task.task_id, agent=task.agent, outcome='partial',
-        payload={'deferred': True, 'model_attempts': 4},
+        payload={'deferred': True, 'model_attempts': 4, 'model_calls': 2},
         usage=UsageRecord(llm_calls=2, input_tokens=100, cost_usd=0.1))
     fresh = AgentResult(task_id=task.task_id, agent=task.agent,
-        payload={'model_attempts': 3}, usage=UsageRecord(llm_calls=3, input_tokens=200, cost_usd=0.2))
+        payload={'model_attempts': 3, 'model_calls': 3}, usage=UsageRecord(llm_calls=3, input_tokens=200, cost_usd=0.2))
     run = TeamRun.__new__(TeamRun)
     run.run_id, run.project_id, run.problem_id, run.session_id = 'run', 'p', 'q', ''
     run.source_set_ids, run.source_policy = [], 'both'
@@ -181,8 +182,11 @@ def test_resumed_attempt_preserves_usage_and_model_attempts():
     run.executor = SimpleNamespace(execute=lambda *_: fresh)
     persisted = []
     run._persist_result = lambda task, result: persisted.append(result)
-    result = run._execute_one(task, {task.task_id: prior})
+    prior_source = AgentResult(task_id="earlier", agent="evidence", outcome="completed")
+    result = run._execute_one(task, {task.task_id: prior, prior_source.task_id: prior_source})
+    assert task.hints["evidence_slots_remaining"] == EVIDENCE_TASK_LIMIT - 1
     assert result.usage.llm_calls == 5 and result.usage.input_tokens == 300
+    assert result.payload['model_calls'] == 5
     assert result.usage.cost_usd == 0.3 and result.payload['model_attempts'] == 7
     assert not result.pending_resume and persisted == [result]
     assert prior.usage.llm_calls == 2

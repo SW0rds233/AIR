@@ -37,10 +37,10 @@ test('gap notice survives inherited EventSource lastEventId and retained frames 
   expect(ui.handleEvent).toHaveBeenCalledWith(expect.objectContaining({type: 'done'}));
 });
 
-test('a terminal state received during disconnection delivers its actual summary', async () => {
+test.each(['done', 'partial', 'interrupted'])('a disconnected %s run delivers its actual summary', async status => {
   const ui = setup();
   Socket.last.onerror?.();
-  ui.settle({status: 'done', final_state: {delivery_accepted: false, stop_reason: '检索受限'}});
+  ui.settle({status, final_state: {delivery_accepted: false, stop_reason: '检索受限'}});
   await Promise.resolve();
   expect(ui.handleEvent).toHaveBeenCalledWith(expect.objectContaining({
     type: 'done', state: {delivery_accepted: false, stop_reason: '检索受限'},
