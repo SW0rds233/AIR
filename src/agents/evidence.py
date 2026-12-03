@@ -616,6 +616,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         from src.research.schemas import SourceEvidence, SupportKindOfEvidence
         from src.kb.text_quality import quarantine_source_text, source_text_issues
         from src.research.evidence_targets import material_fingerprint
+        from src.agents.research_focus import question_ids_for
         rows = [quarantine_source_text(row) for row in rows]
 
         # 按**证据角色**判断模型是否可用, 与后面取模型用的 stage 保持一致;
@@ -624,9 +625,20 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         claims = _support_targets(task, context)
         target = str(task.hints.get("claim_id") or "")
         if not claims:
+            registered = [row for row in context.objects.get("claim") or [] if row.get("id")]
+            reason = ("没有已登记的命题可判读" if not registered
+                      else "已登记命题均为定义或命名, 不把定义登记为被资料支持"
+                      if target else "没有可判读的非定义命题")
             if target:
                 runtime.emit('evidence_target_unavailable', {'task_id':task.task_id,
                     'claim_id':target,'reason':'目标不存在或仅是命名/定义；不把定义登记为被经验资料支持'})
+            runtime.emit("evidence_targets_empty", {
+                "task_id": task.task_id, "agent": self.role, "reason": reason,
+                "registered": len(registered), "materials": len(rows),
+                "question_ids": list(question_ids_for({}, task, context))})
+            runtime.emit("evidence_assessed", {
+                "task_id": task.task_id, "agent": self.role, "assessed": 0, "judge_calls": 0,
+                "usable": 0, "reason": "no_targets"})
             return rows
         targets = claims[:4]
         requested = str(task.hints.get("target_statement") or "")
@@ -1054,7 +1066,12 @@ def _inherit_registered_bibliography(rows, context):
 
 
 def _support_targets(task, context):
-    """Spend the bounded semantic-judgement budget on scientific assertions."""
+    """Spend the bounded semantic-judgement budget on scientific assertions.
+
+    本任务问题下的命题排在最前，但不把其他已登记命题直接排除：一旦目标集被
+    过滤成空集，本次证据材料就永远不会被判读，交付门只能报"语义判读 0"
+    而说不出原因。排在后面的命题仍受 `assess_sources` 的单任务上限约束。
+    """
     from src.verification.definitions import is_definition_assignment
     claims = [claim for claim in (_parse_claim(row) for row in context.objects.get('claim') or [])
               if claim is not None and claim.statement_role != 'definition'
@@ -1065,9 +1082,9 @@ def _support_targets(task, context):
     from src.agents.research_focus import question_ids_for
     question_ids = set(question_ids_for({}, task, context))
     focused = {ref.id for ref in task.input_refs}
-    if question_ids:
-        claims = [claim for claim in claims if claim.id in focused or question_ids.intersection(claim.question_ids)]
-    return sorted(claims, key=lambda claim: (claim.id not in focused,
+    related = {claim.id for claim in claims
+               if claim.id in focused or question_ids.intersection(claim.question_ids)}
+    return sorted(claims, key=lambda claim: (claim.id not in focused, claim.id not in related,
         claim.status.value in {'supported','refuted'}, not bool(claim.mechanism_links or claim.evidence_requirements)))
 
 

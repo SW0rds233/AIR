@@ -27,6 +27,15 @@ class ModelCallTimeout(TaskDeadlineExceeded):
     """One model call exceeded its limit; the shared network is still usable."""
 
 
+class SingleCallTimeout(TaskDeadlineExceeded):
+    """One transport call (typically a slow PDF fetch) exceeded its own slice.
+
+    The task still has wall-clock budget, so this must stay a source-level
+    failure: marking the whole run deferred because one host stalled would end
+    every remaining planned task with "单次调用超过时间预算".
+    """
+
+
 class ModelBudgetExceeded(RuntimeError):
     pass
 
@@ -273,7 +282,9 @@ def network_call(fn: Callable[[], Any], *, timeout: float = 120, phase: str = "n
             remaining = min(deadline - time.monotonic(), wall_deadline - last_poll,
                             budget.remaining())
             if remaining <= 0:
-                error_type = ModelCallTimeout if _in_model_call.get() else TaskDeadlineExceeded
+                error_type = (ModelCallTimeout if _in_model_call.get()
+                              else SingleCallTimeout if budget.remaining() > 0
+                              else TaskDeadlineExceeded)
                 raise error_type(f"{phase} 单次调用超过时间预算，迟到结果不再采用")
             try:
                 try:
@@ -284,7 +295,9 @@ def network_call(fn: Callable[[], Any], *, timeout: float = 120, phase: str = "n
                     raise value
                 budget.check()
                 if time.monotonic() >= deadline or last_poll >= wall_deadline:
-                    error_type = ModelCallTimeout if _in_model_call.get() else TaskDeadlineExceeded
+                    error_type = (ModelCallTimeout if _in_model_call.get()
+                                  else SingleCallTimeout if budget.remaining() > 0
+                                  else TaskDeadlineExceeded)
                     raise error_type(f"{phase} 单次调用超过时间预算，迟到结果不再采用")
                 if not failure_scope and budget.state.unavailable_until:
                     budget.event("network_recovered", phase=phase)
@@ -300,6 +313,12 @@ def network_call(fn: Callable[[], Any], *, timeout: float = 120, phase: str = "n
                                  remaining_seconds=round(budget.remaining(), 1))
                     heartbeat = time.monotonic() + budget.heartbeat_seconds
     except Exception as error:
+        if isinstance(error, SingleCallTimeout):
+            # 单个来源抓取超时只放弃该来源, 不把整个运行置为待恢复。
+            budget.event("network_error", phase=phase, host=failure_scope or "",
+                         error_type="SingleCallTimeout",
+                         scope="host" if failure_scope else "task", action="skip_source")
+            raise
         if (_in_model_call.get() and not isinstance(error, TaskDeadlineExceeded)
                 and (isinstance(error, TimeoutError) or "timeout" in type(error).__name__.lower())):
             raise ModelCallTimeout("模型单次调用超时，未判定为网络中断") from error

@@ -31,6 +31,24 @@ def test_literature_429_does_not_defer_model_calls_or_other_hosts(monkeypatch):
     http_client.reset_circuit_breaker()
 
 
+def test_single_slow_host_fails_the_source_instead_of_deferring_the_run():
+    """14:20 轮: 一个 PDF 主机读超时曾把整轮置为待恢复, 其余任务全部作废。"""
+    import time
+    from src.utils.network_budget import (NetworkBudget, SingleCallTimeout, network_call,
+                                          task_network_budget)
+    events = []
+    budget = NetworkBudget(seconds=600, emit=lambda k, d: events.append((k, d)))
+    with task_network_budget(budget):
+        with pytest.raises(SingleCallTimeout):
+            network_call(lambda: time.sleep(0.4), timeout=0.05, phase='http',
+                         failure_scope='ijcsrr.org')
+    assert budget.deferred is False
+    failure = next(d for k, d in events if k == 'network_error')
+    assert (failure['error_type'], failure['scope'], failure['host'], failure['action']) == (
+        'SingleCallTimeout', 'host', 'ijcsrr.org', 'skip_source')
+    assert not any(k in {'task_deadline', 'network_unavailable'} for k, _ in events)
+
+
 def test_deferred_roles_stop_as_recoverable_instead_of_delivering_or_spinning():
     from src.agents.protocol import AgentResult, AgentTask, ResearchNeed
     from src.agents.supervisor import ResearchBrief, SupervisorAgent, TeamPlan

@@ -21,15 +21,33 @@ def test_task_share_carries_unused_quota_forward_and_keeps_explicit_caps(monkeyp
         assert evidence_task_call_limit(task) == 7
 
 
-def test_registered_case_retrieval_does_not_judge_unrelated_claims():
+def test_registered_case_retrieval_prefers_its_own_question_but_never_drops_registered_claims():
     q = {"subquestion_id": "case", "statement": "案例比较", "kind": "mechanism", "needs": ["地域条件"]}
+    related = Claim(id="a", statement="案例迁移条件取决于渔区制度", question_ids=["case"])
     unrelated = Claim(id="c", statement="市场决策改变交易成本", question_ids=["market"])
     ctx = ContextPack(objects={"brief": [{"main_question": "渔业", "subquestions": [q]}],
-                               "claim": [unrelated.model_dump(mode="json")]})
+                               "claim": [unrelated.model_dump(mode="json"),
+                                         related.model_dump(mode="json")]})
     task = AgentTask(agent="evidence", objective="比较", subquestion="case")
-    assert _support_targets(task, ctx) == []
+    # 本任务问题下的命题优先, 其余命题仍留在目标里(排在后面), 否则材料永远不会被判读。
+    assert [claim.id for claim in _support_targets(task, ctx)] == ["a", "c"]
     task.hints["claim_id"] = unrelated.id
     assert _support_targets(task, ctx) == [unrelated]
+
+
+def test_definition_only_context_reports_why_nothing_was_judged():
+    claim = Claim(id="d", statement="定义 A := x + y", statement_role="definition")
+    ctx = ContextPack(objects={"claim": [claim.model_dump(mode="json")]})
+    events = []
+    runtime = SimpleNamespace(llm_available=lambda *args: True, emit=lambda kind, data: events.append((kind, data)))
+    rows = [{"source_id": "s", "excerpt": "正文", "location": "p. 1"}]
+    judged = EvidenceAgent().assess_sources(AgentTask(agent="evidence", objective="判读"),
+                                            ctx, runtime, UsageRecord(), rows)
+    assert len(judged) == 1 and "reviewer" not in judged[0]
+    kinds = [kind for kind, _ in events]
+    assert "evidence_assessed" in kinds and "evidence_targets_empty" in kinds
+    assessed = next(data for kind, data in events if kind == "evidence_assessed")
+    assert assessed["assessed"] == 0 and assessed["reason"] == "no_targets"
 
 
 def test_only_the_same_claim_version_target_and_passage_reuses_a_judgement():

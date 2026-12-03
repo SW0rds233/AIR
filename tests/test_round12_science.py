@@ -58,6 +58,24 @@ def test_zero_support_diagnostics_distinguish_unjudged_subtargets_and_poor_quote
     assert "0/3" in text and "局部支持 1" in text and "语义判读 2" in text
 
 
+def test_zero_support_message_names_the_reason_instead_of_only_counts():
+    """第十四轮: 门只报 "0/64, 绑定 0" 时看不出是没绑定还是没判读。"""
+    from src.research.acceptance import theory_validity_gate
+    claim = Claim(id="c", claim_type="causal", statement="方案改变成本")
+    off_version = SourceEvidence(claim_id="c", claim_version=0, location="p. 4",
+                                 excerpt="现有装置可接收报文。")
+    gate = theory_validity_gate([claim], [], [], [],
+                                ResearchSnapshot(project_id="p", claims=[claim], evidence=[off_version]))
+    text = " ".join(gate.unresolved)
+    assert "0/1" in text and "已登记 1 条待判读命题" in text
+    assert "没有材料绑定到这些版本" in text
+    bound_unjudged = SourceEvidence(claim_id="c", claim_version=claim.version, location="p. 4",
+                                    excerpt="现有装置可接收报文。")
+    gate = theory_validity_gate([claim], [], [], [],
+                                ResearchSnapshot(project_id="p", claims=[claim], evidence=[bound_unjudged]))
+    assert "未产生模型判读" in " ".join(gate.unresolved)
+
+
 def test_novelty_export_shows_compared_sources_and_insufficient_dimensions():
     from src.research.novelty import assess
     from src.research.package import _render_novelty

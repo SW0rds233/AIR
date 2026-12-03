@@ -73,6 +73,16 @@ def gate_excerpt(text: str, limit: int = 80) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _judgement_gap_hint(bound: list, reviewed: list, targets: int) -> str:
+    """Say why the semantic judgement count is zero instead of only reporting it."""
+    if not bound:
+        return (f"（已登记 {targets} 条待判读命题，但没有材料绑定到这些版本: "
+                "本轮证据任务未把材料交给判读，或判读目标为空）")
+    if not reviewed:
+        return "（材料已绑定到命题版本，但未产生模型判读: 判读预算被跳过或模型不可用）"
+    return ""
+
+
 def theory_validity_gate(
     claims: list[Claim],
     obligations: list[ProofObligation],
@@ -98,7 +108,8 @@ def theory_validity_gate(
                 quoted = sum(quote_is_locatable(row, row.support_evidence) for row in reviewed)
                 unresolved.append(f"未定应用命题的整条支持为 0/{len(materials)} 条材料；"
                                   f"绑定当前版本 {len(bound)}，语义判读 {len(reviewed)}，"
-                                  f"判读引文可定位 {quoted}，局部支持 {len(supported)}。")
+                                  f"判读引文可定位 {quoted}，局部支持 {len(supported)}。"
+                                  + _judgement_gap_hint(bound, reviewed, len(targets)))
     obligations = [obligation for obligation in obligations
                    if current_claim_versions.get(obligation.claim_id,
                                                   obligation.claim_version)
