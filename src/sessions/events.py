@@ -41,6 +41,10 @@ def event_to_message(event: dict[str, Any]) -> dict[str, Any] | None:
             "content": payload.get("content", ""),
         }
     if kind == "done":
+        state = event.get("state") or {}
+        if (state.get("summary") or {}).get("status") in {"partial", "interrupted"}:
+            return {"role": "done", "text": ("本轮部分完成，可从历史会话继续。" if state.get("resumable")
+                                              else "本轮未完整完成。")}
         return {"role": "done", "text": "完成"}
     if kind == "stopped":
         return {"role": "stopped", "text": "已停止"}

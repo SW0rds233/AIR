@@ -2044,6 +2044,15 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
     )
 
 
+def writing_checkpoint_preview(draft: dict) -> Manuscript | None:
+    """Render exactly the saved sections. Unresolved object IDs remain in the companion JSON."""
+    sections = draft.get("sections") or []
+    if not sections:
+        return None
+    heading = f"写作检查点（已保存 {len(sections)}/{len(draft.get('outline') or [])} 节，尚未全文审阅）"
+    return _manuscript_from_payload({"title": heading, "sections": sections}, WritingPacket())
+
+
 def render_markdown(manuscript: Manuscript, *,
                     figures: dict[str, str] | None = None) -> str:
     """把稿件渲染为 Markdown (保守: 不执行任何来源文本, 编号在渲染时分配)。"""

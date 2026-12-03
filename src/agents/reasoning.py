@@ -415,6 +415,9 @@ class ReasoningAgent(AgentBase):
 
             if existing:
                 claim = {**existing, **claim, "version": version + 1}
+            # The verification service assigns a grade using evidence for this version.
+            # Neither an LLM-supplied grade nor one from a previous version applies.
+            claim["evidence_grade"] = "unsupported"
             if repair_claim:
                 for key in ('status','assurance','support_kind','validation_status','coverage',
                             'verification_scope','verification_closure'):

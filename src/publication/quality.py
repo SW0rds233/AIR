@@ -101,7 +101,7 @@ def quality_from_store(store, *, problem_id: str) -> dict:
     from src.research.snapshot import latest_manuscript_row
     rows = [row for row in store.list_latest("team_run") or [] if row.get("problem_id") == problem_id]
     run = max(rows, key=lambda row: str(row.get("saved_at") or "")) if rows else {}
-    manuscript = latest_manuscript_row(store, problem_id=problem_id)
+    manuscript = latest_manuscript_row(store, problem_id=problem_id, run_id=run.get("run_id", ""))
     quality = publication_quality(manuscript, run)
     review = quality["review"]
     if review["partial_findings"]:

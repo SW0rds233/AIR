@@ -305,7 +305,7 @@ def collect_evidence(
 gather_evidence = collect_evidence
 
 
-def build_support_judge(llm) -> Callable[[Claim, SourceEvidence], SourceEvidence] | None:
+def build_support_judge(llm, *, target_statement: str = "") -> Callable[[Claim, SourceEvidence], SourceEvidence] | None:
     """构造带条件的语义支持判定器。"""
     if llm is None:
         return None
@@ -331,6 +331,8 @@ def build_support_judge(llm) -> Callable[[Claim, SourceEvidence], SourceEvidence
             "background (仅背景, 不构成支持/反对)\n"
             "insufficient (原文不足以判断)\n\n"
             f"命题: {claim.statement}\n"
+            + (f"本次定向核查的具体前提或链环: {target_statement}。只判该目标，其他相关内容只作背景。\n"
+               if target_statement else "")
             + f"待核查的候选机制链环: {json.dumps(links, ensure_ascii=False)}\n"
             + f"参数/假设依据需求: {json.dumps(targets['parameter_assumption'], ensure_ascii=False)}\n"
             + "模型公式的参数取值或经验前提应单独核查；文献不必复述自定义公式。"
@@ -385,6 +387,10 @@ def build_support_judge(llm) -> Callable[[Claim, SourceEvidence], SourceEvidence
                 return mark_pending(pending, reason, original=relation)
         item.support = mapping[relation]
         scope = str(data.get("support_scope") or "claim")
+        if (target_statement and relation in {"supports", "partially_supports", "contradicts"}
+                and not ((scope == "mechanism_link" and data.get("supported_link") == target_statement)
+                         or (scope == "parameter_assumption" and data.get("supported_target") == target_statement))):
+            return mark_pending(item, "本次为定向核查，判读未对应指定前提或链环", original=relation)
         if scope in {"mechanism_link", "parameter_assumption"}:
             link = str(data.get("supported_link" if scope == "mechanism_link" else "supported_target") or "")
             conditions = data.get("condition_notes")

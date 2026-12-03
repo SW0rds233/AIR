@@ -7,6 +7,23 @@ source selected for one mechanism or parameter never proves the whole claim.
 from __future__ import annotations
 
 
+EVIDENCE_TASK_LIMIT = 8
+
+
+def evidence_task_call_limit(task):
+    """Share the run allowance across the evidence tasks the dispatcher admits."""
+    from src.utils.network_budget import current_budget, evidence_model_limit
+
+    total = evidence_model_limit()
+    if not total:
+        return task.budget.max_llm_calls  # The run-wide guard disallows model calls.
+    network = current_budget()
+    remaining = total - (network.state.evidence_model_attempts if network else 0)
+    slots = max(1, min(EVIDENCE_TASK_LIMIT, int(task.hints.get("evidence_slots_remaining") or EVIDENCE_TASK_LIMIT)))
+    share = max(1, remaining // slots)
+    return min(task.budget.max_llm_calls or share, share)
+
+
 def research_questions(context):
     from src.research.questions import research_questions_from_brief
 

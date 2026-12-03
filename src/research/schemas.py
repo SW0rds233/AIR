@@ -650,6 +650,7 @@ class SourceEvidence(PublicationMetadata):
     condition_notes: list[str] = Field(default_factory=list)
     support_evidence: str = ""  # 审查理由所依据的原文片段
     source_material_fingerprint: str = ""  # Exact excerpt + locator + reading level assessed.
+    assessment_target: str = ""  # Empty for a general claim judgement; otherwise the exact queried premise.
     reviewer: str = "unknown"   # Missing provenance must never count as semantic review.
     # 3. 当前适用性
     reference_status: ReferenceStatus = ReferenceStatus.unchecked

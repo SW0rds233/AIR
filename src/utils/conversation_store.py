@@ -43,6 +43,8 @@ def save_conversation(session_id: str, record: dict) -> None:
 
 def list_conversations() -> list[dict]:
     """列出所有会话 (按更新时间倒序), 只返回元信息, 不含完整消息。"""
+    from src.sessions.recovery import conversation_recovery
+
     root = _root()
     if not root.exists():
         return []
@@ -62,7 +64,7 @@ def list_conversations() -> list[dict]:
             "project_id": data.get("project_id", "") or (data.get("request") or {}).get("project_id", ""),
             "created_at": data.get("created_at", ""),
             "updated_at": data.get("updated_at", ""),
-            "status": data.get("status", ""),
+            **conversation_recovery(data),
             "bound_source_set_id": data.get("bound_source_set_id", ""),
             "summary": data.get("summary", {}),
             "message_count": len(data.get("messages", [])),

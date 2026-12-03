@@ -130,9 +130,10 @@ export function createSessionStream(deps: SessionStreamDeps): SessionStream {
         .then((st: any) => {
           if (connection !== generation || current !== tid || deps.currentThreadId() !== tid) return;
           if (st && st.status) {
-            if (['done', 'stopped', 'error'].includes(st.status)) {
+            if (['done', 'partial', 'interrupted', 'stopped', 'error'].includes(st.status)) {
               close();
-              deps.handleEvent({type: st.status, state: st.final_state, message: st.error});
+              deps.handleEvent({type: ['partial', 'interrupted'].includes(st.status) ? 'done' : st.status,
+                state: st.final_state, message: st.error});
               return;
             }
             deps.onCompensate(String(st.status));

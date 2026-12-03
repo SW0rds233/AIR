@@ -1,6 +1,14 @@
 import { expect, test } from 'vitest';
-import { appendMessage, messageElement } from '../src/views/conversation';
+import { appendMessage, historyItemHtml, messageElement } from '../src/views/conversation';
 import { conversationEntries } from '../src/views/project-navigation';
+
+test('history offers continuation only for a recoverable partial checkpoint', () => {
+  const partial = { session_id: 's1', status: 'partial' };
+  expect(historyItemHtml({...partial, resumable: true})).toContain('class="hist-resume"');
+  expect(historyItemHtml({...partial, resumable: false})).not.toContain('class="hist-resume"');
+  expect(historyItemHtml(partial)).toContain('部分完成');
+  expect(historyItemHtml(partial)).not.toContain('class="hist-resume"');
+});
 
 test('live and history safely format markdown and collapse long activity', () => {
   const message = { role: 'tool', text: '**检索结果**\n' + '来源详情 '.repeat(80) + '<img src=x onerror=alert(1)>' };

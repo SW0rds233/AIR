@@ -182,6 +182,17 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
     # ---- 主流程 ----
     def _run(self, task: AgentTask, context: ContextPack, runtime: AgentRuntime,
              usage: UsageRecord, tools: list[ToolSpec]) -> AgentResult:
+        from src.agents.research_focus import evidence_task_call_limit
+        from src.utils.network_budget import current_budget
+
+        allowance = evidence_task_call_limit(task)
+        task = task.model_copy(update={"budget": task.budget.model_copy(
+            update={"max_llm_calls": allowance})})
+        network = current_budget()
+        if network and network.role == "evidence":
+            network.evidence_task_allowance = allowance
+            network.event("evidence_task_allowance", max_llm_calls=allowance,
+                          slots_remaining=task.hints.get("evidence_slots_remaining"))
         if task.hints.get("evidence_followup"):
             targets = _support_targets(task, context)
             if not targets or targets[0].version != task.hints.get("claim_version"):
@@ -232,7 +243,8 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         already_assessed = {(row.get("source_id"), row.get("source_material_fingerprint") or material_fingerprint(row))
                             for row in context.objects.get("evidence") or []
                             if row.get("claim_id") == claim.id and row.get("claim_version") == claim.version
-                            and row.get("reviewer") == "llm"}
+                            and row.get("reviewer") in {"llm", "human"}
+                            and (row.get("assessment_target") or "") == (task.hints.get("target_statement") or "")}
         candidates = sorted((row for key, row in pool.items() if key not in already_assessed),
                             key=lambda row: -relevance_score(row, query))
         if pool and not candidates:
@@ -257,7 +269,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         summary = f"复核 {claim.id} v{claim.version} 的既有资料，候选 {len(pool)} 篇，完成原文判定 {len(assessed)} 篇"
         coverage = target_coverage(claim, [*(context.objects.get("evidence") or []), *assessed])
         needs = [*reader_needs, *self._target_followups(task, claim, [*pool.values(), *assessed], coverage),
-                 *_evidence_interpretation_needs(claim, assessed)]
+                 *_evidence_interpretation_needs(claim, assessed), *_model_reassessment_needs(context, assessed)]
         outcome = self.partial if not assessed or coverage["missing"] or coverage["contradicted"] else self.completed
         return outcome(task, summary, changes=changes, needs=needs, usage=usage,
                        unresolved=["未形成当前版本的可定位语义判定"] if not assessed else [],
@@ -280,7 +292,9 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                    "claim_version": claim.version, "target_scope": item["scope"],
                    "target_statement": item["statement"], "target_key": item["target_key"],
                    "source_material_fingerprint": fingerprint, "query": item["statement"],
-                   "trigger_id": f"evidence-target:{claim.id}:v{claim.version}:{item['target_key']}:{fingerprint}"},
+                   # New material is assessed in the library. It must not open the
+                   # same external search again for an unchanged missing premise.
+                   "trigger_id": f"evidence-target:{claim.id}:v{claim.version}:{item['target_key']}"},
             blocking=False) for item in [item for item in coverage["items"] if item["status"] == "missing"][:2]]
 
     def _research(self, task, context, runtime, usage, tools):
@@ -378,8 +392,14 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         evidence_items = self.assess_sources(task, context, runtime, usage, evidence_items)
         locatable = [e for e in evidence_items if e.get("locator")]
         changes = []
+        documents = {row["id"]: row for row in context.objects.get("evidence") or [] if row.get("id")}
+        from src.research.evidence_targets import material_fingerprint
         for row in evidence_items:
             if not row.get("_read_passage") or row.get("_document_record"):
+                old = documents.get(row.get("source_id"))
+                if old and _recorded_assessment(old) and _assessment_key(old) != _assessment_key(row):
+                    # A new read may update the document, but must preserve the earlier version-bound judgement.
+                    changes.append(_passage_proposal({**old, "source_id": old.get("source_id") or old["id"]}))
                 changes.append(self._evidence_proposal(task, row, topic))
             if row.get("_read_passage"):
                 changes.append(_passage_proposal(row))
@@ -393,15 +413,21 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         # "没有新颖性问题"。判定由 `research/novelty.py` 做 (零 LLM), 这里只提供
         # 对照来源 (本地库优先, 否则外部检索)。
         changes.extend(self._novelty_records(task, context, evidence_items))
-        needs = [*reader_needs, *self._needs_from(evidence_items, locatable, coverage)]
+        needs = [*reader_needs, *self._needs_from(evidence_items, locatable, coverage),
+                 *_model_reassessment_needs(context, evidence_items)]
         for claim_id in dict.fromkeys(str(row.get("claim_id") or "") for row in evidence_items
                                      if row.get("relation") in {"supports", "partially_supports"}
                                      and row.get("support_scope", "claim") == "claim"):
             if claim_id:
+                from src.research.schemas import stable_id
+                reviewed = sorted((row.get("claim_version") or 1, material_fingerprint(row), row.get("relation"))
+                                  for row in evidence_items if row.get("claim_id") == claim_id
+                                  and row.get("support_scope", "claim") == "claim"
+                                  and row.get("relation") in {"supports", "partially_supports"})
                 needs.append(ResearchNeed(
                     kind=NeedKind.derivation, statement="核验已完成证据判定的命题义务",
                     why="支持关系已登记，仍需通过义务核验，不能直接提升结论等级",
-                    hints={"claim_id": claim_id, "trigger_id": f"support:{task.task_id}:{claim_id}"},
+                    hints={"claim_id": claim_id, "trigger_id": stable_id("support", claim_id, reviewed)},
                     acceptance=["依据具体命题的证据核验必要义务，保留未闭合条件"],
                     blocking=False))
         if (evidence_items and not task.hints.get("evidence_followup")
@@ -595,8 +621,6 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         # 按**证据角色**判断模型是否可用, 与后面取模型用的 stage 保持一致;
         # 用默认(主控)判断会在"只给主控配了模型"的部署里放行, 然后取模型抛错。
         stage = self.role or "evidence"
-        if not runtime.llm_available(stage):
-            return rows
         claims = _support_targets(task, context)
         target = str(task.hints.get("claim_id") or "")
         if not claims:
@@ -605,13 +629,13 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     'claim_id':target,'reason':'目标不存在或仅是命名/定义；不把定义登记为被经验资料支持'})
             return rows
         targets = claims[:4]
-        try:
-            judge = build_support_judge(runtime.llm(task, usage, stage=stage))
-        except RuntimeError:
-            # 角色模型取不到时保留未判定行: 关系宁可不判, 也不能让检索任务整体失败。
-            return rows
-        if judge is None:
-            return rows
+        requested = str(task.hints.get("target_statement") or "")
+        previous = {}
+        for prior in context.objects.get("evidence") or []:
+            if _recorded_assessment(prior):
+                previous[_assessment_key(prior)] = prior
+        judge = None
+        judge_unavailable = False
         # 全文优先，单任务最多审查 12 个来源、每个最多 4 个命题。
         ordered = sorted(rows, key=lambda row: (
             not citation_eligible(row), row.get("content_level") != "fulltext"))
@@ -622,25 +646,46 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         assessed = 0
         calls = 0
         for index, row in enumerate(ordered):
-            if row.get("_semantic_rejected") or source_text_issues(row) or not row.get("excerpt") or index >= 12 or calls >= 16 or task.budget.exceeded_by(usage, include_tools=False):
+            if row.get("_semantic_rejected") or source_text_issues(row) or not row.get("excerpt"):
                 result.append(row)
                 continue
             chosen = None
             chosen_claim = None
-            for claim in targets:
-                if calls >= 16 or task.budget.exceeded_by(usage, include_tools=False) or not runtime.llm_available(stage):
-                    break
+            fingerprint = material_fingerprint(row)
+            ordered_targets = sorted(targets, key=lambda claim: (claim.id, claim.version, fingerprint, requested) not in previous)
+            for claim in ordered_targets:
+                key = (claim.id, claim.version, fingerprint, requested)
+                cached = previous.get(key)
                 raw = {key: value for key, value in row.items()
                        if key in SourceEvidence.model_fields}
                 raw.update(location=row.get("locator") or row.get("location") or "",
                            claim_id=claim.id, claim_version=claim.version, support="insufficient",
                            support_scope="claim", support_evidence="", support_reason="", reviewer="",
                            supported_link="", supported_target="", condition_notes=[],
-                           source_material_fingerprint=material_fingerprint(row))
-                item = judge(claim, SourceEvidence.model_validate(raw))
-                calls += 1
+                           source_material_fingerprint=fingerprint)
+                if cached:
+                    # Keep the new bibliographic/provenance fields and the original scope and quote.
+                    raw.update({field: cached[field] for field in (
+                        "support", "support_reason", "support_evidence", "support_scope", "supported_target",
+                        "supported_link", "condition_notes", "reviewer") if field in cached})
+                    raw["support"] = cached.get("relation") or cached.get("support") or "insufficient"
+                    item = SourceEvidence.model_validate(raw)
+                else:
+                    if (index >= 12 or calls >= 16 or judge_unavailable or task.budget.exceeded_by(usage, include_tools=False)
+                            or not runtime.llm_available(stage)):
+                        continue
+                    if judge is None:
+                        try:
+                            judge = build_support_judge(runtime.llm(task, usage, stage=stage), target_statement=requested)
+                        except RuntimeError:
+                            pass  # Leave new material unjudged; subsequent rows may still hit the cache.
+                        if judge is None:
+                            judge_unavailable = True
+                            continue
+                    item = judge(claim, SourceEvidence.model_validate(raw))
+                    calls += 1
                 # 解析失败回落的词面匹配没有引文，不能作为已审查证据。
-                if item.reviewer != "llm":
+                if item.reviewer not in {"llm", "human"}:
                     item.support = SupportKindOfEvidence.insufficient
                 if item.content_level == "abstract":
                     item.notes = (item.notes + " 支持关系判定仅基于摘要，未核对全文").strip()
@@ -655,9 +700,9 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                 continue
             assessed += 1
             result.append({**row, **_evidence_row(chosen),
-                           "claim_version": chosen_claim.version})
+                           "claim_version": chosen_claim.version, "assessment_target": requested})
         runtime.emit("evidence_assessed", {
-            "task_id": task.task_id, "agent": self.role, "assessed": assessed,
+            "task_id": task.task_id, "agent": self.role, "assessed": assessed, "judge_calls": calls,
             "usable": sum(row.get("relation") in {"supports", "partially_supports", "contradicts", "background"}
                           for row in result),
         })
@@ -710,6 +755,8 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                         raise RuntimeError("外部检索能力不可用")
                     usage.tool_calls += 1
                     papers = default(query_text, min(max(limit, 12), 30))
+                    if papers and not any(row.get("error") for row in papers):
+                        runtime.search_cache[query_text] = papers
                 return self.select_related(papers, query_text, task, context, runtime, usage)
 
             items, coverage = bridge.gather_sources(
@@ -960,6 +1007,36 @@ def _evidence_interpretation_needs(claim, rows):
         blocking=False)]
 
 
+def _model_reassessment_needs(context, rows):
+    """Reopen a related comparison only after usable evidence for the current assertion arrives."""
+    from src.research.evidence import judged_support
+    from src.research.schemas import stable_id
+    from src.research.snapshot import _evidence_of
+    from src.research.evidence_targets import material_fingerprint
+
+    models = context.objects.get("model") or []
+    if not models:
+        return []
+    needs = []
+    for claim in context.objects.get("claim") or []:
+        claim_id, version = claim.get("id"), claim.get("version", 1)
+        related = [m for m in models if m.get("claim_id") == claim_id
+                   or set(claim.get("question_ids") or []).intersection(m.get("question_ids") or [])]
+        if not claim_id or not related or any(m.get("selected") and m.get("claim_id") == claim_id
+                                              and m.get("claim_version") == version for m in related):
+            continue
+        fresh = sorted({material_fingerprint(row) for row in rows if row.get("claim_id") == claim_id
+                        and row.get("claim_version") == version and row.get("support_scope", "claim") == "claim"
+                        and row.get("relation") in {"supports", "partially_supports"} and judged_support(_evidence_of(row))})
+        if fresh:
+            needs.append(ResearchNeed(kind=NeedKind.model_condition, owner="modeling",
+                statement="以新核读的原文重新比较该命题的候选机制", why="原候选提出时尚缺少当前命题的来源锚点",
+                acceptance=["按当前命题和原文作比较，记录支持范围、可观测预测及选定或暂缓的理由"],
+                hints={"claim_id": claim_id, "claim_version": version,
+                       "trigger_id": stable_id("model-comparison", claim_id, version, fresh)}, blocking=False))
+    return needs
+
+
 def _inherit_registered_bibliography(rows, context):
     from src.publication.references import citation_eligible, BIBLIO_FIELDS
     from src.kb.report_metadata import recover_report_metadata
@@ -985,7 +1062,11 @@ def _support_targets(task, context):
     target = str(task.hints.get('claim_id') or '')
     if target:
         return [claim for claim in claims if claim.id == target]
+    from src.agents.research_focus import question_ids_for
+    question_ids = set(question_ids_for({}, task, context))
     focused = {ref.id for ref in task.input_refs}
+    if question_ids:
+        claims = [claim for claim in claims if claim.id in focused or question_ids.intersection(claim.question_ids)]
     return sorted(claims, key=lambda claim: (claim.id not in focused,
         claim.status.value in {'supported','refuted'}, not bool(claim.mechanism_links or claim.evidence_requirements)))
 
@@ -1021,6 +1102,7 @@ def _evidence_row(item: Any) -> dict[str, Any]:
         "char_end": int(getattr(item, "char_end", -1)),
         "excerpt": getattr(item, "excerpt", "") or "",
         "source_material_fingerprint": getattr(item, "source_material_fingerprint", ""),
+        "assessment_target": getattr(item, "assessment_target", ""),
         "content_quality": getattr(item, "content_quality", "unknown"),
         "content_quality_notes": list(getattr(item, "content_quality_notes", []) or []),
         "unreadable_text_hash": getattr(item, "unreadable_text_hash", ""),
@@ -1211,13 +1293,24 @@ def _passage_proposal(row):
     if claim and row.get("reviewer") in {"llm", "human"}:
         versions[claim] = row["claim_version"]
         identity = stable_id("assessment", row["source_id"], claim, versions[claim], fingerprint,
-                             row.get("support_scope"), row.get("supported_link") or row.get("supported_target"))
+                             row.get("support_scope"), row.get("supported_link") or row.get("supported_target"),
+                             *([row["assessment_target"]] if row.get("assessment_target") else []))
     else:
         identity = stable_id("material", row["source_id"], fingerprint)
     payload = {key: value for key, value in row.items() if not key.startswith("_") and key != "abstract"}
     payload.update(id=identity, version=1, source_material_fingerprint=fingerprint)
     return build_proposal("evidence", object_id=identity, payload=payload,
                           rationale=row.get("support_reason", ""), input_versions=versions)
+
+
+def _recorded_assessment(row):
+    return (row.get("claim_id") and row.get("claim_version") and row.get("reviewer") in {"llm", "human"}
+            and row.get("excerpt") and (row.get("location") or row.get("locator")))
+
+
+def _assessment_key(row):
+    from src.research.evidence_targets import material_fingerprint
+    return row.get("claim_id"), row.get("claim_version"), material_fingerprint(row), row.get("assessment_target") or ""
 
 
 def _observed_searches(observations: list[Any], policy: str

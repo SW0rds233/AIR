@@ -2,6 +2,7 @@
 chcp 936 >nul
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
+if not defined AIR_ENV_FILE if exist ".env" set "AIR_ENV_FILE=%CD%\.env"
 
 REM ============================================================================
 REM  AIR 智能体研究系统 - 一键启动

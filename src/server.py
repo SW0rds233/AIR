@@ -51,6 +51,7 @@ from src.utils.file_utils import safe_join, sanitize_filename
 # `server.EVENT_LOG_LIMIT`), 因此显式标注为有意保留:
 from src.sessions.controller import EVENT_LOG_LIMIT, Session  # noqa: F401
 from src.sessions.events import replay_gap_note
+from src.sessions.recovery import conversation_recovery
 from src.sessions.runtime import STOP as _STOP
 from src.sessions.store import (  # noqa: F401 - 兼容再导出 (公共 API)
     SESSIONS,
@@ -861,7 +862,8 @@ def _run_session(session: Session, initial_state: dict | None = None):
         except Exception:
             final = {}
         session.final_state = final
-        session.status = "done"
+        outcome_status = (final.get("summary") or {}).get("status")
+        session.status = outcome_status if outcome_status in {"partial", "interrupted", "stopped"} else "done"
         session.emit({"type": "done", "state": _final_summary(final)})
         _persist_session(session)
     except Exception as e:
@@ -1001,6 +1003,10 @@ def start_session(req: StartRequest):
     # 输入快照和身份必须先于运行建立。
     # ① 规范化输入与文件 + ② 分配身份: 都在创建任何运行之前完成。
     snapshot = _normalized_input(req)
+    from src.research.query_planner import CONTINUE_GUIDANCE, continuation_only
+
+    if continuation_only(snapshot["request"] or snapshot["topic"], snapshot["attachment_text"]):
+        raise HTTPException(422, {"needs_clarification": True, "question": CONTINUE_GUIDANCE})
     thread_id = sanitize_filename((req.topic or req.request).strip()) + "_" + uuid.uuid4().hex[:6]
     session_id = uuid.uuid4().hex
     # 统一入口: **用户不选引擎**。旧客户端若仍带 `mode`,
@@ -1107,7 +1113,7 @@ async def session_events(thread_id: str, last_event_id: int = 0):
         if not pending:
             # 会话已结束且客户端 (重)连接 → 立即补发终止帧, 避免空转。
             # 这些是**非业务帧**: 不占序号 (见本函数的规则 2)。
-            if session.status == "done" and session.final_state is not None:
+            if session.status in ("done", "partial", "interrupted") and session.final_state is not None:
                 yield _frame({"type": "done",
                               "state": _final_summary(session.final_state)}, 0)
                 return
@@ -1135,9 +1141,8 @@ async def session_events(thread_id: str, last_event_id: int = 0):
                 cursor = max(cursor, seq)
                 if event.get("type") in ("done", "stopped", "error"):
                     return
-            if session.status in ("done", "stopped", "error") and not fresh:
-                kind = {"done": "done", "stopped": "stopped",
-                        "error": "error"}[session.status]
+            if session.status in ("done", "partial", "interrupted", "stopped", "error") and not fresh:
+                kind = session.status if session.status in ("stopped", "error") else "done"
                 payload = ({"type": kind, "state": _final_summary(session.final_state)}
                            if kind == "done" else
                            {"type": kind, "message": session.error or ""})
@@ -1209,8 +1214,16 @@ def stop_session(thread_id: str):
     return {"ok": True}
 
 
+_resume_lock = threading.Lock()
+
+
 @app.post("/api/sessions/{session_id}/resume")
 def resume_session(session_id: str):
+    with _resume_lock:
+        return _resume_session(session_id)
+
+
+def _resume_session(session_id: str):
     """断点续跑: 从历史会话记录重建 Session, 用同一 thread_id + 持久化 checkpointer
     从上次 checkpoint 继续 (若停在 interrupt 则重新提示用户输入)。"""
     record = load_conversation(session_id)
@@ -1223,11 +1236,11 @@ def resume_session(session_id: str):
     # 已有活跃会话 (内存中仍在跑/等待) → 直接返回, 前端连 SSE 即可
     existing = SESSIONS.get(thread_id)
     if existing is not None:
+        if existing.session_id != session_id:
+            raise HTTPException(409, "会话与运行线程不匹配")
         worker = existing.worker_thread
-        if (worker is not None and worker.is_alive()) or existing.status not in {
-                "stopped", "interrupted", "partial", "error", "completed", "done"}:
+        if worker is not None and worker.is_alive() and existing.status in {"running", "waiting"}:
             return {"thread_id": thread_id, "session_id": session_id, "status": existing.status}
-        existing.shutdown(timeout=0)
 
     stored_request = dict(record.get("request") or {})
     # 旧会话属于已退役的形式化研究入口 (落盘记录里带 `mode="theory"`): 那条路径已删除,
@@ -1240,6 +1253,11 @@ def resume_session(session_id: str):
             "session_id": session_id, "retired_engine": "theory",
             "retryable": True,
         })
+    if record.get("session_id", session_id) != session_id or not conversation_recovery(record)["resumable"]:
+        raise HTTPException(409, "该会话没有可继续的原始研究检查点，或本次运行预算已用尽。")
+    if existing is not None:
+        if not existing.shutdown(timeout=0):
+            raise HTTPException(409, "上一轮正在收尾，请稍后继续。")
     checkpointer, conn = _make_checkpointer(session_id)
     session = _make_session(
         thread_id,
@@ -1247,21 +1265,20 @@ def resume_session(session_id: str):
         session_id=session_id,
         checkpointer=checkpointer,
         checkpoint_conn=conn,
-        run_id=record.get("run_id", ""),
+        run_id=stored_request.get("run_id") or record.get("run_id", ""),
         mode=_resolve_engine(),
         # 续跑也必须**先**把落盘请求快照交给会话, 再建图 —— 团队装配从
         # `session.request` 读身份与资料, 先建图会让续跑的团队拿到空身份。
         request=stored_request,
     )
     session.bound_source_set_id = str(record.get("bound_source_set_id", "") or "")
+    session.config.setdefault("configurable", {})["resume_existing_run"] = True
     session.created_at = record.get("created_at", session.created_at)
     # 恢复历史对话, 避免续跑落盘时用空 messages 覆盖历史记录
     session.messages = list(record.get("messages", []))
     SESSIONS[thread_id] = session
 
-    # 没有 checkpoint 也能续: 团队应用把落盘请求快照重新走一遍画像/计划 (G16 的
-    # `resume` 语义)。因此这里不再需要"有 checkpoint 才敢续"的判断, 也不需要构造
-    # 引擎专属的初始状态 —— 输入快照本身就在 `session.request` 里。
+    # None 让团队引擎从上面校验过的原运行检查点恢复。
     initial_state = None
 
     worker = threading.Thread(target=_run_session, args=(session, initial_state), daemon=True)
@@ -1590,10 +1607,18 @@ def delete_session(session_id: str):
             "kept_shared": ["共享向量库、主题检索缓存及项目交付包不在会话删除范围内"]}
 
 
+def _active_history_view(record: dict) -> dict:
+    session = SESSIONS.get(record.get("thread_id"))
+    if (session and session.session_id == record.get("session_id") and
+            session.status in {"running", "waiting"} and session.worker_thread and session.worker_thread.is_alive()):
+        return {**record, "status": session.status, "resumable": True, "active": True}
+    return {**record, "active": False}
+
+
 @app.get("/api/conversations")
 def conversations():
     """列出所有历史会话 (元信息), 供前端历史回看列表。"""
-    return {"conversations": list_conversations()}
+    return {"conversations": [_active_history_view(row) for row in list_conversations()]}
 
 
 @app.get("/api/conversations/{session_id}")
@@ -1609,7 +1634,7 @@ def get_conversation(session_id: str):
         canonical_id = topic_dir(bound).name
         if canonical_id != bound and default_db_path(canonical_id).is_file():
             record = {**record, "bound_source_set_id": canonical_id}
-    return record
+    return _active_history_view({**record, **conversation_recovery(record)})
 
 
 @app.delete("/api/cache")

@@ -3,7 +3,13 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()
+_env_file = os.getenv("AIR_ENV_FILE")
+if _env_file:
+    if not Path(_env_file).is_file():
+        raise FileNotFoundError(f"AIR_ENV_FILE 指定的配置文件不存在：{_env_file}")
+    load_dotenv(_env_file, override=True)
+else:
+    load_dotenv()
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -242,7 +248,7 @@ LLM_MAX_RETRIES = 0  # Compatibility name; retries belong to the shared task bud
 # 每次任务执行窗口，不是整轮研究的总时长。写作/审阅可保存检查点后续跑；
 # 不通过把单次模型等待抬高到大于窗口来替代恢复。
 TASK_MAX_WALL_SECONDS = float(os.getenv("TASK_MAX_WALL_SECONDS", "600"))
-WRITING_TASK_MAX_WALL_SECONDS = float(os.getenv("WRITING_TASK_MAX_WALL_SECONDS", str(TASK_MAX_WALL_SECONDS)))
+WRITING_TASK_MAX_WALL_SECONDS = float(os.getenv("WRITING_TASK_MAX_WALL_SECONDS", str(2 * TASK_MAX_WALL_SECONDS)))
 REVIEW_TASK_MAX_WALL_SECONDS = float(os.getenv("REVIEW_TASK_MAX_WALL_SECONDS", str(3 * TASK_MAX_WALL_SECONDS)))
 
 # ===== 理论研究模式的资源预算 =====

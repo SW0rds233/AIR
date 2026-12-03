@@ -67,7 +67,11 @@ def export_package(
 
     (root / "novelty_review.md").write_text(_render_novelty(snapshot), encoding="utf-8")
     write_unresolved_report(root, snapshot, notes or [])
-    (root / "manuscript.md").write_text(manuscript_md, encoding="utf-8")
+    if manuscript_md.strip():
+        (root / "manuscript.md").write_text(manuscript_md, encoding="utf-8")
+    else:
+        for name in ("manuscript.md", "manuscript.tex", "paper.tex", "manuscript.pdf"):
+            (root / name).unlink(missing_ok=True)
     if manuscript_tex:
         (root / "manuscript.tex").write_text(manuscript_tex, encoding="utf-8")
         (root / "paper.tex").write_text(manuscript_tex, encoding="utf-8")

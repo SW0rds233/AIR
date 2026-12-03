@@ -5,6 +5,7 @@ export interface ConversationSummary {
   session_id: string;
   topic?: string;
   status?: string;
+  resumable?: boolean;
   request?: { mode?: string } | null;
   message_count?: number;
   created_at?: string;
@@ -18,10 +19,11 @@ export interface ConversationMessage {
   hint?: string;
 }
 
-export type ConversationState = 'running' | 'waiting' | 'done' | 'stopped' | 'error';
+export type ConversationState = 'running' | 'waiting' | 'done' | 'stopped' | 'error' | 'partial' | 'interrupted';
 
 const STATE_LABEL: Record<string, string> = {
   running: '运行中', waiting: '等待中', done: '已完成', stopped: '已停止', error: '出错',
+  partial: '部分完成', interrupted: '已中断',
 };
 
 const MESSAGE_CLASS: Record<string, string> = {
@@ -102,9 +104,9 @@ export function statusLabel(status: unknown): string {
   return STATE_LABEL[key] || key || '未知';
 }
 
-/** 只有**未收尾**的会话才提供"继续": 已完成的会话没有可恢复的线程。 */
-export function isResumable(status: unknown): boolean {
-  return String(status === null || status === undefined ? '' : status) !== 'done';
+/** 已落盘任务和剩余预算决定已结束会话能否续跑。 */
+export function isResumable(status: unknown, resumable?: boolean): boolean {
+  return resumable ?? (status === 'running' || status === 'waiting');
 }
 
 /** 消息角色的样式类。 */
@@ -140,7 +142,7 @@ export function historyItemHtml(summary: ConversationSummary): string {
     ? '<span class="tag t-neutral">' + esc(engine) + '</span> ' : '';
   let actions = modeTag +
     '<span class="hist-status st-' + esc(status) + '">' + esc(statusLabel(status)) + '</span>';
-  if (isResumable(status)) {
+  if (isResumable(status, summary.resumable)) {
     actions += '<button class="hist-resume" data-sid="' + esc(summary.session_id) +
       '">继续</button>';
   }
