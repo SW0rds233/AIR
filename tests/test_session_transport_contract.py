@@ -48,3 +48,5 @@ def test_team_delivery_survives_live_and_persisted_summary():
     record = final_summary(graph.get_state().values)
     assert (record["delivery_level"], record["delivery_accepted"], record["gate_passed"],
             record["stop_reason"]) == ("完整论文", True, True, "当前稿交付通过")
+    # 团队对象读不到落盘运行时只能少一个"继续"入口, 不能把终态视图抛崩。
+    assert record["resumable"] is False

@@ -123,7 +123,9 @@ class TeamApp:
             "package_dir": getattr(self.session, "package_dir", ""),
             "snapshot_id": snapshot_id,
             "summary": summary,
-            "resumable": saved_run_resumable(self.session.team._load_run_payload()),
+            # 终态视图是传输层必读的一帧: 读不到落盘运行或团队对象没有该方法时如实报
+            # False (界面只是不提供"继续"), 不能把整条会话事件流带崩。
+            "resumable": self._resumable_view(saved_run_resumable),
             "project_id": self.session.team.project_id,
             "problem_id": self.session.team.problem_id,
             # 交付摘要的既有字段 (前端契约) 也一并给出: 团队路径没有"研究门槛通过"
@@ -135,6 +137,20 @@ class TeamApp:
             "usage": summary.get("usage", {}),
             "needs_clarification": False,
         })
+
+    def _resumable_view(self, checker) -> bool:
+        """本次运行能否在历史会话里"继续" (读不到落盘运行就如实报 False)。
+
+        终态视图是传输层与 `_run_session` 都会读的一帧: 团队对象没有落盘读取能力
+        (测试替身) 或检查点读失败时, 只能少一个"继续"入口, 不能让会话崩掉。
+        """
+        load = getattr(self.session.team, "_load_run_payload", None)
+        if not callable(load):
+            return False
+        try:
+            return bool(checker(load() or {}))
+        except Exception:  # noqa: BLE001 - 视图层不承担存储错误的传播
+            return False
 
     # ---- 兼容 ----
     def __getattr__(self, name: str) -> Any:

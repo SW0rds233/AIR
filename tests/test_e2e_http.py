@@ -40,10 +40,14 @@ def test_offline_team_run_is_visible_through_http(tmp_path, monkeypatch):
                 reply = client.get(f"/api/sessions/{started['thread_id']}/state")
                 assert reply.status_code == 200, reply.text
                 state = reply.json()
-                if state["status"] in {"done", "error", "waiting"}:
+                if state["status"] in {"done", "partial", "error", "waiting"}:
                     break
                 time.sleep(0.1)
-            assert state.get("status") == "done", state
+            # 本轮被测试强制限制在 3 轮, 且离线无模型: 如实终态是"部分完成", 不是"已完成"。
+            assert state.get("status") == "partial", state
+            assert state["final_state"]["summary"]["status"] == "partial"
+            # 轮次上限已到 → 没有可续写的余量, 历史里不能提供"继续"。
+            assert state["final_state"]["resumable"] is False
             assert (state["project_id"], state["problem_id"], state["run_id"]) == (
                 "http-e2e", "formal", started["run_id"])
             assert state["event_seq"] > 0

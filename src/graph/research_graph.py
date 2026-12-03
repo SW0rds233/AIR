@@ -1650,7 +1650,9 @@ class TeamRun:
         if restored is None:
             return False
         self.loop = restored
-        self.max_rounds = int(payload.get("max_rounds", self.max_rounds))
+        # 只有落盘里有轮次上限时才覆盖: 没有该字段的旧检查点沿用当前实例的设置。
+        if payload.get("max_rounds") is not None:
+            self.max_rounds = int(payload["max_rounds"])
         self._elapsed_base = max(0., float(payload.get("elapsed_seconds") or 0.))
         self._clock_started = None
         if isinstance(payload.get("run_budget"), dict):
