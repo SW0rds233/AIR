@@ -381,6 +381,9 @@ class TeamSession:
         compile_status = "not_attempted"
         compile_log = ""
         stopped = self.team.outcome.status in {"stopped", "interrupted"}
+        previous_review = self.team.outcome.delivery.get("review")
+        if stopped and manuscript_obj is not None:
+            previous_review = _stopped_review(self.team, manuscript_obj)
         snapshot = _snapshot_from_store(store, self.team)
         references = []
         if manuscript_obj is not None:
@@ -393,6 +396,8 @@ class TeamSession:
                                     references={row["source_id"]: format_reference(row)
                                                 for row in references if row.get("title")},
                                     figures=figure_paths)
+            if stopped:
+                tex_text = _partial_manuscript_tex(tex_text, previous_review)
         assessment = assess_delivery(
             store, project_id=self.team.project_id, problem_id=self.team.problem_id,
             run_id=run_id or self.team.run_id, manuscript_md=manuscript_md,
@@ -436,7 +441,7 @@ class TeamSession:
             from src.agents.task_budget import run_budget_limits
             package = export_package(
                 snapshot, spec, [decision.to_dict() for decision in self.team.outcome.decisions], manuscript_md,
-                manuscript_tex=tex_text if stopped else None,
+                manuscript_tex=tex_text,
                 manuscript=manuscript_obj,
                 notes=package_notes,
                 gate=assessment.theory,
@@ -465,7 +470,7 @@ class TeamSession:
             _copy_figure_assets(package, figure_sources, figure_warnings)
         except Exception as e:  # noqa: BLE001 - 图文件必须真实进入交付包
             raise ExportError(f"图表打包失败: {type(e).__name__}: {e}") from e
-        if tex_text and not stopped:
+        if tex_text:
             compile_status, compile_log = self._compile_package(package, tex_text)
             # 编译结论要**回头改写**交付等级: 出版层产物是在第一次评估之后才落盘的,
             # 不重评就会让 manifest 停在"尚未尝试编译"的等级上。
@@ -486,8 +491,7 @@ class TeamSession:
         if stopped:
             delivery_result.update(accepted=False, level="部分成果（运行已停止）")
             delivery_result.setdefault("unresolved", []).append(
-                "运行已停止；已封存现有对象与稿件，未继续调用模型或编译 PDF")
-        previous_review = self.team.outcome.delivery.get("review")
+                "运行已停止，已封存已提交的研究结果与稿件。")
         if previous_review is not None:
             # Older checkpoints kept the full judgement only under latest_attempt.
             attempt = previous_review.get("latest_attempt") or {}
@@ -530,8 +534,7 @@ class TeamSession:
                              "rounds": outcome.rounds,
                              "max_review_revisions": self.team.max_review_revisions},
                 partial=outcome.status in {"partial", "stopped", "interrupted"},
-                compilation_status=compilation_status,
-                **({"compile_status": "not_attempted"} if outcome.status in {"stopped", "interrupted"} else {}))
+                compilation_status=compilation_status, compile_status=compilation_status)
         self.team.save_state(status=outcome.status)
         self.team.runtime.emit("delivery_assessed", {
             **delivery, "phase": "after_export", "snapshot_id": snapshot_id,
@@ -570,6 +573,92 @@ class TeamSession:
         errors = extract_latex_errors(log)
         detail = errors[0] if errors else ((log or '').splitlines()[0] if log else '无编译诊断')
         return f"failed: {detail[:400]}", log
+
+
+def _stopped_review(team: TeamRun, manuscript) -> dict:
+    """Cancellation can return an empty receipt after a previous attempt reviewed real pages."""
+    from src.publication.manuscript_state import manuscript_identity
+    from src.research.progress import progress_dir
+
+    identity = manuscript_identity(manuscript.to_dict())
+    root = progress_dir(team.project_id, team.run_id)
+    def read_record(name):
+        try:
+            record = json.loads((root / name).read_text("utf-8"))
+            return record if isinstance(record, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    plan = read_record("review-plan.json")
+    if (plan.get("reviewed_manuscript") != identity or plan.get("run_id") != team.run_id
+            or plan.get("problem_id") != team.problem_id or plan.get("project_id") != team.project_id):
+        plan = {}
+    partial = {}
+    for tid in reversed(team.outcome.task_order):
+        result = team.loop.results.get(tid)
+        if result is None or result.agent != "review":
+            continue
+        attempt = result.payload or {}
+        if (attempt.get("reviewed_manuscript") == identity and attempt.get("semantic_reviewed")
+                and (not plan or plan.get("task_id") == tid and
+                     plan.get("signature") == (attempt.get("review_coverage") or {}).get("signature"))):
+            return {**attempt, "current": True}
+        partial = attempt if attempt.get("reviewed_manuscript") == identity else attempt.get("last_measured_review") or {}
+        break
+    if not partial:
+        partial = read_record("review-attempt.json")
+    coverage = partial.get("review_coverage") or {}
+    if (partial.get("reviewed_manuscript") != identity or coverage.get("status") != "incomplete"
+            or plan and plan.get("signature") != coverage.get("signature")):
+        partial, coverage = {}, {}
+    # A cancelled worker can lack any result. Count only successfully returned
+    # pages in the current signed plan, including pages reused across retries.
+    planned = [row["batch_id"] for row in plan.get("pages", []) if row.get("batch_id")]
+    if planned and plan.get("signature"):
+        completed = set(coverage.get("completed_batch_ids") or [])
+        try:
+            with (root / "events.jsonl").open(encoding="utf-8") as log:
+                for line in log:
+                    if '"review_batch_completed"' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    payload = event.get("payload") or {}
+                    if (event.get("event") == "review_batch_completed" and event.get("run_id") == team.run_id
+                            and payload.get("signature") == plan["signature"]):
+                        completed.add(payload.get("batch_id"))
+        except OSError:
+            pass
+        done = [key for key in planned if key in completed]
+        by_kind = {}
+        for row in plan["pages"]:
+            if row.get("batch_id") and row.get("kind"):
+                counts = by_kind.setdefault(row["kind"], {"total": 0, "completed": 0})
+                counts["total"] += 1
+                counts["completed"] += int(row["batch_id"] in completed)
+        coverage = {**coverage, "status": "incomplete", "signature": plan["signature"],
+                    "completed": len(done), "total": len(planned), "completed_batch_ids": done,
+                    "by_kind": by_kind,
+                    "pending_batch_ids": [key for key in planned if key not in completed],
+                    "followup_plan_pending": bool(plan.get("followup_plan_pending"))}
+        partial = {**partial, "reviewed_manuscript": identity, "review_coverage": coverage}
+    return {**partial, "decision": "unreviewed", "score": None, "accepted": False,
+            "semantic_reviewed": False, "current": False}
+
+
+def _partial_manuscript_tex(tex: str, review: dict) -> str:
+    """Mark the local reading copy without altering the manuscript or its review fingerprint."""
+    note = "研究运行已停止，以下为已保存的部分稿。"
+    if not review.get("semantic_reviewed"):
+        note += "全文审阅未完成。"
+        coverage = review.get("review_coverage") or {}
+        done, total = coverage.get("completed"), coverage.get("total")
+        if isinstance(done, int) and isinstance(total, int) and 0 <= done <= total and total > 0:
+            note += f"已核准当前计划的 {done}/{total} 批。"
+    marker = r"\maketitle"
+    return tex.replace(marker, marker + "\n" + r"\begin{center}\small\textbf{" + note + r"}\end{center}", 1)
 
 
 def _snapshot_from_store(store, team: TeamRun):

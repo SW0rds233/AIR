@@ -7,6 +7,22 @@ from src.research.questions import research_questions_from_brief
 from src.publication.review_status import review_state
 
 
+def latest_review_attempt(run: dict) -> dict:
+    results = run.get("results") or {}
+    stored = (run.get("delivery") or {}).get("review") or {}
+    if run.get("status") == "stopped" and stored.get("reviewed_manuscript") and stored.get("review_coverage"):
+        # The export reconciles successful in-flight pages after a cancellation.
+        return stored
+    for tid in reversed(run.get("task_order") or []):
+        result = results.get(tid) or {}
+        if result.get("agent") == "review":
+            payload = result.get("payload") or {}
+            measured = payload if payload.get("reviewed_manuscript") else payload.get("last_measured_review")
+            if measured:
+                return measured
+    return stored.get("latest_attempt") or stored
+
+
 def publication_quality(manuscript: dict, run: dict) -> dict:
     draft = manuscript.get("manuscript", manuscript)
     identity = manuscript_identity(manuscript) if draft else {}
@@ -21,7 +37,7 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
                      else "completed" if draft else "not_started")
     reviews = [results[tid].get("payload") or {} for tid in run.get("task_order") or []
                if tid in results and results[tid].get("agent") == "review"]
-    attempt = reviews[-1] if reviews else stored_review.get("latest_attempt") or stored_review
+    attempt = latest_review_attempt(run)
     semantic = next((r for r in reversed(reviews) if r.get("semantic_reviewed")), None)
     semantic = semantic or (stored_review if stored_review.get("semantic_reviewed") else {})
     reviewed = semantic.get("reviewed_manuscript") or {}
@@ -74,6 +90,7 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
                    "partial_findings": findings,
                    "coverage": {"signature": coverage.get("signature"),
                                 "completed": coverage.get("completed"), "total": coverage.get("total"),
+                                "by_kind": coverage.get("by_kind") or {},
                                 "status": coverage.get("status"),
                                 "followup_plan_pending": coverage.get("followup_plan_pending", False)}},
         "question_coverage": questions,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from src.research.classification import is_applied_assertion, is_design_disclosure
 from src.research.dependency_graph import DependencyGraph
 from src.research.schemas import (
     Assurance,
@@ -50,14 +51,6 @@ def _symbol_text(text: str) -> str:
     return re.sub(r"_\{([^{}]+)\}", r"_\1", text)
 
 
-def _design_disclosure(claim: Claim) -> bool:
-    """An explicitly unproved grouping proposal is not a result awaiting proof."""
-    return (claim.claim_type == ClaimType.scenario and claim.status == ClaimStatus.proposed
-            and not (claim.formal_spec or claim.lhs or claim.rhs or claim.effect_estimate)
-            and bool(re.search(r"候选设计|候选分组|分层建议|设计提案", claim.statement))
-            and bool(re.search(r"尚非已证实|尚未证实|未经验证|待验证|不构成.*因果", claim.statement)))
-
-
 @dataclass
 class GateResult:
     passed: bool
@@ -92,6 +85,20 @@ def theory_validity_gate(
     current_claim_versions = {claim.id: claim.version for claim in claims}
     if not claims:
         unresolved.append("没有已登记命题可供核验")
+    if snapshot is not None and snapshot.evidence:
+        from src.research.evidence import judged_support, quote_is_locatable
+        targets = {(claim.id, claim.version) for claim in claims if is_applied_assertion(claim)
+                   and claim.status not in (ClaimStatus.supported, ClaimStatus.refuted)}
+        if targets:
+            materials = snapshot.evidence
+            bound = [row for row in materials if (row.claim_id, row.claim_version) in targets]
+            reviewed = [row for row in bound if row.reviewer in {"llm", "human"}]
+            supported = [row for row in reviewed if judged_support(row)]
+            if not any(row.support_scope == "claim" for row in supported):
+                quoted = sum(quote_is_locatable(row, row.support_evidence) for row in reviewed)
+                unresolved.append(f"未定应用命题的整条支持为 0/{len(materials)} 条材料；"
+                                  f"绑定当前版本 {len(bound)}，语义判读 {len(reviewed)}，"
+                                  f"判读引文可定位 {quoted}，局部支持 {len(supported)}。")
     obligations = [obligation for obligation in obligations
                    if current_claim_versions.get(obligation.claim_id,
                                                   obligation.claim_version)
@@ -138,7 +145,7 @@ def theory_validity_gate(
 
     for claim in claims:
         from src.verification.definitions import is_notation_definition
-        if _design_disclosure(claim):
+        if is_design_disclosure(claim):
             continue  # Keep proposed status; open obligations above still block.
         if is_notation_definition(claim) and claim.status not in (ClaimStatus.supported, ClaimStatus.refuted):
             continue  # A notation disclosure is not a verified scientific conclusion.

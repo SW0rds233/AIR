@@ -19,8 +19,9 @@ from src.research.schemas import (
 
 
 def _is_equivalent(row: NoveltyComparisonRow) -> bool:
-    text = (row.difference or "").lower()
-    return "等价" in text or "same" in text
+    text = (row.difference or "").strip().lower()
+    # The per-dimension tag "same" can occur in otherwise different results.
+    return text in {"相同", "same", "equivalent", "等价"} or text.startswith("等价 (")
 
 
 def _comparison_basis(record: NoveltyRecord) -> str:
@@ -80,14 +81,16 @@ def assess(
         record.conclusion = "检索失败, 保持未决"
         return record
     rows = list(rows or [])
-    pre_analyzed = [r for r in rows if (r.difference or "").strip()]
-    if analyze and rows and not pre_analyzed:
+    pending = [i for i, row in enumerate(rows) if not (row.difference or "").strip()]
+    if analyze and pending:
         # 只对**尚未分析**的行做自动比对; 已带 difference 的行走 (由调用方或人工
         # 提供) 一律保留 —— 自动分析不得覆盖已有的、可能更权威的差异判定。
         try:
             from src.research.novelty_compare import analyze_rows, summarize
 
-            rows, comparisons = analyze_rows(claim, rows, evidence=evidence)
+            reviewed, comparisons = analyze_rows(claim, [rows[i] for i in pending], evidence=evidence)
+            for index, reviewed_row in zip(pending, reviewed):
+                rows[index] = reviewed_row
             record.difference_summary = summarize(comparisons)
         except Exception as e:  # noqa: BLE001 - 差异分析失败不得吞掉检索结果
             record.inaccessible.append(f"差异分析失败: {e}")
@@ -115,10 +118,10 @@ def assess(
     else:
         # 命中但差异未分析: 保持待比较, 不得升级为"可能不同"
         record.status = NoveltyStatus.unchecked
-        record.conclusion = (
-            f"检索到 {len(record.rows)} 条相近结果, 但前提/结论差异尚未分析; "
-            "保持待比较, 不得据此宣称创新"
-        )
+        checked = record.difference_summary.get("not_comparable", 0)
+        detail = (f"其中 {checked} 条在已有资料下无法判定前提/结论差异"
+                  if checked else "现有对照不足以判定前提/结论差异")
+        record.conclusion = f"检索到 {len(record.rows)} 条相近结果，{detail}；须补读原文，保持待比较。"
     return record
 
 
@@ -146,15 +149,18 @@ def render_novelty(record: NoveltyRecord) -> str:
     if record.inaccessible:
         lines.append("- 检索受限: " + "; ".join(record.inaccessible))
     if record.rows:
+        def cell(value: str) -> str:
+            return " ".join(value.split()).replace("|", "\\|") or "—"
         lines.append("")
-        lines.append("| 已有结果 | 定位 | 差异 |")
-        lines.append("|---|---|---|")
+        lines.append("| 已有结果 | 定位 | 原文条件 | 既有结论或检索片段 | 差异 |")
+        lines.append("|---|---|---|---|---|")
         for r in record.rows:
-            lines.append(f"| {r.result} | {r.locator or '—'} | {r.difference} |")
+            lines.append("| " + " | ".join(cell(s) for s in (
+                r.result, r.locator, r.premises, r.conclusion, r.difference)) + " |")
     lines.append("")
     lines.append(f"结论: {record.conclusion}")
     if record.status == NoveltyStatus.unchecked:
         lines.append("（尚未完成等价性比较，不能据此判断新颖性）")
-    else:
+    elif record.status == NoveltyStatus.potentially_distinct:
         lines.append(f"（{record.bounded_statement}）")
     return "\n".join(lines)

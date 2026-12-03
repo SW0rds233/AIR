@@ -243,7 +243,7 @@ LLM_MAX_RETRIES = 0  # Compatibility name; retries belong to the shared task bud
 # 不通过把单次模型等待抬高到大于窗口来替代恢复。
 TASK_MAX_WALL_SECONDS = float(os.getenv("TASK_MAX_WALL_SECONDS", "600"))
 WRITING_TASK_MAX_WALL_SECONDS = float(os.getenv("WRITING_TASK_MAX_WALL_SECONDS", str(TASK_MAX_WALL_SECONDS)))
-REVIEW_TASK_MAX_WALL_SECONDS = float(os.getenv("REVIEW_TASK_MAX_WALL_SECONDS", str(TASK_MAX_WALL_SECONDS)))
+REVIEW_TASK_MAX_WALL_SECONDS = float(os.getenv("REVIEW_TASK_MAX_WALL_SECONDS", str(3 * TASK_MAX_WALL_SECONDS)))
 
 # ===== 理论研究模式的资源预算 =====
 # 除动作/工具调用次数外, 还要限制模型 token、费用与墙钟时间; 任一超限即**停止并导出

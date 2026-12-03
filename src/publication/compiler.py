@@ -3,6 +3,7 @@ from __future__ import annotations
 """Compile the canonical manuscript; reject partial PDFs and unresolved citations."""
 
 import logging
+import os
 import re
 import subprocess
 import time
@@ -10,6 +11,10 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 DEFAULT_LATEX_ENGINE = "xelatex"
+
+
+def latex_engine() -> str:
+    return os.getenv("AIR_XELATEX") or DEFAULT_LATEX_ENGINE
 
 # 编译轮次上限
 MAX_COMPILE_ROUNDS = 3
@@ -42,13 +47,21 @@ _RERUN_PATTERNS = (
 )
 
 
-def compile_latex(tex_path: str, workdir: str | None = None, engine: str = DEFAULT_LATEX_ENGINE) -> tuple[bool, str]:
+def compile_latex(tex_path: str, workdir: str | None = None, engine: str | None = None) -> tuple[bool, str]:
     """Compile until references stabilize; only file-lock failures are retried."""
     path = Path(tex_path).resolve()
+    engine = engine or latex_engine()
     output_dir = Path(workdir).resolve() if workdir is not None else path.parent
     output_dir.mkdir(parents=True, exist_ok=True)
     cwd = str(output_dir)
     pdf_path = output_dir / path.with_suffix(".pdf").name
+    child_env = os.environ.copy()
+    # TeX invokes sibling helpers (e.g. xdvipdfmx). A Windows runtime can also be
+    # provided to the child alone on machines without a system-wide VC runtime.
+    bin_dirs = [str(Path(engine).parent)] if Path(engine).is_absolute() else []
+    if runtime_dir := os.getenv("AIR_TEX_RUNTIME_DIR"):
+        bin_dirs.append(runtime_dir)
+    child_env["PATH"] = os.pathsep.join([*bin_dirs, child_env.get("PATH", "")])
 
     def _run_once():
         try:
@@ -56,7 +69,7 @@ def compile_latex(tex_path: str, workdir: str | None = None, engine: str = DEFAU
                 [engine, "-interaction=nonstopmode", "-halt-on-error", "-file-line-error",
                  "-output-directory", cwd, str(path)],
                 capture_output=True, text=True, timeout=180,
-                cwd=cwd, encoding="utf-8", errors="replace",
+                cwd=cwd, encoding="utf-8", errors="replace", env=child_env,
             )
             log = (result.stdout or "") + (result.stderr or "")
             engine_log = output_dir / path.with_suffix(".log").name

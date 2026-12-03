@@ -358,7 +358,6 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         reader_needs = _unreadable_source_needs(evidence_items)
         evidence_items = [quarantine_source_text(row) for row in evidence_items]
         evidence_items = _inherit_registered_bibliography(evidence_items, context)
-        novelty_changes = self._novelty_records(task, context, evidence_items)
         runtime.emit("evidence_retrieval", {
             "task_id": task.task_id, "agent": self.role,
             **_coverage_dict(coverage), "sources": len(evidence_items),
@@ -374,7 +373,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     blocking=False)],
                 usage=usage,
                 payload={"coverage": _coverage_dict(coverage), "retrieval_plan": retrieval_plan},
-                changes=novelty_changes)
+                changes=self._novelty_records(task, context, []))
 
         evidence_items = self.assess_sources(task, context, runtime, usage, evidence_items)
         locatable = [e for e in evidence_items if e.get("locator")]
@@ -393,7 +392,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         # —— 没有检索能力时也落一条 `unchecked` 并写明原因, 否则交付物看起来像
         # "没有新颖性问题"。判定由 `research/novelty.py` 做 (零 LLM), 这里只提供
         # 对照来源 (本地库优先, 否则外部检索)。
-        changes.extend(novelty_changes)
+        changes.extend(self._novelty_records(task, context, evidence_items))
         needs = [*reader_needs, *self._needs_from(evidence_items, locatable, coverage)]
         for claim_id in dict.fromkeys(str(row.get("claim_id") or "") for row in evidence_items
                                      if row.get("relation") in {"supports", "partially_supports"}
@@ -836,6 +835,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         不为义务/来源做 —— 那两者的"新"没有意义。
         """
         from src.research.novelty_service import assess_novelty_for
+        from src.research.snapshot import _evidence_of
 
         rows = [row for row in (context.objects.get("claim") or []) if row.get("id")]
         if not rows:
@@ -846,7 +846,13 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             claim = _parse_claim(row)
             if claim is None:
                 continue
-            evidence = [e for e in items if str(e.get("claim_id", "")) == claim.id]
+            evidence = []
+            for item in items:
+                if item.get("claim_id") == claim.id and item.get("claim_version", 1) == claim.version:
+                    try:
+                        evidence.append(_evidence_of(item))
+                    except (ValueError, TypeError):
+                        continue  # Malformed excerpt cannot be the basis for a comparison.
             try:
                 record, scope = assess_novelty_for(
                     claim, service=service, evidence=evidence,

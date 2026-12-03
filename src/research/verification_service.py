@@ -337,21 +337,17 @@ class VerificationService:
         if ok:
             updates["coverage"] = Coverage.target
             updates["support_kind"] = extra.get("support_kind", SupportKind.informal_argument)
-        record = None
-        result = None
-        if ok:
-            from src.research.theorist import PlannedCheck
-
-            result = VerificationResult(tool="rule", status=VerificationStatus.passed,
-                                        certificate=certificate, detail=certificate)
-            record = self._record_from(
-                claim, obligation,
-                PlannedCheck(tool="rule", operation=obligation.kind,
-                             arguments={"kind": obligation.kind}),
-                result,
-                record_id=f"ver-{claim.id}-{obligation.id}",
-                usable=True,
-                support_kind=extra.get("support_kind", SupportKind.informal_argument))
+        from src.research.theorist import PlannedCheck
+        # Missing requirements are reproducible check outcomes. Keep the diagnostic
+        # through the commit service without certifying the claim or the obligation.
+        result = VerificationResult(tool="rule",
+            status=VerificationStatus.passed if ok else VerificationStatus.unknown,
+            certificate=certificate if ok else "", detail=certificate if ok else obligation.detail)
+        record = self._record_from(
+            claim, obligation,
+            PlannedCheck(tool="rule", operation=obligation.kind, arguments={"kind": obligation.kind}),
+            result, record_id=f"ver-{claim.id}-{obligation.id}", usable=ok,
+            support_kind=extra.get("support_kind", SupportKind.informal_argument) if ok else SupportKind.none)
         return CheckOutcome(
             tool="rule", evaluated=True, closed=ok, record=record, result=result,
             obligation_updates=updates,

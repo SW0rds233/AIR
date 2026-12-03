@@ -69,6 +69,7 @@ def export_package(
     write_unresolved_report(root, snapshot, notes or [])
     (root / "manuscript.md").write_text(manuscript_md, encoding="utf-8")
     if manuscript_tex:
+        (root / "manuscript.tex").write_text(manuscript_tex, encoding="utf-8")
         (root / "paper.tex").write_text(manuscript_tex, encoding="utf-8")
 
     manifest = {
@@ -297,15 +298,9 @@ def _render_novelty(snapshot: ResearchSnapshot) -> str:
     if not snapshot.novelty:
         lines.append("未开展新颖性检索; 不得宣称原创。")
         return "\n".join(lines) + "\n"
+    from src.research.novelty import render_novelty
     for record in snapshot.novelty:
-        lines.append(f"## {record.claim_id}")
-        lines.append(f"- 状态: {record.status.value}")
-        lines.append(f"- 检索日期: {record.search_date}")
-        if record.queries:
-            lines.append("- 查询: " + "; ".join(record.queries))
-        lines.append(f"- 结论: {record.conclusion}")
-        lines.append(f"- （{record.bounded_statement}）")
-        lines.append("")
+        lines.extend([render_novelty(record), ""])
     return "\n".join(lines)
 
 

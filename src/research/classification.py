@@ -50,6 +50,23 @@ def is_theoretical_claim(claim: Any) -> bool:
     return kind in ("definitional", "descriptive") and strategy in ("derivation", "proof")
 
 
+def is_design_disclosure(claim: Any) -> bool:
+    row = claim if isinstance(claim, dict) else claim.model_dump(mode="json")
+    statement = str(row.get("statement") or "")
+    return (row.get("claim_type") == "scenario" and row.get("status", "proposed") == "proposed"
+            and not any(row.get(k) for k in ("formal_spec", "lhs", "rhs", "effect_estimate"))
+            and bool(re.search(r"候选设计|候选分组|分层建议|设计提案", statement))
+            and bool(re.search(r"尚非已证实|尚未证实|未经验证|待验证|不构成.*因果", statement)))
+
+
+def is_applied_assertion(claim: Any) -> bool:
+    row = claim if isinstance(claim, dict) else claim.model_dump(mode="json")
+    return (row.get("statement_role", "assertion") == "assertion"
+            and row.get("claim_type") in {"causal", "descriptive", "associational",
+                                          "predictive", "scenario", "normative"}
+            and not is_design_disclosure(row) and not is_theoretical_claim(row))
+
+
 def is_empirical_mechanism(claim: Any) -> bool:
     """A prose mechanism needs evidence even if its study is labelled theory."""
     row = claim if isinstance(claim, dict) else claim.model_dump(mode="json")

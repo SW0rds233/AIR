@@ -46,6 +46,8 @@ class RefKind(str, Enum):
     model = "model"
     figure = "figure"
     verification = "verification"
+    gap = "gap"
+    validation_plan = "validation_plan"
     block = "block"
 
 
@@ -214,6 +216,7 @@ class WritingPacket(BaseModel):
     prior_manuscript: dict[str, Any] = Field(default_factory=dict)
     #: 未决项: 写作不得掩盖未决, 必须如实写出来。
     unresolved: list[str] = Field(default_factory=list)
+    research_gaps: list[dict[str, Any]] = Field(default_factory=list)
     snapshot_id: str = ""
     input_versions: dict[str, int] = Field(default_factory=dict)
     revision_of: str = ""        # 修订时指向上一版 manuscript_id
@@ -240,6 +243,7 @@ class WritingPacket(BaseModel):
             "review_issues": list(self.review_issues),
             "prior_manuscript": dict(self.prior_manuscript),
             "unresolved": list(self.unresolved),
+            "research_gaps": list(self.research_gaps),
             "snapshot_id": self.snapshot_id,
             "input_versions": dict(self.input_versions),
             "revision_of": self.revision_of,

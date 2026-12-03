@@ -1,5 +1,7 @@
 """Locate concrete editorial problems without treating text matching as scientific review."""
 import re
+from collections import Counter
+from difflib import SequenceMatcher
 
 
 def requests_estimation(packet):
@@ -58,6 +60,71 @@ def manuscript_findings(paper, packet):
                 targets = [b.block_id for s in sections for b in s.blocks[:1]][:1]
             for key in dict.fromkeys(targets):
                 findings.append((key, "题目要求推算，尚需核对可代入的方案；给出结果量、基线、计算规则、参数的单位与取得方式，并标明哪些数值尚缺"))
+    findings.extend(_structure_findings(sections, packet))
+    return findings
+
+
+_COUNT = dict(zip("二两三四五六七八九", [2, 2, 3, 4, 5, 6, 7, 8, 9]))
+_LINK_COUNT = re.compile(r"([2-9]|[二两三四五六七八九])(?:个|条)?(?:[\u4e00-\u9fff]{1,6}的)?(?:单箭头)?(?:链环|机制环节)")
+_CONDITION = re.compile(r"(?:若|如果)([^。！？；;]{16,160}?)[，,]\s*则([^。！？；;]{4,100})")
+
+
+def _structure_findings(sections, packet):
+    counts = {(c["id"], int(c.get("version") or 1)): len(c["mechanism_links"])
+              for c in packet.claims if c.get("id") and c.get("mechanism_links")}
+    conditions, disclosed, lengths = {}, set(), Counter()
+    findings = []
+    limitation_target = next((b for s in sections if s.role == "discussion" for b in s.blocks if b.text), None)
+    if limitation_target is None:
+        limitation_target = next((b for s in sections for b in s.blocks if b.role == "limitation" and b.text), None)
+    for section in sections:
+        for block in section.blocks:
+            text = block.text or ""
+            lengths[section.role] += len(text) + len(block.math or "") + sum(
+                len(str(cell)) for row in block.data.get("rows", []) if isinstance(row, list) for cell in row)
+            if section.role in {"discussion", "conclusion"} or block.role == "limitation":
+                if text.strip():
+                    disclosed.update((ref.id, ref.version) for kind, ref in zip(block.ref_kinds, block.refs)
+                                     if kind == "gap")
+            if not text or block.role == "table":
+                continue
+            paragraphs = re.split(r"\n\s*\n", text)
+            if any(len(p.strip()) > 300 and len(re.findall(r"[\u4e00-\u9fff]", p)) >= 100 for p in paragraphs):
+                findings.append((block.block_id, "长段超过 300 字，按论点、前提和例证分段并保留原有依据"))
+            elif any(len(s) > 120 and s.count("，") + s.count("；") >= 3 and re.search(r"[\u4e00-\u9fff]", s)
+                     for s in re.split(r"[。！？\n]", text)):
+                findings.append((block.block_id, "长句包含多个并列或转折分句，分开陈述主张、条件和例外，保留引用范围"))
+            for match in _CONDITION.finditer(text):
+                premise, consequence = ("".join(part.split()) for part in match.groups())
+                if premise in conditions:
+                    first, other = conditions[premise]
+                    if (first != block.block_id and bool(re.search(r"不|无|未", consequence)) == bool(re.search(r"不|无|未", other)) and
+                            SequenceMatcher(None, consequence, other, autojunk=False).ratio() >= .55):
+                        findings.append((block.block_id, f"与 {first} 的条件及预测近似重复，核对方向与边界后合并相同的论证"))
+                else:
+                    conditions[premise] = block.block_id, consequence
+            linked = [(r.id, r.version) for kind, r in zip(block.ref_kinds, block.refs)
+                      if kind == "claim" and (r.id, r.version) in counts]
+            if len(linked) == 1:
+                claim = linked[0]
+                mentioned = {_COUNT[n] if n in _COUNT else int(n) for n in _LINK_COUNT.findall(text)}
+                if mentioned and counts[claim] not in mentioned:
+                    numbers = "、".join(map(str, sorted(mentioned)))
+                    findings.append((block.block_id, f"核对链环口径：所引 {claim[0]} v{claim[1]} 命题所列 "
+                                     f"{counts[claim]} 个环节，正文写作 {numbers}；逐项核对所引版本，解释拆分或合并的对应关系"))
+    missing = [g for g in packet.research_gaps if (g["id"], int(g.get("version") or 1)) not in disclosed]
+    if missing:
+        target = limitation_target or next((b for s in reversed(sections) for b in s.blocks if b.text), None)
+        if target:
+            findings.append((target.block_id, "局限部分缺少以下研究缺口的版本关联，请核对正文是否已说明并按实际含义关联："
+                             + "、".join(g["id"] for g in missing)))
+    if (re.search(r"影响|效应|收益|变化|\bimpact\b", packet.original_request or packet.main_question, re.I)
+            and lengths["result"] and lengths["method"] > 1.4 * lengths["result"]
+            and 3 * lengths["method"] > sum(lengths.values())):
+        target = next((b for s in sections if s.role == "method" for b in s.blocks if b.text), None)
+        if target:
+            findings.append((target.block_id, "方法篇幅超过可见正文的三分之一且明显长于结果，核对哪些方法说明可合并，"
+                             "在结果解释实际对照、条件或测量缺口；不要为平衡篇幅填造发现"))
     return findings
 
 

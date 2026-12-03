@@ -9,7 +9,7 @@ import pytest
 
 def test_failed_review_has_no_score_and_cannot_be_current():
     verdict = judge_review([], semantic_reviewed=False)
-    assert verdict['score'] in (None, 0)
+    assert verdict['score'] is None
     result = apply_review_gate({'accepted': True}, {**verdict, 'current': True})
     assert not result['review']['current']
     assert not result['accepted']
@@ -113,7 +113,7 @@ def test_review_quota_failure_requires_recovery_without_auto_retry(monkeypatch):
     monkeypatch.setattr(agent, 'tool_loop', fail)
     result = agent._run(AgentTask(agent='review', objective='review'), ContextPack(),
         SimpleNamespace(llm_available=lambda *_: True), UsageRecord(), [])
-    assert result.payload['score'] == 0
+    assert result.payload['score'] is None
     assert result.payload['recovery_required']
     assert not result.followup_needs
 

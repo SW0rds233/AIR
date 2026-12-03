@@ -3,12 +3,21 @@ import re
 
 
 def anchored_science_findings(blocks, issues):
+    return _anchored_findings(blocks, issues, "science", {"revise_text"})
+
+
+def anchored_citation_findings(blocks, issues):
+    return _anchored_findings(blocks, issues, "citation",
+                              {"verify_source", "replace_source", "revise_citation", "withdraw_citation", "revise_text", "research"})
+
+
+def _anchored_findings(blocks, issues, category, actions):
     """Locate an open substantive correction by its original quote in the named block."""
     by_id = {block.block_id: "".join((block.text + "\n" + block.math).split()) for block in blocks}
     matches = []
     for issue in issues:
-        if (issue.get("category") != "science" or issue.get("severity") not in {"major", "blocking"}
-                or issue.get("repair_action") != "revise_text"
+        if (issue.get("category") != category or issue.get("severity") not in {"major", "blocking"}
+                or issue.get("repair_action") not in actions
                 or issue.get("status", "open") not in {"open", "not_rechecked"}):
             continue
         quote = "".join(str(issue.get("quoted_text") or "").split())
