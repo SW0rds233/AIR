@@ -153,6 +153,10 @@ def _authors(value) -> str:
     return ", ".join(out)
 
 
+def zero_journal_locator(source: dict[str, Any]) -> bool:
+    return all(re.fullmatch(r"0+", str(source.get(field, "")).strip()) for field in ("volume", "issue"))
+
+
 def format_reference(source: dict[str, Any]) -> str:
     kind = source.get("publication_type") or source.get("doc_type") or "journal-article"
     title, year = str(source.get("title") or ""), str(source.get("year") or "")
@@ -172,6 +176,8 @@ def format_reference(source: dict[str, Any]) -> str:
     if code == "J":
         entry += ". " + venue + f", {year}"
         volume, issue, pages = (str(source.get(key) or "") for key in ("volume", "issue", "pages"))
+        if zero_journal_locator(source):
+            volume, issue = "", ""
         if volume:
             entry += f", {volume}"
         if issue:

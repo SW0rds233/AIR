@@ -88,7 +88,7 @@ def _final_review_task(results, task_order, manuscript=None):
     latest_writer, _, written = _review_positions(results, task_order)
     if (latest_writer >= 0 or manuscript) and not _review_matches_manuscript(
             results, task_order, manuscript or written, semantic=False):
-        return AgentTask(agent="review", objective="独立审阅最后一版稿件及引用，更新交付结论",
+        return AgentTask(agent="review", budget=task_budget_for("review"), objective="独立审阅最后一版稿件及引用，更新交付结论",
                          hints={"final_review_for": task_order[latest_writer] if latest_writer >= 0 else "stored"})
     return None
 
@@ -123,7 +123,7 @@ def _review_recovery(state, task_order, manuscript):
                    or (index > writer and not state.results[tid].payload.get("reviewed_manuscript")))]
     if len(failed) >= 2:
         return None, "当前稿件的独立审阅连续两次无效，停止重复调用并封存诊断与部分成果"
-    return AgentTask(agent="review", objective="修复当前稿件的审阅格式与定位，不扩展研究",
+    return AgentTask(agent="review", budget=task_budget_for("review"), objective="修复当前稿件的审阅格式与定位，不扩展研究",
                      hints={"review_recovery_for": identity["content_hash"]}), ""
 
 
@@ -1041,6 +1041,15 @@ class TeamRun:
         result = self.executor.execute(task, context)
         previous = results.get(task.task_id)
         if previous is not None and previous.pending_resume:
+            measured = previous.payload.get("last_measured_review") or previous.payload
+            if (task.agent == "review" and not result.payload.get("reviewed_manuscript")
+                    and (measured.get("review_coverage") or {}).get("status") == "incomplete"):
+                from src.publication.manuscript_state import manuscript_identity
+                manuscript = (context.objects.get("manuscript") or [{}])[-1]
+                if measured.get("reviewed_manuscript") == manuscript_identity(manuscript):
+                    result.payload["last_measured_review"] = {
+                        key: measured[key] for key in ("reviewed_manuscript", "review_coverage",
+                            "semantic_reviewed", "issues", "partial_finding_ids") if key in measured}
             # Same task, new attempt: keep spent usage without re-committing old changes.
             result.payload["model_attempts"] = (int(previous.payload.get("model_attempts", previous.usage.llm_calls))
                                                + int(result.payload.get("model_attempts", result.usage.llm_calls)))
@@ -1226,7 +1235,8 @@ class TeamRun:
         return self._cached_default_builder
 
     def _enqueue_unverified_formal_claims(self):
-        """Recover missing proof needs from committed objects, including after resume."""
+        """Schedule a bounded check of a registered claim, including after resume."""
+        from src.research.classification import is_applied_assertion
         store = getattr(getattr(self, "task_store", None), "store", None)
         if store is None or not callable(getattr(store, "list_latest", None)):
             return
@@ -1237,20 +1247,23 @@ class TeamRun:
                      if row.get("task_id") in self.loop.results
                      and (row.get("hints") or {}).get("verification_only")}
         for claim in object_rows(store, "claim", run_id=self.run_id):
-            if not claim.get("formal_spec") or claim.get("statement_role") != "assertion":
+            applied = is_applied_assertion(claim)
+            if not applied and (not claim.get("formal_spec") or claim.get("statement_role") != "assertion"):
                 continue
             cid, version = claim["id"], int(claim.get("version") or 1)
-            done = (cid, version) in attempted or any(
+            done = (cid, version) in attempted or (not applied and any(
                 record.get("claim_id") == cid and int(record.get("claim_version") or 1) == version
-                and not record.get("stale") and record.get("scope") == "target" for record in records)
+                and not record.get("stale") and record.get("usable") is not False
+                and record.get("scope") == "target" for record in records))
             self.loop.open_needs = [need for need in self.loop.open_needs
                 if not (need.hints.get("verification_only") and need.hints.get("claim_id") == cid)]
             if done:
                 continue
             self.loop.open_needs.append(ResearchNeed(kind="derivation",
-                statement=f"核验已编码命题 {cid} v{version}: {claim['statement'][:300]}",
-                why="登记形式化编码后必须实际执行；工具不支持则保留诊断，不扩展旁支",
+                statement=f"核验{'应用命题的范围、依据和设计' if applied else '已编码命题'} {cid} v{version}: {claim['statement'][:300]}",
+                why="按命题版本执行已登记的核查，保留证书和未满足的条件",
                 hints={"verification_only": True, "claim_id": cid, "claim_version": version,
+                       "applied_obligations": applied,
                        "root_claim_id": cid, "trigger_id": f"reasoning-proof:{cid}:v{version}"},
                 acceptance=["提交与当前版本对齐的真实核验证书、反例或能力限制"], blocking=True))
 
@@ -1493,15 +1506,20 @@ class TeamRun:
             return False
         previous = (row.get("hints") or {}).get("checkpoint_resume") or {}
         attempts = int(previous.get("attempts", 0)) + 1
-        advanced = previous.get("signature") != signature or completed > int(previous.get("completed", -1))
+        high = int(previous.get("high_water", previous.get("completed", 0)))
+        advanced = completed > high if task.agent == "review" else (
+            previous.get("signature") != signature or completed > int(previous.get("completed", -1)))
         stalled = 0 if advanced else int(previous.get("stalled", 0)) + 1
         if attempts > total + 2 or stalled >= 2:
+            result.payload["checkpoint_resume_stalled"] = True
             result.payload["deferred_reason"] = "分段任务续跑未取得新进展，保留检查点与未完成原因，停止重复调用"
             self.runtime.emit("checkpoint_resume_stalled", {"task_id": task.task_id, "completed": completed,
-                                                          "total": total, "attempts": attempts})
+                                                          "total": total, "high_water": max(high, completed),
+                                                          "attempts": attempts})
             return False
         row["hints"] = {**(row.get("hints") or {}), "checkpoint_resume": {
-            "signature": signature, "completed": completed, "attempts": attempts, "stalled": stalled}}
+            "signature": signature, "completed": completed, "high_water": max(high, completed),
+            "attempts": attempts, "stalled": stalled}}
         row["attempt"] = int(row.get("attempt", 1)) + 1
         state.pending_retries.add(assignment_key(state.brief, task.agent, task.objective))
         self.save_state()
@@ -1512,7 +1530,7 @@ class TeamRun:
     def _recover_network_task(self, task, result, state) -> bool:
         """Reopen the same task once per interruption kind within the run budget."""
         kind = result.payload.get("deferred_kind")
-        if (kind not in {"network", "watchdog_gap"} or self.cancel.cancelled
+        if (kind not in {"network", "watchdog_gap"} or result.payload.get("checkpoint_resume_stalled") or self.cancel.cancelled
                 or state.rounds >= self.max_rounds):
             return False
         row = next((row for row in state.plan.tasks if row.get("task_id") == task.task_id), None)
@@ -1574,7 +1592,8 @@ class TeamRun:
         for row in self.loop.plan.tasks:
             if row.get("task_id") not in pending:
                 continue
-            if row.get("agent") == "review" and self.loop.results[row["task_id"]].payload.get("checkpoint_repair_stalled"):
+            payload = self.loop.results[row["task_id"]].payload
+            if row.get("agent") == "review" and (payload.get("checkpoint_repair_stalled") or payload.get("checkpoint_resume_stalled")):
                 hints = row.setdefault("hints", {})
                 hints["review_retry_epoch"] = int(hints.get("review_retry_epoch") or 0) + 1
                 hints.pop("checkpoint_resume", None)

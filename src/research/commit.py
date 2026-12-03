@@ -247,6 +247,8 @@ class ResearchCommitService:
             if kind == "claim":
                 mapped = proposal.model_copy(update={"payload": _strip_claimed_state(proposal.payload)})
             object_id, payload = object_payload_for(task, result, mapped, kind)
+            if kind == "evidence" and not str(payload.get("reviewer") or "").strip():
+                payload["reviewer"] = "unknown"
             if proposal.kind == "claim":
                 # 丢弃角色自报的科学等级, 由判定层重算
                 payload = _strip_claimed_state(payload)
@@ -262,8 +264,8 @@ class ResearchCommitService:
             writes[(kind, object_id)] = payload
             staged[proposal.proposal_id] = proposal
 
-        # A revised claim receives current duties in the same transaction.
-        # Historical duties keep their original claim_version and certificates.
+        # Research duties belong to the scientific version, starting at registration.
+        from src.research.classification import is_applied_assertion
         from src.research.problem_formulator import obligations_for_claim
         from src.verification.definitions import is_notation_definition
         for (kind, claim_id), payload in list(writes.items()):
@@ -272,7 +274,7 @@ class ResearchCommitService:
             claim = Claim.model_validate(payload)
             previous = self.store.get('claim', claim_id)
             notation = is_notation_definition(claim)
-            if not (claim.formal_spec or notation or
+            if not (claim.formal_spec or notation or is_applied_assertion(claim) or
                     (previous and previous.get('version',1) != claim.version)):
                 continue
             existing = self._obligations_for_claim(claim_id, writes)

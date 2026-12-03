@@ -12,7 +12,7 @@ from itertools import combinations
 import json
 import re
 
-REVIEW_BATCH_VERSION = "grounded-review-batches/v6"
+REVIEW_BATCH_VERSION = "grounded-review-batches/v7"
 REVIEW_PROMPT_CHARS = 28000
 MAX_DIGEST_WINDOWS = 9
 FRONT_MATTER_BLOCKS = {"title": "blk-manuscript-title", "abstract": "blk-manuscript-abstract"}
@@ -33,6 +33,7 @@ class ReviewBatch:
     history: list[dict] = field(default_factory=list)
     digests: list[dict] = field(default_factory=list)
     material_page: int = 0
+    material_ids: list[str] = field(default_factory=list)
 
     @property
     def key(self):
@@ -183,12 +184,39 @@ def review_signature(context, *, policy=None) -> str:
     from src.publication.manuscript_state import manuscript_identity
     objects = context.objects
     manuscript = (objects.get("manuscript") or [{}])[-1]
+    def scientific_fields(row):
+        # Commits add operational provenance and may return rows in a different
+        # order on resume. Neither changes the science viewed by a reviewer.
+        return {key: value for key, value in row.items() if not key.startswith("_")}
     return _hash({"schema": REVIEW_BATCH_VERSION, "manuscript": manuscript_identity(manuscript),
-        "manuscript_payload": manuscript,
+        "manuscript_payload": scientific_fields(manuscript),
         "request": context.request, "policy": policy or {},
-        "materials": {key: objects.get(key) or [] for key in
+        "materials": {key: sorted((scientific_fields(row) for row in objects.get(key) or []), key=_json) for key in
             ("brief", "claim", "model", "evidence", "verification", "obligation", "figure")},
         "history": latest_review_issues(objects.get("review_issue") or [])})
+
+
+def page_input_hash(prompt, identity, policy):
+    return _hash([REVIEW_BATCH_VERSION, prompt, identity, policy])
+
+
+def library_revision(topics):
+    """A mutable local read/search needs a stricter checkpoint than a prompt-only answer."""
+    from pathlib import Path
+    from src.kb.store import default_db_path
+    from src.rag.vector_store import persist_directory
+
+    paths = [default_db_path(topic) for topic in topics]
+    paths.append(Path(persist_directory()) / "chroma.sqlite3")
+    stamps = []
+    for db in paths:
+        for path in (db, Path(str(db) + "-wal")):
+            try:
+                stat = path.stat()
+                stamps.append((str(path), stat.st_size, stat.st_mtime_ns))
+            except FileNotFoundError:
+                stamps.append((str(path), None))
+    return _hash(stamps)
 
 
 class ReviewCheckpointService:
@@ -245,4 +273,6 @@ def aggregate_responses(responses: list[dict]) -> dict:
             str(row.get("category_notes", {}).get(key) or "") for row in responses
             if row.get("category_notes", {}).get(key))) for key in scores},
         "previous_issue_checks": [check for row in responses for check in row.get("previous_issue_checks") or []],
+        "scope_notes": [note for row in responses for note in row.get("scope_notes") or []],
+        "unresolved_decisions": [item for row in responses for item in row.get("unresolved_decisions") or []],
         "unresolved": list(dict.fromkeys(str(note) for row in responses for note in row.get("unresolved") or []))}

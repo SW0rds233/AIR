@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Inspectable run snapshots; the ResearchStore remains the single authority."""
 
+import hashlib
 import json
 import os
 import tempfile
@@ -81,6 +82,20 @@ def write_plan_progress(*, project_id: str, problem_id: str, run_id: str,
     return root
 
 
+def write_review_plan(*, project_id: str, problem_id: str, run_id: str, plan: dict) -> Path:
+    """Archive the complete page manifest before a call; live events are bounded previews."""
+    root = progress_dir(project_id, run_id)
+    content = json.dumps({**plan, "project_id": project_id, "problem_id": problem_id, "run_id": run_id},
+                         ensure_ascii=False, indent=2, sort_keys=True)
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    archive = root / "review-plans" / f"{digest}.json"
+    if not archive.exists():
+        _atomic_text(archive, content)
+    latest = root / "review-plan.json"
+    _atomic_text(latest, content)
+    return latest
+
+
 def write_run_progress(store: Any, *, project_id: str, problem_id: str,
                        run_id: str, task: Any, result: Any) -> Path:
     """After each committed task, publish readable, non-authoritative views."""
@@ -127,8 +142,9 @@ def write_run_progress(store: Any, *, project_id: str, problem_id: str,
         "note": "过程快照；科研对象以 ResearchStore 为准，稿件尚未完成最终审阅",
     }
     if task.agent == "review":
-        _atomic_text(root / "review-attempt.json",
-                     json.dumps(dict(result.payload or {}), ensure_ascii=False, indent=2))
+        attempt_path = root / "review-attempt.json"
+        if result.payload.get("reviewed_manuscript") or not attempt_path.is_file():
+            _atomic_text(attempt_path, json.dumps(dict(result.payload or {}), ensure_ascii=False, indent=2))
         if result.payload.get("semantic_reviewed"):
             _atomic_text(root / "review-report.json",
                          json.dumps(dict(result.payload), ensure_ascii=False, indent=2))
@@ -153,12 +169,14 @@ def write_run_progress(store: Any, *, project_id: str, problem_id: str,
             "note": "稿件已组装，权威正文见 manuscript.json；尚需独立审阅", "sections": sections}, ensure_ascii=False, indent=2))
     if (root / "review-report.json").is_file():
         try:
-            report["review"] = json.loads((root / "review-report.json").read_text("utf-8"))
+            report["last_completed_review"] = json.loads((root / "review-report.json").read_text("utf-8"))
         except (OSError, ValueError):
             pass
     if (root / "review-attempt.json").is_file():
         try:
-            report["latest_review_attempt"] = json.loads((root / "review-attempt.json").read_text("utf-8"))
+            attempt = json.loads((root / "review-attempt.json").read_text("utf-8"))
+            report["latest_review_attempt"] = attempt
+            report["review"] = attempt
         except (OSError, ValueError):
             pass
     _atomic_text(root / "progress.json", json.dumps(report, ensure_ascii=False, indent=2))

@@ -36,7 +36,7 @@ from src.agents.writer_plan import (
     refine_outline,
     revision_section,
 )
-from src.publication.references import research_citation_eligible
+from src.publication.references import research_citation_eligible, zero_journal_locator
 from src.publication.claims import anchored_science_findings
 from src.publication.writing_checkpoints import (DraftInterrupted, WritingCheckpointService,
                                                 drafting_signature, checkpoint_progress)
@@ -509,6 +509,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                     + "\n可替换或删除引用，只能使用这些 source_ids: " + json.dumps(sorted(source_ids))
                     + '\n返回 JSON: {"blocks":[{"block_id":"原 id","text":"完整修订文字","math":"公式体，无 $ 分隔符",'
                       '"source_ids":["该块保留或新增的来源 id"]}]}。source_ids 省略则保留原引用，空列表表示撤引。'
+                      '在讨论或局限段用 gap_ids 列出该段实际解释的已登记缺口，只填写给定 id。'
                       '表格块可同时修订 heading 与 data={"header":[],"rows":[]}；不得为普通段落改变结构。'
                       '先修正意见直接点名的原句，随后同步结论中依赖该推论的表述。仅当已修改文字或公式、'
                       '并对照该版本命题的前提和结论时，才为该块给出 checked_claim_versions={"命题id":版本}。'
@@ -523,7 +524,8 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                         raise ValueError(note or "修订输出不是 JSON 对象")
                     patched = apply_block_patch(prior, payload.get("blocks"), {b.block_id for b in targets},
                                                 source_ids=source_ids, claim_versions=reviewed_claims,
-                                                verifications=packet.verifications, review_issues=replace_quotes)
+                                                verifications=packet.verifications, review_issues=replace_quotes,
+                                                gap_versions={g["id"]:int(g.get("version") or 1) for g in packet.research_gaps})
                     abstract = payload.get("abstract")
                     if (check_abstract and isinstance(abstract, str) and 70 <= len(abstract.strip()) <= 700
                             and not _has_revision_changelog(abstract) and abstract.strip() != prior.abstract):
@@ -642,6 +644,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 "沿用原符号并按章名指向首次推导；后文只补本节新增的推论、证据或不同前提。"
                 "结论给出这个问题的有限答案与最能区分解释的一项观测，不复述各章或逐条再列公式。"
                 "避免把多个模型、假设和结论塞进一个长段；每块最多关联两条命题，便于独立核查与修订。"
+                "核对每条机制所用命题版本及实际链环数。一个可证伪条件只展开一次，后文解释其新含义。"
                 "正文只陈述研究内容，不叙述修订动作、版本和审阅过程。"
                 "若没有已确定命题，不把候选机制称作研究结果或实测发现。"
                 "仅引用给定 ref_id；图表只有已登记才可写图号；数字须有可定位依据。"
@@ -1107,7 +1110,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         for source_id in sorted(cited):
             row = sources.get(source_id, {})
             if (row.get("publication_type") == "journal-article" and row.get("doi")
-                    and not any(row.get(field) for field in ("volume", "issue", "pages"))):
+                    and (zero_journal_locator(row) or not any(row.get(field) for field in ("volume", "issue", "pages")))):
                 needs.append(ResearchNeed(kind=NeedKind.more_sources, owner="evidence",
                     statement="核对已引期刊文章的卷期、页码或文章号", why=str(row.get("title") or source_id),
                     acceptance=["依 DOI 匹配正式出版记录，补录可核准字段；在线优先或无卷期时按实际记录保留"],
@@ -1335,7 +1338,7 @@ def _section_material(packet: WritingPacket, role: str,
     if role in {"introduction", "method", "result", "discussion", "conclusion", "revision"}:
         pieces.append("命题及其状态: " + json.dumps([
             {key: row.get(key) for key in ("id", "version", "status", "statement", "statement_role", "premises",
-                "formal_spec", "lhs", "rhs", "variables", "variable_domains", "reasoning", "support_refs",
+                "formal_spec", "lhs", "rhs", "variables", "variable_domains", "reasoning", "support_refs", "mechanism_links",
                 "scope_population", "scope_region", "scope_period", "scope_conditions", "study")}
             for row in sorted(packet.claims, key=lambda c: c.get("status") not in {"supported", "refuted"})[:20]],
             ensure_ascii=False)[:18000])
@@ -1368,6 +1371,10 @@ def _section_material(packet: WritingPacket, role: str,
             for row in packet.figures[:12]], ensure_ascii=False))
     if role in {"discussion", "conclusion", "revision"}:
         pieces.append("未决项: " + json.dumps(packet.unresolved[:18], ensure_ascii=False)[:4500])
+        if packet.research_gaps:
+            pieces.append("局限与已登记缺口逐项对应：说明缺口改变哪项判断，及可补做的观测。"
+                          "在实际解释该缺口的块 ref_ids 中给出其 id；多个同因缺口可合段。"
+                          + json.dumps(packet.research_gaps, ensure_ascii=False))
         pieces.append("未关闭义务: " + json.dumps([
             {"status": row.get("status"), "statement": row.get("statement")}
             for row in packet.obligations if row.get("status", "open") in {"open", "blocked"}
@@ -1692,6 +1699,8 @@ def _manuscript_from_payload(payload: dict[str, Any],
            for row in packet.models if row.get("id")},
         **{str(row.get("id", "")): RefKind.verification.value
            for row in packet.verifications if row.get("id")},
+        **{str(row["id"]): RefKind.validation_plan.value for row in packet.validations if row.get("id")},
+        **{str(row["id"]): RefKind.gap.value for row in packet.research_gaps if row.get("id")},
         **{str(row.get("id", "")): RefKind.figure.value
            for row in packet.figures if row.get("id")},
         **{str(row.get("source_id") or row.get("id") or ""): RefKind.source.value
@@ -1843,7 +1852,7 @@ def revision_section_targets(manuscript: Manuscript, issues: list[dict[str, Any]
 
 def apply_block_patch(manuscript: Manuscript, patches: Any, allowed: set[str], *,
                       source_ids: dict[str, int] | set[str] | None = None, claim_versions=None,
-                      verifications=(), review_issues=()) -> Manuscript:
+                      verifications=(), review_issues=(), gap_versions=None) -> Manuscript:
     if not isinstance(patches, list) or not patches:
         raise ValueError("修订须包含已定位正文块列表")
     result = manuscript.model_copy(deep=True)
@@ -1862,7 +1871,7 @@ def apply_block_patch(manuscript: Manuscript, patches: Any, allowed: set[str], *
             dropped.append({"block_id": block_id, "reason": "超过单次 12 块修订上限"})
             continue
         extra = sorted(set(patch) - {"block_id", "text", "math", "source_ids", "heading", "data",
-                                     "checked_claim_versions"})
+                                     "checked_claim_versions", "gap_ids"})
         if extra:
             ignored.append({"block_id": block_id, "fields": extra})
         # Validate the whole block before applying any part of it.
@@ -1882,9 +1891,21 @@ def apply_block_patch(manuscript: Manuscript, patches: Any, allowed: set[str], *
                     or any(not isinstance(s, str) or s not in source_ids for s in requested)):
                 dropped.append({"block_id": block_id, "reason": "引用包含未登记或不允许的来源"})
                 continue
+        if "gap_ids" in patch:
+            ids = patch["gap_ids"]
+            if (not isinstance(ids, list) or gap_versions is None
+                    or any(not isinstance(g, str) or g not in gap_versions for g in ids)):
+                dropped.append({"block_id": block_id, "reason": "缺口引用未登记"})
+                continue
         seen.add(block_id)
         block = blocks[block_id]
         before = block.to_dict()
+        if "gap_ids" in patch:
+            kept = [(k, r) for k, r in zip(block.ref_kinds, block.refs) if k != "gap"]
+            block.ref_kinds, block.refs = [k for k, _ in kept], [r for _, r in kept]
+            for gap_id in dict.fromkeys(patch["gap_ids"]):
+                block.add_ref("gap", ObjectRef(id=gap_id, version=gap_versions[gap_id]))
+                block.input_versions[gap_id] = gap_versions[gap_id]
         if "source_ids" in patch:
             versions = (source_ids if isinstance(source_ids, dict) else
                         {ref.id: ref.version for kind, ref in zip(block.ref_kinds, block.refs) if kind == "source"})
@@ -1979,8 +2000,12 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
         unknown_descriptions.get(str(field), f"待确认的输入字段：{field}")
         for field in (brief.get("unknown_fields") or [])
     ]
+    research_gaps = []
     for row in context.objects.get("gap") or []:
         unresolved.append(clip(str(row.get("statement", "")), 300))
+        if row.get("id") and row.get("statement") and row.get("status") not in {"closed", "resolved"}:
+            research_gaps.append({"id":row["id"], "version":int(row.get("version") or 1),
+                                  "statement":clip(str(row["statement"]), 300)})
     from src.agents.review_state import latest_review_issues
     ledger = context.objects.get("review_issue") or []
     known_ids = {i.get("issue_id") or i.get("id") for i in ledger}
@@ -2011,9 +2036,11 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
         prior_manuscript=prior,
         revision_of=str(prior.get("manuscript_id") or prior.get("id") or ""),
         unresolved=[u for u in unresolved if u],
+        research_gaps=research_gaps,
         snapshot_id=str(brief.get("snapshot_id") or ""),
         input_versions={**_source_versions(evidence), **{
-            str(row["id"]): int(row.get("version") or 1) for row in [*claims, *models] if row.get("id")}},
+            str(row["id"]): int(row.get("version") or 1) for row in [*claims, *models, *validations, *research_gaps]
+            if row.get("id")}},
     )
 
 

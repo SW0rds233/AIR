@@ -110,11 +110,12 @@ def _probe_figure() -> tuple[bool, str]:
 def _probe_latex() -> tuple[bool, str]:
     """检查论文导出默认调用的引擎。"""
     import shutil
-    from src.publication.compiler import DEFAULT_LATEX_ENGINE
+    from src.publication.compiler import latex_engine
 
-    if shutil.which(DEFAULT_LATEX_ENGINE):
+    engine = latex_engine()
+    if shutil.which(engine):
         return True, ""
-    return False, f"生成论文 PDF 需要 {DEFAULT_LATEX_ENGINE}，当前只能导出 .tex"
+    return False, f"生成论文 PDF 需要 {engine}，当前只能导出 .tex"
 
 
 #: 可探测能力: 名字 -> 探测函数。`tools:*` 读范围映射到这里。

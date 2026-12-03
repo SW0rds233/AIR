@@ -59,6 +59,11 @@ export function renderPublicationQuality(data: {
     : !unreviewed && score !== null ? `评分 ${score}${count(review.threshold) ? ` / 门槛 ${review.threshold}` : ''}`
     : '完成语义审阅后显示评分';
   const coverage = review.coverage;
+  const kinds: Record<string, string> = { content: '正文', material: '材料', references: '书目',
+    history: '历史意见', global: '跨章节' };
+  const kindCounts = Object.entries(coverage?.by_kind || {})
+    .filter(([, row]) => count(row.completed) && count(row.total))
+    .map(([kind, row]) => `${kinds[kind] || kind} ${row.completed}/${row.total}`).join('、');
   const reviewProgress = coverage && count(coverage.completed) && count(coverage.total)
     ? `${stale ? '历史稿' : ''}已审批次 ${coverage.completed} / ${coverage.total}${coverage.followup_plan_pending ? '；后续跨章节审阅待规划' : ''}` : '全文审阅覆盖尚未确认';
   const next = writing.state === 'incomplete' && writing.checkpoint_available
@@ -71,6 +76,8 @@ export function renderPublicationQuality(data: {
     : '核对全文审阅覆盖与交付检查结果。';
   const items = questions.items || [];
   const findings = review.state === 'incomplete' ? review.partial_findings || [] : [];
+  const partialCoverage = review.state === 'incomplete' && count(coverage?.completed) && count(coverage?.total)
+    ? `独立审阅已核准 ${coverage.completed}/${coverage.total} 批${kindCounts ? `（${kindCounts}）` : ''}。当前计划尚有 ${Math.max(0, coverage.total - coverage.completed)} 批待核准。${coverage.followup_plan_pending ? '其后还需规划跨章节复核。' : ''}${findings.length ? `已登记局部意见 ${findings.length} 条。` : ''}全文评分待定。` : '';
   return `<section class="publication-quality ${tone}" aria-labelledby="publication-quality-title">
     <div class="quality-heading"><div><span class="quality-eyebrow">论文交付检查</span>
       <h2 id="publication-quality-title">${status}</h2></div>
@@ -78,7 +85,7 @@ export function renderPublicationQuality(data: {
     ${writing.state === 'incomplete' ? `<p class="quality-explainer">${count(writing.completed) && count(writing.total)
       ? `已保存章节 ${writing.completed} / ${writing.total}；${writing.metadata_completed ? '正文仍待完成' : '完整成稿仍待完成'}`
       : '尚未形成完整稿件'}。${writing.checkpoint_available ? '已有检查点可供续写。' : ''}</p>` : ''}
-    <p class="quality-explainer">${accepted ? '交付检查已通过；学术结论仍以正文论证、证据和适用边界为准。' : '任务完成、文献数量和历史评分，均不能单独证明论文已经可交付。'}</p>
+    <p class="quality-explainer">${partialCoverage ? esc(partialCoverage) : accepted ? '交付检查已通过；学术结论仍以正文论证、证据和适用边界为准。' : '任务完成、文献数量和历史评分，均不能单独证明论文已经可交付。'}</p>
     <div class="quality-metrics">
       <div><span class="quality-label">研究问题 · 已关联正文</span><strong>${questionLabel}</strong><small>结构关联不代表已论证充分</small></div>
       <div><span class="quality-label">当前稿审阅</span><strong class="quality-word">${reviewLabel}</strong><small>${esc(scoreText)}<br>${esc(reviewProgress)}</small></div>

@@ -649,23 +649,12 @@ def novelty_lookup(service: KnowledgeService, k: int = 5) -> Callable[[Claim], l
                                                   max_results=k))
         rows: list[NoveltyComparisonRow] = []
         for ref in outcome.refs:
-            if ref.kind == "card":
-                rows.append(NoveltyComparisonRow(
-                    result=ref.title or ref.locator or ref.card_type,
-                    premises="(需人工比对)",
-                    conclusion=(ref.excerpt or "")[:300],
-                    applicability=ref.year,
-                    method=ref.card_type,
-                    difference="",   # 差异未分析 → 保持待比较
-                ))
-            else:
-                rows.append(NoveltyComparisonRow(
-                    result=ref.title,
-                    premises="(需人工比对)",
-                    conclusion=(ref.excerpt or "")[:300],
-                    applicability=ref.year,
-                    difference="",
-                ))
+            rows.append(NoveltyComparisonRow(
+                result=ref.title or ref.locator or ref.card_type,
+                source_id=ref.source_id,
+                conclusion=(ref.excerpt or "")[:300],
+                locator=ref.locator,
+            ))
         return rows
 
     # 供 NoveltyRecord 记录检索边界 (本地知识底座)

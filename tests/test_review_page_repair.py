@@ -117,11 +117,11 @@ def test_timeout_splits_required_outputs_and_does_not_repeat_same_request(tmp_pa
         return agent._run_batched(task, context, runtime, UsageRecord(), [], limit=6000)
 
     initial = run()
-    assert initial.payload["pending_resume"] and initial.payload["score"] == 0
+    assert initial.payload["pending_resume"] and initial.payload["score"] is None
     retry = run()
     assert text in prompts[0] and text in prompts[1]
     assert prompts[0] != prompts[1] and "上次调用超时" in prompts[1]
-    assert not retry.payload["semantic_reviewed"] and retry.payload["score"] == 0
+    assert not retry.payload["semantic_reviewed"] and retry.payload["score"] is None
     assert retry.proposed_changes == [] and retry.payload["review_coverage"]["completed"] == 0
     if retry_times_out:
         assert retry.payload["recovery_blocked"] and not retry.payload["pending_resume"] and not repairs

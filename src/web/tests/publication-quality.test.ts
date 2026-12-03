@@ -11,11 +11,14 @@ function view(input: Parameters<typeof renderPublicationQuality>[0]) {
 describe('publication quality is anchored to the current manuscript', () => {
   test('partial findings show their exact quote while final scoring is pending', () => {
     const node = view({ publication_quality: { review: { state: 'incomplete',
-      coverage: { completed: 2, total: 18 }, partial_findings: [{ severity: 'major',
+      coverage: { completed: 2, total: 18, by_kind: {content: {completed: 1, total: 9},
+        material: {completed: 1, total: 9}} }, partial_findings: [{ severity: 'major',
         summary: '引用对象有误', quoted_text: '<样本原句>' }] } } });
     expect(node.textContent).toContain('引用对象有误');
     expect(node.textContent).toContain('<样本原句>');
     expect(node.textContent).toContain('2 / 18');
+    expect(node.textContent).toContain('正文 1/9、材料 1/9');
+    expect(node.textContent).toContain('16 批待核准');
     expect(node.querySelector('.ready')).toBeNull();
   });
   test('missing checks remain unknown, not passed or scored zero', () => {

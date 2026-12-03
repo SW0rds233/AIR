@@ -122,10 +122,11 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
     row = latest_manuscript_row(store, problem_id=problem_id)
     from src.publication.research_coverage import assess_research_coverage
     from src.research.questions import research_questions_from_brief
+    runs = [r for r in store.list_latest("team_run") or [] if r.get("problem_id") == problem_id
+            and (not run_id or r.get("run_id") == run_id)]
+    run = max(runs, key=lambda r: str(r.get("saved_at") or ""), default={})
     if research_questions is None:
-        runs = [r for r in store.list_latest("team_run") or [] if r.get("problem_id") == problem_id]
-        latest = max(runs, key=lambda r: str(r.get("saved_at") or "")) if runs else {}
-        research_questions = research_questions_from_brief(latest.get("brief") or {}) or None
+        research_questions = research_questions_from_brief(run.get("brief") or {}) or None
     question_coverage = assess_research_coverage(row, expected_questions=research_questions)
     if blocks is None:
         payload = row.get("manuscript") if isinstance(row.get("manuscript"), dict) else row
@@ -136,14 +137,22 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
     theory = theory_validity_gate(
         snapshot.claims, snapshot.obligations, snapshot.verifications,
         snapshot.dependency_edges, snapshot=snapshot)
+    draft_payload = row.get("manuscript", row)
+    questions = research_questions or draft_payload.get("research_questions") or []
+    models = getattr(snapshot, "models", ())
+    if models and not any(model.selected for model in models) and (
+            any(q.get("kind") == "model_construction" for q in questions)
+            or any(claim.model_ref for claim in snapshot.claims)):
+        theory.reasons.append(f"建模任务共登记 {len(models)} 个候选模型，尚未选定可用于结论的模型；"
+                              "需给出适用条件、比较依据或可区分候选的观测。")
+        theory.passed = False
     delivery = delivery_gate(manuscript_md, snapshot, theory_gate=theory, blocks=blocks)
     from src.publication.manuscript_state import manuscript_identity
-    from src.publication.claims import anchored_science_findings
+    from src.publication.claims import anchored_citation_findings, anchored_science_findings
     publication = publication_gate(
         manuscript_md, snapshot, references=list(references),
         compile_status=compile_status, blocks=blocks, checklist=checklist,
         latex_source=latex_source)
-    draft_payload = row.get("manuscript", row)
     is_memo = draft_payload.get("document_kind") == "research_memo"
     if is_memo:
         publication.passed = False
@@ -159,9 +168,20 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
         if question_coverage["scope_untracked"]:
             publication.reasons.append("旧稿未登记问题范围，须复核与当前研究任务的一致性")
     if row and blocks:
+        from src.publication.quality import latest_review_attempt
         identity = manuscript_identity(row)
+        attempt = latest_review_attempt(run)
+        signature = (attempt.get("review_coverage") or {}).get("signature") if attempt.get("reviewed_manuscript") == identity else None
         current_issues = [issue for issue in store.list_latest("review_issue")
-                          if issue.get("reviewed_manuscript") == identity and issue.get("status") == "open"]
+                          if issue.get("reviewed_manuscript") == identity and issue.get("status") == "open"
+                          and (issue.get("review_scope") != "partial" or not signature
+                               or issue.get("review_signature") == signature)
+                          and (not run_id or (issue.get("_scope") or {}).get("run_id", run_id) == run_id)]
+        for block_id, issue in anchored_citation_findings(blocks, current_issues):
+            reason = f"正文块 {block_id} 的引文用途仍待核对（{issue.get('issue_id') or issue.get('id', '')}）：{issue.get('summary', '')}"
+            if reason not in publication.reasons:
+                publication.reasons.append(reason)
+                publication.passed = False
         for block_id, issue in anchored_science_findings(blocks, current_issues):
             reason = f"正文块 {block_id} 的科学推论仍有待修正的原句（{issue.get('issue_id') or issue.get('id', '')}）"
             if reason not in publication.reasons:

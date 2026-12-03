@@ -187,9 +187,9 @@ def compare_with_row(claim: Claim,
 
     # 条件只从**结构化字段**取 (不解析陈述文本: 里面的不等式是结论, 定性词也不可靠)
     our_conditions = _structured_conditions(claim)
-    their_conditions = _condition_tokens(prior_text)
+    their_conditions = _condition_tokens(row.premises)
     our_conclusions = _conclusion_tokens(our_text)
-    their_conclusions = _conclusion_tokens(prior_text)
+    their_conclusions = _conclusion_tokens(row.conclusion)
 
     dims: dict[str, str] = {}
     # 前提/条件
@@ -212,10 +212,8 @@ def compare_with_row(claim: Claim,
         ours_subset, theirs_subset = _subset(our_conclusions, their_conclusions)
         if ours_subset and theirs_subset:
             dims["conclusion"] = SAME
-        elif ours_subset:
-            dims["conclusion"] = CONTAINED   # 我们的结论是他们的子集 → 我们更弱
-        elif theirs_subset:
-            dims["conclusion"] = CONTAINS
+        # Different sets of surface formulae do not establish an implication.
+        # A missing qualifier or a disjunction reverses naïve subset reasoning.
         else:
             dims["conclusion"] = UNKNOWN
     else:
@@ -243,17 +241,11 @@ def _overall(dims: dict[str, str]) -> str:
     conclusion = dims.get("conclusion", UNKNOWN)
     if premises == SAME and conclusion == SAME:
         return EQUIVALENT
-    if conclusion in (SAME, CONTAINS) and premises == SAME:
+    if conclusion == CONTAINS and premises == SAME:
         return CONCLUSION_CONTAINED
-    if conclusion == CONTAINED and premises in (STRONGER, SAME):
-        return CONDITIONS_STRONGER
-    # 结论相同但前提更少 → 已有工作是本研究的一般化, 本研究是它的特例
-    if conclusion == SAME and premises == WEAKER:
-        return CONDITIONS_STRONGER
-    # 结论相同但本研究条件更少 → 本研究更一般
     if conclusion == SAME and premises == STRONGER:
-        return CONDITIONS_WEAKER
-    if conclusion == CONTAINED and premises == WEAKER:
+        return CONDITIONS_STRONGER
+    if conclusion == SAME and premises == WEAKER:
         return CONDITIONS_WEAKER
     if conclusion == UNKNOWN:
         return NOT_COMPARABLE
@@ -290,8 +282,8 @@ def _fill_from_evidence(row: NoveltyComparisonRow,
             updates["premises"] = boundary[:200]
     if not row.conclusion:
         updates["conclusion"] = (sentences[0] if sentences else excerpt[:200])[:200]
-    if not row.applicability:
-        updates["applicability"] = evidence.location or row.applicability
+    if not row.applicability and (evidence.population or evidence.region):
+        updates["applicability"] = " / ".join(s for s in (evidence.population, evidence.region) if s)
     if not row.method:
         method = next((w for w in _METHOD_WORDS if w in excerpt.lower()), "")
         if method:
@@ -315,56 +307,39 @@ def _formal_implication(claim: Claim, row: NoveltyComparisonRow) -> tuple[str, s
     Returns: (dimension, relation); 判不出来返回 ("", "") —— 不猜。
     只在两边都给出**同一比较符**的闭式表达式时尝试; 工具不可用或无法证明则放弃。
     """
-    ours = f"{claim.lhs} {claim.relation.value} {claim.rhs}".strip() if (claim.lhs or claim.rhs) else ""
-    theirs = (row.conclusion or "").strip()
-    if not ours or not theirs:
+    if not claim.lhs or not claim.rhs:
         return "", ""
-    op_match = re.search(r"(>=|<=|>|<|==|=)", theirs)
-    if not op_match or op_match.group(1) not in ours:
+    parts = re.split(r"(>=|<=|!=|==|>|<|=)", row.conclusion.strip())
+    if len(parts) != 3 or ({"=": "=="}.get(parts[1], parts[1]) != claim.relation.value):
         return "", ""
-    try:
-        import sympy
-        from sympy.parsing.sympy_parser import parse_expr
-    except Exception:  # noqa: BLE001 - 无符号计算能力时不做形式化辅助
+    expressions = [claim.lhs, claim.rhs, parts[0], parts[2]]
+    # Avoid changing domains at singularities, or assuming a sign not present
+    # in the source. Restrict the algebraic shortcut to polynomial expressions.
+    if not all(re.fullmatch(r"[A-Za-z0-9_+*().^\s-]{1,200}", expr) for expr in expressions):
         return "", ""
-
-    def _diff(expr_text: str) -> object | None:
-        parts = re.split(r"(?:>=|<=|>|<|==|=)", expr_text, maxsplit=1)
-        if len(parts) != 2:
-            return None
-        try:
-            return parse_expr(parts[0]) - parse_expr(parts[1])
-        except Exception:  # noqa: BLE001
-            return None
-
-    our_diff, their_diff = _diff(ours), _diff(theirs)
-    if our_diff is None or their_diff is None:
+    if any(re.search(r"[A-Za-z_]\w*\s*\(|(?:\^|\*\*)\s*(?![0123456789]\b)|\d\s*(?:\^|\*\*)", expr)
+           for expr in expressions):
         return "", ""
     try:
-        delta = sympy.simplify(our_diff - their_diff)
-        if delta == 0:
+        from src.verification.sympy_adapter import op_prove_identity
+        result = op_prove_identity({"lhs": f"({claim.lhs})-({claim.rhs})",
+                                    "rhs": f"({parts[0]})-({parts[2]})",
+                                    "variables": sorted(set(re.findall(r"[A-Za-z_]\w*", " ".join(expressions))))})
+        if result.status.value == "passed":
             return "conclusion", SAME
-        # 只在符号计算**证明**了方向时才给判定, 否则保持不可比
-        syms = {s: sympy.Symbol(s, real=True) for s in map(str, delta.free_symbols)}
-        if not syms:
-            return "", ""
-        nonneg = sympy.ask(sympy.Q.nonnegative(delta), sympy.Q.positive(syms[next(iter(syms))]))
-        if nonneg is True:
-            return "conclusion", CONTAINED       # 本研究结论更强
-        if nonneg is False:
-            return "conclusion", CONTAINS        # 已有工作更强
     except Exception:  # noqa: BLE001
         return "", ""
     return "", ""
 
 
-def compare_prior(claim: Claim, source_result) -> Comparison:
+def compare_prior(claim: Claim, source_result, *, evidence: SourceEvidence | None = None) -> Comparison:
     """逐维、有界地比较一条先前结果。
 
     `source_result` 可以是 `SourceEvidence` (已读原文, 会先抽结构化字段)
     或 `NoveltyComparisonRow` (检索层已给出的行)。
     """
-    row, evidence = _as_row_and_evidence(source_result)
+    row, supplied_evidence = _as_row_and_evidence(source_result)
+    evidence = supplied_evidence or evidence
     if evidence is not None:
         row = _fill_from_evidence(row, evidence)
     comparison = compare_with_row(claim, row, evidence)
@@ -390,16 +365,18 @@ def analyze_rows(claim: Claim,
     因此不会把"未分析"伪装成"已分析且无差异"。
     """
     by_id = {e.id: e for e in (evidence or [])}
+    by_passage = {(e.source_id, e.location): e for e in evidence or [] if e.source_id and e.location}
     by_title = {_normalize(e.title): e for e in (evidence or []) if e.title}
     out_rows: list[NoveltyComparisonRow] = []
     results: list[Comparison] = []
     for row in rows:
-        source = by_id.get((row.method or "").strip()) or by_title.get(_normalize(row.result))
-        comparison = compare_prior(claim, source) if source is not None else compare_prior(claim, row)
+        source = (by_passage.get((row.source_id, row.locator)) if row.source_id else
+                  by_id.get((row.method or "").strip()) or by_title.get(_normalize(row.result)))
+        material = _fill_from_evidence(row, source) if source is not None else row
+        comparison = compare_prior(claim, material, evidence=source)
         results.append(comparison)
-        updated = row.model_copy(update={
+        updated = material.model_copy(update={
             "difference": comparison.difference_text,
-            "locator": row.locator or comparison.dimensions.get("applicability", ""),
         })
         out_rows.append(updated)
     return out_rows, results

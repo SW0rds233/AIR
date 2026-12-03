@@ -650,7 +650,7 @@ class SourceEvidence(PublicationMetadata):
     condition_notes: list[str] = Field(default_factory=list)
     support_evidence: str = ""  # 审查理由所依据的原文片段
     source_material_fingerprint: str = ""  # Exact excerpt + locator + reading level assessed.
-    reviewer: str = ""          # 判定者 (rule / llm / human)
+    reviewer: str = "unknown"   # Missing provenance must never count as semantic review.
     # 3. 当前适用性
     reference_status: ReferenceStatus = ReferenceStatus.unchecked
     applicability_conditions: list[str] = Field(default_factory=list)
@@ -670,6 +670,11 @@ class SourceEvidence(PublicationMetadata):
     retrieved_at: str = ""
     contradicts: list[str] = Field(default_factory=list)  # 与之矛盾的证据 id
     notes: str = ""
+
+    @field_validator("reviewer", mode="before")
+    @classmethod
+    def _reviewer_or_unknown(cls, value: Any) -> str:
+        return str(value or "").strip() or "unknown"
 
     @property
     def content_supports(self) -> bool:
@@ -1118,6 +1123,7 @@ class ResearchAction(BaseModel):
 
 class NoveltyComparisonRow(BaseModel):
     result: str
+    source_id: str = ""
     premises: str = ""
     conclusion: str = ""
     applicability: str = ""

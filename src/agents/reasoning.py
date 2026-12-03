@@ -165,7 +165,7 @@ class ReasoningAgent(AgentBase):
 
     def _run(self, task: AgentTask, context: ContextPack, runtime: AgentRuntime,
              usage: UsageRecord, tools: list[ToolSpec]) -> AgentResult:
-        if task.hints.get("evidence_support_only"):
+        if task.hints.get("evidence_support_only") or task.hints.get("applied_obligations"):
             return self.recheck_evidence(task, context, runtime, usage)
         topic = _topic_of(context)
         strategy = classify_strategy(
@@ -601,22 +601,38 @@ class ReasoningAgent(AgentBase):
     def recheck_evidence(self, task: AgentTask, context: ContextPack,
                          runtime: AgentRuntime, usage: UsageRecord) -> AgentResult:
         claim, obligations, evidence = _formalisable_subject(context, task)
-        if claim is None:
-            return self.blocked(task, "证据复核目标不存在", usage=usage)
+        if claim is None or task.hints.get("claim_version", claim.version) != claim.version:
+            return self.blocked(task, "目标命题或所需版本不可用", usage=usage)
+        applied = bool(task.hints.get("applied_obligations"))
+        if applied:
+            from src.research.problem_formulator import obligations_for_claim
+            from src.research.schemas import stable_id
+            kinds = {duty.kind for duty in obligations}
+            for duty in obligations_for_claim(claim):
+                if duty.kind not in kinds:
+                    duty.id = stable_id("obl", claim.id, claim.version, duty.kind)
+                    obligations.append(duty)
+                    kinds.add(duty.kind)
         # Unbound sources and evidence for another version cannot close this claim.
         evidence = [item for item in evidence if item.claim_id == claim.id
                     and item.claim_version == claim.version]
         changes: list[ChangeProposal] = []
         closed = 0
+        pending = []
         for obligation in obligations:
-            if obligation.kind != "evidence_support" or obligation.status == "closed":
+            if (not applied and obligation.kind != "evidence_support") or obligation.status in {"closed", "refuted"}:
                 continue
+            if task.budget.tool_calls_exhausted(usage):
+                pending.append("核验工具额度已用完；剩余义务保留待核验")
+                break
             outcome = runtime.run_verification(task, claim, obligation, evidence=evidence)
             usage.tool_calls += int(outcome.evaluated)
             closed += int(outcome.closed)
+            if not outcome.closed and obligation.required:
+                pending.append(f"{obligation.kind}：{outcome.obligation_updates.get('detail') or obligation.statement}")
             changes.append(build_proposal("obligation", object_id=obligation.id,
                 payload={**obligation.model_dump(mode="json"), **outcome.obligation_updates},
-                rationale="新证据入库后的确定性复核", input_versions={claim.id: claim.version}))
+                rationale="针对当前命题版本执行登记义务", input_versions={claim.id: claim.version}))
             if outcome.record is not None:
                 changes.append(build_proposal("verification", object_id=outcome.record.id,
                     payload={"record": outcome.record.model_dump(mode="json"),
@@ -624,8 +640,10 @@ class ReasoningAgent(AgentBase):
                              "obligation_id": obligation.id},
                     rationale="证据义务复核记录",
                     input_versions=dict(outcome.record.verification_closure or {})))
-        return self.completed(task, f"证据复核关闭 {closed} 条义务", changes=changes, usage=usage,
-                              payload={"evidence_support_only": True})
+        outcome = self.partial if pending else self.completed
+        return outcome(task, f"复核 {claim.id} v{claim.version}，本次关闭 {closed} 条义务",
+                       changes=changes, usage=usage, unresolved=pending,
+                       payload={"evidence_support_only": not applied, "applied_obligations": applied})
 
     def formal_closure(self, task: AgentTask, context: ContextPack,
                        runtime: AgentRuntime,
@@ -764,7 +782,7 @@ class ReasoningAgent(AgentBase):
                           f"{obligation.statement[:120]}",
                 input_versions={claim.id: claim.version}))
             if outcome.record is not None:
-                verified += 1
+                verified += int(outcome.record.usable is True)
                 changes.append(build_proposal(
                     "verification",
                     payload={"record": outcome.record.model_dump(mode="json"),
@@ -874,7 +892,7 @@ def _formalisable_subject(context: ContextPack, task: AgentTask | None = None):
     再交给内核 —— 内核只接受领域对象, 不接受任意字典, 这样"内核里没有 LLM、不接受
     自由文本当命题"就是类型层面的事实。
     """
-    from src.research.schemas import Claim, ProofObligation, SourceEvidence
+    from src.research.schemas import Claim, ProofObligation
 
     rows = list(context.objects.get("claim") or [])
     requested = str((task.hints or {}).get("claim_id") or "") if task else ""

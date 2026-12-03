@@ -121,18 +121,28 @@ def test_stop_interrupts_network_and_exports_committed_draft(tmp_path, monkeypat
     store.store.put('manuscript',draft.manuscript_id,{**draft.to_dict(),
         '_scope':{'project_id':'p','problem_id':'q','run_id':'r'}})
     from src.publication.manuscript_state import manuscript_identity
+    identity = manuscript_identity(draft.to_dict())
     team.loop.results['old-review'] = AgentResult(task_id='old-review',agent='review',outcome='completed',
-        payload={'semantic_reviewed':True,'accepted':True,'reviewed_manuscript':manuscript_identity(draft.to_dict())})
+        payload={'semantic_reviewed':True,'accepted':True,'score':94,'reviewed_manuscript':identity})
     team.outcome.task_order = ['old-review']
     session = Session('stop-flow',app=None,run_id='r')
     session.request = {'project_id':'p','problem_id':'q'}
     bridge = TeamSession(team,emit=session.emit)
-    monkeypatch.setattr(bridge,'_compile_package',lambda *_: (_ for _ in ()).throw(AssertionError('stop must not compile')))
+    compiles = []
+    def local_compile(path, workdir):
+        compiles.append(Path(path).read_text('utf-8'))
+        (Path(workdir) / 'manuscript.pdf').write_bytes(b'%PDF-1.7\n' + b'x'*2048)
+        return True, 'Output written'
+    monkeypatch.setattr('src.publication.compiler.compile_latex', local_compile)
     session.app = TeamApp(bridge)
     worker = threading.Thread(target=server._run_session,args=(session,{}),daemon=True)
     try:
         worker.start()
         assert entered.wait(3), session.error or team.outcome.stop_reason
+        team.loop.results['partial-review'] = AgentResult(task_id='partial-review',agent='review',outcome='partial',
+            payload={'semantic_reviewed':False,'reviewed_manuscript':identity,'partial_finding_ids':['issue1'],
+                     'review_coverage':{'completed':3,'total':32,'status':'incomplete','signature':'current'}})
+        team.outcome.task_order.append('partial-review')
         started = time.monotonic()
         session.request_stop()
         worker.join(3)
@@ -143,7 +153,12 @@ def test_stop_interrupts_network_and_exports_committed_draft(tmp_path, monkeypat
         assert '已保存的条件推论' in (package/'manuscript.md').read_text('utf-8')
         manifest = json.loads((package/'manifest.json').read_text('utf-8'))
         assert manifest['run_status'] == 'stopped' and manifest['partial']
-        assert not (package/'manuscript.pdf').exists()
+        assert len(compiles) == 1 and '全文审阅未完成' in compiles[0]
+        assert (package/'paper.tex').read_bytes() == (package/'manuscript.tex').read_bytes()
+        assert (package/manifest['pdf']).exists() and manifest['compilation_status'] == 'ok'
+        assert manifest['compile_status'] == 'ok' and not manifest['delivery_accepted']
+        assert manifest['review']['review_coverage']['completed'] == 3
+        assert manifest['review']['state'] == 'incomplete' and manifest['review']['score'] is None
         assert store.store.get('team_run','r')['status'] == 'stopped'
         assert team.reopen_deferred()
         assert not team.cancel.cancelled
@@ -152,6 +167,37 @@ def test_stop_interrupts_network_and_exports_committed_draft(tmp_path, monkeypat
         release.set()
         worker.join(3)
         store.close()
+
+
+def test_stop_during_first_review_measures_only_certified_pages_in_current_plan(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from src.graph.team_session import _stopped_review
+    from src.publication.manuscript_state import manuscript_identity
+    from src.publication.schemas import Manuscript
+    from src.research.progress import append_run_event, write_review_plan
+
+    monkeypatch.setattr("src.config.OUTPUT_DIR", tmp_path)
+    scope = {"project_id":"p", "problem_id":"q", "run_id":"r"}
+    team = SimpleNamespace(**scope, outcome=SimpleNamespace(task_order=[]))
+    draft = Manuscript(title="待审稿")
+    write_review_plan(**scope, plan={"signature":"active", "task_id":"review",
+        "reviewed_manuscript":manuscript_identity(draft.to_dict()), "followup_plan_pending":True,
+        "pages":[{"batch_id":"A", "kind":"content"}, {"batch_id":"B", "kind":"material"}]})
+    for sig, page in [("active","A"), ("active","A"), ("stale","B"), ("active","C")]:
+        append_run_event(**scope, kind="review_batch_completed", payload={"signature":sig, "batch_id":page})
+    result = _stopped_review(team, draft)
+    assert result["review_coverage"]["completed_batch_ids"] == ["A"]
+    assert result["review_coverage"]["pending_batch_ids"] == ["B"]
+    assert result["review_coverage"]["by_kind"] == {
+        "content": {"completed": 1, "total": 1}, "material": {"completed": 0, "total": 1}}
+    assert result["review_coverage"]["followup_plan_pending"]
+    assert result["score"] is None and not result["semantic_reviewed"]
+    from src.publication.quality import latest_review_attempt
+    run = {"status": "stopped", "delivery": {"review": result}, "task_order": ["review"], "results": {
+        "review": {"agent": "review", "payload": {"last_measured_review": {
+            "reviewed_manuscript": result["reviewed_manuscript"], "review_coverage": {"completed": 0}}}}}}
+    assert latest_review_attempt(run)["review_coverage"]["completed"] == 1
+    assert "review_coverage" not in _stopped_review(team, Manuscript(title="下一版"))
 
 
 def test_invalid_review_retries_once_then_stops_research():

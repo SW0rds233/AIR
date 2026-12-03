@@ -129,6 +129,31 @@ def quote_is_locatable(item: SourceEvidence, quote: str) -> bool:
     return text in _collapse_whitespace(item.excerpt)
 
 
+def _verbatim_quote(excerpt: str, proposed: str) -> str:
+    """Recover one contiguous source span, including line breaks introduced by a PDF."""
+    if not 6 <= len(proposed.strip()) <= 300:
+        return ""
+    if proposed in excerpt:
+        return proposed
+    # Ignore optional white space next to Chinese characters only. Word breaks
+    # and boundaries between numbers still have to agree with the source.
+    def key(text):
+        return re.sub(r"(?<=[\u3400-\u9fff])\s+|\s+(?=[\u3400-\u9fff])", "", _collapse_whitespace(text))
+
+    offsets = [i for i, char in enumerate(excerpt) if not char.isspace()]
+    compact = "".join(excerpt[i] for i in offsets)
+    needle = "".join(proposed.split())
+    if not needle:
+        return ""
+    start = compact.find(needle)
+    while start >= 0:
+        span = excerpt[offsets[start]:offsets[start + len(needle) - 1] + 1]
+        if key(span) == key(proposed):
+            return span
+        start = compact.find(needle, start + 1)
+    return ""
+
+
 def mark_pending(item: SourceEvidence, reason: str, *, original: str = "") -> SourceEvidence:
     """把判不实的关系降为**待审**: 保留原始判定供审查, 但不得支撑强结论。"""
     item.support = SupportKindOfEvidence.insufficient
@@ -346,7 +371,8 @@ def build_support_judge(llm) -> Callable[[Claim, SourceEvidence], SourceEvidence
         }
         if relation not in mapping:
             return assess_support(claim, item)
-        quote = str(data.get("quote", "") or "")[:300]
+        proposed_quote = str(data.get("quote", "") or "").strip()
+        quote = _verbatim_quote(excerpt, proposed_quote) if item.location or item.page else ""
         # 支持/部分支持/反对都必须给出**可在原文中定位**的引文与页节,
         # 否则降为待审 —— 只有摘要开头或空引文的判定不足以支撑强结论。
         if mapping[relation] in (SupportKindOfEvidence.supports,
@@ -354,7 +380,7 @@ def build_support_judge(llm) -> Callable[[Claim, SourceEvidence], SourceEvidence
                                  SupportKindOfEvidence.contradicts):
             if not quote_is_locatable(item, quote):
                 reason = ("引文或页节定位失效, 降为待审 (需要可精确定位的原文引文)"
-                          if quote else "语义判定未给引文, 降为待审")
+                          if proposed_quote else "语义判定未给引文, 降为待审")
                 pending = assess_support(claim, item)
                 return mark_pending(pending, reason, original=relation)
         item.support = mapping[relation]
@@ -378,6 +404,8 @@ def build_support_judge(llm) -> Callable[[Claim, SourceEvidence], SourceEvidence
         item.support_reason = str(data.get("reason", "") or "模型语义判定")
         item.support_evidence = quote
         item.reviewer = "llm"
+        if proposed_quote and not quote:
+            item.notes = (item.notes + " 背景判读的引文未能定位，保留判读但不登记该引语。").strip()
         return item
 
     return _judge
