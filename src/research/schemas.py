@@ -9,12 +9,14 @@ from __future__ import annotations
 """
 
 import hashlib
+import json
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 
 def utcnow() -> str:
@@ -333,6 +335,21 @@ class StudyPlan(BaseModel):
     data_where: str = ""
     rows: list[dict] = Field(default_factory=list)  # 内联小样本 (公开数据)
     notes: str = ""
+
+    @field_validator("scenario_parameters", mode="before")
+    @classmethod
+    def _serialize_parameter_mapping(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+
+        def has_value(item: Any) -> bool:
+            if isinstance(item, dict):
+                return any(has_value(v) for v in item.values())
+            if isinstance(item, list):
+                return any(has_value(v) for v in item)
+            return item is not None and (not isinstance(item, str) or bool(item.strip()))
+
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) if has_value(value) else ""
 
 class Relation(str, Enum):
     ge = ">="
@@ -784,6 +801,8 @@ class ResearchModel(BaseModel):
     natural_language: str = ""
     formal_encoding: str = ""
     claim_id: str = ""
+    claim_version: int | None = None
+    distinguishing: list[dict[str, Any]] = Field(default_factory=list)
     question_ids: list[str] = Field(default_factory=list)
     variables: list[ModelVariable] = Field(default_factory=list)
     variable_domains: dict[str, str] = Field(default_factory=dict)
@@ -1015,7 +1034,11 @@ class Claim(BaseModel):
             if self.claim_type not in {ClaimType.definitional, ClaimType.descriptive}:
                 raise ValueError("formal_spec 只核验条件数学命题，不能证明经验因果效应")
             if self.variables and set(self.variables) != set(spec.variables):
-                raise ValueError("formal_spec 与命题的变量声明不一致")
+                outer, encoded = set(self.variables), set(spec.variables)
+                raise PydanticCustomError("formal_variable_mismatch",
+                    "formal_spec 与命题的变量声明不一致。仅 variables 声明 {claim_only}，仅 formal_spec.variables 声明 "
+                    "{spec_only}。核对符号、域及其在原命题中的含义",
+                    {"claim_only": sorted(outer - encoded), "spec_only": sorted(encoded - outer)})
             for name, domain in self.variable_domains.items():
                 low = domain.strip().lower()
                 if name not in spec.variables or low not in {

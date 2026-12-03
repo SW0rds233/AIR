@@ -325,6 +325,9 @@ def _harvest_external(queries: list[str], policy: SourcePolicy, coverage: Retrie
         query_errors = [str(paper.get("error")) for paper in papers
                         if isinstance(paper, dict) and paper.get("error")]
         failed_engines = {paper.get("source") for paper in papers if isinstance(paper, dict) and paper.get("error")}
+        if "Crossref" not in coverage.engines and any(
+                "Crossref" in (p.get("api_source"), p.get("abstract_provider")) for p in usable):
+            coverage.engines.append("Crossref")
         for name in _EXTERNAL_ENGINES:
             if name not in failed_engines and name not in coverage.engines:
                 coverage.engines.append(name)

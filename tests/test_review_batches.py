@@ -159,12 +159,13 @@ def test_missing_history_check_blocks_completion_then_resumes(tmp_path, monkeypa
     task = AgentTask(agent="review", objective="审阅")
     first = agent._run(task, ctx, runtime, UsageRecord(), [])
     assert not first.payload["semantic_reviewed"] and not first.proposed_changes
-    assert kinds[-1] == "history"
+    assert kinds[-2:] == ["history", "global"]
     before = kinds.count("content")
     omit[0] = False
     second = agent._run(task, ctx, runtime, UsageRecord(), [])
     assert second.payload["semantic_reviewed"] and second.payload["accepted"]
     assert kinds.count("content") == before
+    assert kinds.count("global") == 1
     assert any(change.payload.get("status") == "resolved" for change in second.proposed_changes)
 
 

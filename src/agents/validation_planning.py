@@ -120,12 +120,12 @@ class ValidationPlanningAgent(AgentBase):
                     f"模型输出不可用 ({parse_note}), 本方案由规则模板生成")
 
         problems = validate_plan_payload(plan)
-        if problems and not (plan.get("metrics") or plan.get("parameters")):
+        if problems:
             return self.blocked(
                 task, "验证方案缺少可执行内容: " + "; ".join(problems[:3]),
                 needs=[ResearchNeed(
                     kind=NeedKind.empirical_support,
-                    statement="缺少可用于设计验证的模型与数据约束",
+                    statement="补齐验证方案的具体缺口：" + "；".join(problems[:3]),
                     why="没有变量/数据约束就无法给出可区分检验",
                     acceptance=["补充模型变量与可用数据范围"],
                 )],
@@ -142,8 +142,6 @@ class ValidationPlanningAgent(AgentBase):
         summary = ("给出验证方案 (未执行): "
                    f"{len(plan.get('competing') or [])} 个竞争解释, "
                    f"{len(plan.get('metrics') or [])} 个判据")
-        if problems:
-            summary += f"; {len(problems)} 处需核查"
         return self.completed(task, summary, changes=[change],
                               unresolved=problems[:5], usage=usage,
                               payload={"schema": "ValidationPlan/v1", "plan": plan,
@@ -156,17 +154,57 @@ class ValidationPlanningAgent(AgentBase):
         返回 `None` 表示上下文里没有可规划的对象; 返回 `ok=False` 表示内核**明确拒绝**
         (没有竞争预测也没有未闭义务) —— 那时不得用规则模板顶上, 否则就是"套模板充数"。
         """
-        from src.research.reasoning_kernel import validation_plan_for
+        from src.research.reasoning_kernel import ReasoningOutcome, validation_plan_for
+        from src.research.schemas import Claim
 
-        claim = _planning_subject(context)
-        if claim is None:
-            return None
-        distinguishing = _distinguishing_from(context)
-        open_obligation = bool(_rows(context, "obligation"))
-        return validation_plan_for(
-            claim, distinguishing=distinguishing, open_obligation=open_obligation,
-            gaps=_rows(context, "gap"), evidence=_evidence_rows(context),
-            model=next(iter(_rows(context, "model")), {}) or {})
+        claims = [claim for row in _rows(context, "claim") if row.get("id")
+                  and (claim := _parse_row(Claim, row)) and claim.statement]
+        requested = task.hints.get("claim_id")
+        refs = {ref.id: ref.version for ref in task.input_refs
+                if ref.id.startswith("clm-") or any(c.id == ref.id for c in claims)}
+        if requested:
+            refs = {requested: task.hints.get("claim_version", refs.get(requested))}
+        if refs:
+            claims = [c for c in claims if c.id in refs and refs[c.id] in (None, c.version)]
+        elif task.hints.get("question_purpose") == "research":
+            brief = next(iter(_rows(context, "brief")), {})
+            question = next((q for q in brief.get("subquestions") or []
+                             if q.get("subquestion_id") == task.subquestion), {})
+            related = {task.subquestion, *(question.get("depends_on") or [])}
+            matches = [c for c in claims if related.intersection(c.question_ids)]
+            # A standalone validation question can target an upstream proposition
+            # without being the scientific question that originally produced it.
+            if matches or question.get("depends_on") or task.hints.get("question_kind") != "validation_plan":
+                claims = matches
+        if not claims:
+            # Standalone design using user-supplied observations may use the
+            # free-form planner, but a missing versioned target must stay missing.
+            if not refs and context.attachments and not task.subquestion:
+                return None
+            return ReasoningOutcome(ok=False, summary="没有找到本次验证所针对的已登记命题版本",
+                                    payload={"refused": True, "reason": "missing_validation_target"})
+        for claim in claims:
+            models = [m for m in _rows(context, "model") if m.get("claim_id") == claim.id
+                      and (m.get("claim_version") or 1) == claim.version]
+            model = next((m for m in models if m.get("selected") or m.get("why_chosen") is True),
+                         models[0] if models else {})
+            distinguishing = next((d for d in model.get("distinguishing") or []
+                                   if isinstance(d, dict) and d.get("statement")
+                                   and len(d.get("discriminates") or []) >= 2), None)
+            open_obligation = any(row.get("claim_id") == claim.id and
+                                  row.get("claim_version", 1) == claim.version and
+                                  row.get("status", "open") in {"open", "blocked"} and row.get("required", True)
+                                  for row in _rows(context, "obligation"))
+            empirical = bool(claim.claim_type.value in {"causal", "associational", "predictive", "descriptive"}
+                             and claim.evidence_requirements and (claim.mechanism_links or
+                             (claim.study.treatment and claim.study.outcome)))
+            if distinguishing or open_obligation or empirical:
+                evidence = [e for e in _evidence_rows(context)
+                            if e.claim_id == claim.id and e.claim_version == claim.version]
+                return validation_plan_for(claim, distinguishing=distinguishing,
+                    open_obligation=open_obligation, empirical_design=empirical,
+                    gaps=_rows(context, "gap"), evidence=evidence, model=model)
+        return validation_plan_for(claims[0])
 
     # ---- 规则模板 ----
     def fallback_plan(self, task: AgentTask, context: ContextPack) -> dict[str, Any]:
@@ -279,29 +317,6 @@ def _parse_row(model: Any, row: dict[str, Any]) -> Any:
         return model(**row)
     except Exception:  # noqa: BLE001 - 单行字段不全就跳过该行
         return None
-
-
-def _planning_subject(context: ContextPack):
-    """可规划的对象: 命题。
-
-    没有命题时返回 None —— 验证方案必须挂在一条具体命题上, 否则"要区分什么"无从定义。
-    """
-    from src.research.schemas import Claim
-
-    for row in _rows(context, "claim"):
-        claim = _parse_row(Claim, row)
-        if claim is not None and claim.statement:
-            return claim
-    return None
-
-
-def _distinguishing_from(context: ContextPack):
-    """上下文里已登记的"可区分检验"候选 (来自模型比较)。"""
-    for row in _rows(context, "model"):
-        for test in row.get("distinguishing") or []:
-            if isinstance(test, dict) and test.get("statement"):
-                return test
-    return None
 
 
 def _first(context: ContextPack, kind: str, key: str) -> Any:

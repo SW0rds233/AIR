@@ -23,6 +23,8 @@ def build_paper_outline(packet: WritingPacket) -> list[dict[str, str | int]]:
             and any(row.get("claim_type") in {"causal", "scenario", "associational", "predictive", "descriptive"}
                     and row.get("status") not in {"supported", "refuted"} for row in packet.claims)):
         finding = "形式推导与待检验命题"
+    from src.publication.writing_checks import requests_estimation
+    estimation = requests_estimation(packet)
     return plan_question_coverage([
         {"heading": "引言", "level": 1, "role": "introduction",
          "purpose": "从需要解释的现象或两种不同预测入手，指出已有解释缺少哪一步，再提出本文能够回答的问题。"},
@@ -31,7 +33,9 @@ def build_paper_outline(packet: WritingPacket) -> list[dict[str, str | int]]:
         {"heading": "研究设计与资料基础", "level": 1, "role": "method",
          "purpose": "明确研究对象入排标准、分析单位、地区/行业/时期、变量和资料；全篇口径须与模型前提一致。"},
         {"heading": "模型、假设与识别方法", "level": 2, "role": "method",
-         "purpose": "解释已登记模型、条件、公式和识别边界；不填造未知参数。"},
+         "purpose": "解释已登记模型、条件、公式和识别边界；不填造未知参数。" + (
+             "按原题给出可代入的条件推算方法：定义结果量、比较基线、计算规则、参数单位、测量与来源。"
+             "没有实测参数时保留符号，说明取值变化怎样改变方向或临界条件。" if estimation else "")},
         {"heading": finding, "level": 1, "role": "result",
          "purpose": ("呈现回答研究问题的已确定结论、条件与证据；恒等式、定义和计数一致性放方法说明，不充作原创贡献。" if settled else
                      "提出待核验机制、可证伪含义和现有证据边界，不宣称已测得效应。"
@@ -40,7 +44,8 @@ def build_paper_outline(packet: WritingPacket) -> list[dict[str, str | int]]:
         {"heading": "讨论与局限", "level": 1, "role": "discussion",
          "purpose": "选取会改变核心结论的一个前提，比较它成立和失效时的预测，给出能够区分两者的观测或实验。"},
         {"heading": "结论", "level": 1, "role": "conclusion",
-         "purpose": "用读者关心的量回答开篇问题，说清推导止于哪一环，以及这对解释结果有什么影响。"},
+         "purpose": "用读者关心的量回答开篇问题，说清推导止于哪一环，以及这对解释结果有什么影响。" + (
+             "解释情景推算在哪些条件下成立或失效，分清待测参数、假定取值与观测结果。" if estimation else "")},
     ], packet.research_questions)
 
 

@@ -190,14 +190,21 @@ class VerificationService:
         """按义务构造检查项并真执行; 无可用后端时如实报告 unavailable。"""
         check = self.plan_check(claim, obligation)
         if check is None:
+            detail = "无可用验证适配器"
+            if obligation.kind == "formal_argument":
+                if claim.statement_role == "definition":
+                    from src.verification.definitions import definition_repair_detail
+                    detail = definition_repair_detail(claim)
+                else:
+                    detail = obligation.detail or "补充等价的可核验编码、前提与量词"
             return CheckOutcome(
                 evaluated=False, closed=False,
                 obligation_updates={
                     "status": ObligationStatus.blocked,
                     "validation_status": ValidationStatus.unsupported,
-                    "detail": "无可用验证适配器",
+                    "detail": detail,
                 },
-                notes=["无可用验证适配器"],
+                notes=[detail],
                 recovery_condition="安装可用后端或改用可审查的自然语言推导",
             )
         result = self._run_tool(claim, obligation, check)

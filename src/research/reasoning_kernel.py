@@ -571,6 +571,7 @@ def model_proposal_for(claim: Claim, *, evidence: list[Any], contract: Any = Non
 
 def validation_plan_for(claim: Claim, *, distinguishing: Any = None,
                         open_obligation: bool = False,
+                        empirical_design: bool = False,
                         gaps: list[Any] | None = None,
                         evidence: list[Any] | None = None,
                         model: dict[str, Any] | None = None,
@@ -588,7 +589,7 @@ def validation_plan_for(claim: Claim, *, distinguishing: Any = None,
     """
     from src.experiments.planner import design_experiment
 
-    if distinguishing is None and not open_obligation:
+    if distinguishing is None and not open_obligation and not empirical_design:
         return ReasoningOutcome(
             ok=False, summary="既没有竞争预测也没有未闭义务, 不套模板生成建议",
             payload={"refused": True,
@@ -601,6 +602,7 @@ def validation_plan_for(claim: Claim, *, distinguishing: Any = None,
               for g in (gaps or [])],
         evidence=list(evidence or []),
         distinguishing=test,
+        empirical_design=empirical_design and not test,
         model=dict(model or {}))
     return ReasoningOutcome(
         ok=True, progressed=True,

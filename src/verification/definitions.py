@@ -19,13 +19,26 @@ def is_definition_assignment(claim) -> bool:
         return False
     if not re.search(r'定义|:=|\bdefin(?:e[ds]?|ition)\b', claim.statement, re.I):
         return False
+    return _is_named_target(claim.lhs)
+
+
+def _is_named_target(expression: str) -> bool:
     try:
-        lhs = ast.parse(claim.lhs, mode='eval').body
+        lhs = ast.parse(expression, mode='eval').body
     except (SyntaxError, ValueError):
         return False
     return isinstance(lhs, ast.Name) or (isinstance(lhs, ast.Call)
         and isinstance(lhs.func, ast.Name) and not lhs.keywords
         and all(isinstance(arg, ast.Name) for arg in lhs.args))
+
+
+def definition_repair_detail(claim) -> str:
+    if not _is_named_target(claim.lhs):
+        return "拆为单个命名对象的定义；或用 assertion + formal_spec 将定义约束列为前提，再证明复合等式"
+    detail = f"核对 {claim.lhs} 的定义关系，声明右端函数、形参及取值域，保留依赖定义；附带性质另立命题。"
+    if "|" in claim.rhs and "/" in claim.rhs:
+        detail += "集合计数比例须说明采样集合、筛选条件及分母有限非空；无观测输入时仅登记定义，不报告数值。"
+    return detail
 
 
 def is_notation_definition(claim) -> bool:

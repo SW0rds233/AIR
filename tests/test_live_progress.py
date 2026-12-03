@@ -11,6 +11,21 @@ from src.graph.team_session import TeamApp, TeamSession
 from src.research.progress import append_run_event
 
 
+def test_batch_events_show_the_recorded_outcome_duration_and_journal_time(tmp_path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    emitted = []
+    team = SimpleNamespace(project_id="p", problem_id="q", run_id="r",
+                           runtime=SimpleNamespace(sink=SimpleNamespace(event=lambda *args: None)))
+    TeamSession(team, emit=emitted.append)
+    for name, seconds in [("review_batch_failed", 258.443), ("review_batch_completed", 11.826)]:
+        team.runtime.sink.event(name, {"kind": "material", "batch_id": "material-a", "elapsed_seconds": seconds})
+    journal = (tmp_path / "research/p/r/progress/events.jsonl").read_text("utf8").splitlines()
+    assert [item["team_event"]["at"] for item in emitted] == [json.loads(line)["at"] for line in journal]
+    assert "未通过" in emitted[0]["text"] and "258.4" in emitted[0]["text"]
+    assert "已核准" in emitted[1]["text"] and "11.8" in emitted[1]["text"]
+
+
 def test_bound_llm_emits_visible_output_but_not_private_reasoning():
     events = []
 

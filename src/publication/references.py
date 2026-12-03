@@ -70,6 +70,8 @@ def research_citation_eligible(source: dict[str, Any]) -> bool:
 
 
 def _author_rows(source):
+    if isinstance(source.get('author_metadata'), list) and source['author_metadata']:
+        return source['author_metadata']
     try:
         metadata = json.loads(source.get('author_metadata') or 'null')
     except (ValueError, TypeError):
@@ -86,6 +88,12 @@ def author_metadata_problems(source: dict) -> list[str]:
     if not isinstance(value, list) and re.search(r'[\u4e00-\u9fff]\s+[\u4e00-\u9fff]', str(value or '')):
         return ['中文作者姓名含分隔空格，姓/名顺序和完整署名须回出版原页核对']
     personal = [name for name in names if isinstance(name, dict) and name.get('family')]
+    affiliations = {
+        str(item.get('name') or '').strip().casefold() for name in personal
+        for item in name.get('affiliation') or [] if isinstance(item, dict) and item.get('name')}
+    if affiliations and any(isinstance(name, dict) and not name.get('family')
+                            and str(name.get('name') or '').strip().casefold() in affiliations for name in names):
+        return ['作者列表含重复列为作者的个人单位，须回出版原页确认是否为独立署名']
     if (any(re.search(r'[\u4e00-\u9fff]', str(name.get('family'))) for name in personal)
             and any(re.search(r'[A-Za-z]', str(name.get('family'))) for name in personal)
             and sum(name.get('sequence') == 'first' for name in personal) > 1):
@@ -102,6 +110,9 @@ def author_metadata_problems(source: dict) -> list[str]:
             return ['作者字段含地址或多个机构串，须回出版原页核对完整作者列表']
         if isinstance(name, dict) and name.get('name') and not name.get('family'):
             continue  # A corporate author is legitimate; an address is not.
+        if (len(names) > 1 and re.search(r"中心|研究所|研究院|大学|实验室", text)
+                and re.search(r"\b(?:service|center|centre|institute|university|laboratory)\b", text, re.I)):
+            return ['个人作者字段含双语机构名，须核对出版原页的署名与单位']
         if (re.search(r'(^|\s)\d+[.)]?\s|@', text) or (len(names) > 1 and re.search(
                 r'\b(?:university|department|laboratory|research cent(?:er|re))\b|大学|实验室', text, re.I))):
             return ['作者字段含疑似机构、地址或脚注，须回出版原页核对，不能当作姓名缩写']

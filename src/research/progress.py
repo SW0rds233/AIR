@@ -37,7 +37,7 @@ def _atomic_text(path: Path, content: str) -> None:
 
 
 def append_run_event(*, project_id: str, problem_id: str, run_id: str,
-                     kind: str, payload: dict[str, Any]) -> Path:
+                     kind: str, payload: dict[str, Any], at: str | None = None) -> Path:
     """Durable, bounded event record independent of the final package/SSE buffer."""
     root = progress_dir(project_id, run_id)
     root.mkdir(parents=True, exist_ok=True)
@@ -48,7 +48,7 @@ def append_run_event(*, project_id: str, problem_id: str, run_id: str,
             "run_id": run_id, "stage": "running",
             "note": "运行事件已开始记录；研究对象将在任务提交后更新",
         }, ensure_ascii=False, indent=2))
-    record = {"at": datetime.now(timezone.utc).isoformat(),
+    record = {"at": at or datetime.now(timezone.utc).isoformat(),
               "project_id": project_id, "problem_id": problem_id,
               "run_id": run_id, "event": kind,
               "payload": redact_event_value(payload)}

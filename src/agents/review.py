@@ -28,6 +28,7 @@ from src.agents.protocol import (
     ObjectRef,
     ResearchNeed,
     ReviewIssueRef,
+    TaskOutcome,
     UsageRecord,
 )
 from src.agents.runtime import AgentRuntime, TaskCancelled, ToolSpec
@@ -222,20 +223,39 @@ class ReviewAgent(AgentBase):
 
     def _run_batched(self, task, context, runtime, usage, tools, *, limit):
         from src.agents.review_state import latest_review_issues
+        from src.publication.manuscript_state import manuscript_identity
         from src.publication.review_batches import (ReviewCheckpointService, aggregate_responses,
             digest_errors, followup_batches, normalize_batch_digests, review_signature)
         from src.publication.review_repair import apply_repair, repair_inputs, repair_prompt
         from src.utils.network_budget import current_budget
 
-        signature = review_signature(context, policy={"review_threshold": task.hints.get("review_threshold", 80),
+        policy = {"review_threshold": task.hints.get("review_threshold", 80),
             "batch_chars": limit, "source_sets": authorized_source_sets(task, context),
             "source_scope": context.sources, "read_scopes": sorted(context.grant.read_scopes) if context.grant else [],
-            "source_policy": task.source_policy, "review_year": _review_date()[:4], "system": self.SYSTEM})
+            "source_policy": task.source_policy, "review_year": _review_date()[:4], "system": self.SYSTEM}
+        identity = manuscript_identity((context.objects.get("manuscript") or [{}])[-1])
+        ledger = context.objects.get("review_issue") or []
+        def with_history(rows):
+            return context.model_copy(update={"objects": {**context.objects, "review_issue": rows}})
+        generation = review_signature(with_history([]), policy=policy)
+        # Reopening an existing issue updates its ledger row. Keep the input
+        # preceding that update for the lifetime of this exact manuscript and
+        # evidence generation; otherwise the resume would invalidate itself.
+        history = []
+        for row in ledger:
+            prior = row.get("history_before_partial") if row.get("partial_generation") == generation else row
+            if prior:
+                history.append({k: v for k, v in prior.items() if not k.startswith("_")
+                                and k not in {"history_before_partial", "partial_generation", "review_scope", "review_signature"}})
+        context = with_history(history)
+        signature = review_signature(context, policy=policy)
         service_factory = getattr(runtime, "review_checkpoint_service", None)
         service = (service_factory(problem_id=task.problem_id, run_id=task.run_id)
                    if service_factory else ReviewCheckpointService())
         content = list(_content_review_pages(context, limit=limit, system_chars=len(self.SYSTEM)))
         responses, completed, reused, failed, errors = [], [], [], [], []
+        repeated = {}
+        epoch = int(task.hints.get("review_retry_epoch") or 0)
         recovery_reason = ""
         recovery_blocked = False
         pending = list(content)
@@ -243,25 +263,48 @@ class ReviewAgent(AgentBase):
         planned = [batch.key for batch, _ in content]
         index = 0
         network = current_budget()
-        while index < len(pending):
+        content_keys = {batch.key for batch, _ in content if batch.kind == "content"}
+        while index < len(pending) or (content_keys and index == len(content) and not followups_built):
+            if index == len(content) and not followups_built:
+                if not content_keys.issubset(completed):
+                    break
+                digests = [row for response in responses for row in response.get("consistency_digest") or []]
+                followups = [entry for batch in followup_batches(
+                    latest_review_issues(context.objects.get("review_issue") or []), digests,
+                    max_global_chars=_global_digest_chars(context, len(self.SYSTEM)))
+                    for entry in _batch_review_pages(context, batch, system_chars=len(self.SYSTEM))]
+                pending.extend(followups)
+                planned.extend(batch.key for batch, _ in followups)
+                followups_built = True
+                if index == len(pending):
+                    break
             batch, prompt = pending[index]
             started = time.monotonic()
+            page_errors_start = len(errors)
             llm_before, tools_before = usage.llm_calls, usage.tool_calls
             attempts_before = network.model_attempts if network is not None else None
             response = service.load(signature, batch)
             if response is not None:
                 reused.append(batch.key)
             else:
+                prior = service.failure(signature, batch, epoch)
+                if prior.get("count", 0) >= 2:
+                    failed.append(batch.key)
+                    repeated[batch.key] = prior["reasons"]
+                    errors.extend(prior["reasons"])
+                    index += 1
+                    continue
                 if len(self.SYSTEM) + len(prompt) > REVIEW_PROMPT_CHARS:
-                    recovery_reason = f"批次 {batch.key} 单个核查单元仍超过 {REVIEW_PROMPT_CHARS} 字符，需要缩小材料或正文范围"
-                    recovery_blocked = True
-                    errors.append(recovery_reason)
+                    oversized = f"批次 {batch.key} 单个核查单元仍超过 {REVIEW_PROMPT_CHARS} 字符，需要缩小材料或正文范围"
+                    repeated[batch.key] = [oversized]
+                    errors.append(oversized)
                     failed.append(batch.key)
                     if hasattr(runtime, "emit"):
                         runtime.emit("review_batch_failed", {"task_id": task.task_id, "batch_id": batch.key,
-                            "kind": batch.kind, "reason": recovery_reason, "prompt_chars": len(self.SYSTEM) + len(prompt),
+                            "kind": batch.kind, "reason": oversized, "prompt_chars": len(self.SYSTEM) + len(prompt),
                             "elapsed_seconds": 0, "llm_calls": 0, "model_attempts": 0, "tool_calls": 0})
-                    break
+                    index += 1
+                    continue
                 capture = {}
                 draft = service.load(signature, batch, draft=True) or None
                 findings_only = draft == {"retry_mode": "findings_only"}
@@ -300,7 +343,7 @@ class ReviewAgent(AgentBase):
                         service.save(signature, batch, response, draft=True)
                         correction = repair_prompt(prepared[1])
                         repair = {}
-                        if (prepared[1]["windows"] or prepared[1]["issues"]):
+                        if (prepared[1]["windows"] or prepared[1]["issues"] or prepared[1]["unresolved_labels"]):
                             if len(correction) > REVIEW_PROMPT_CHARS:
                                 recovery_blocked = True
                                 recovery_reason = f"批次 {batch.key} 定位补核所需原文超过 {REVIEW_PROMPT_CHARS} 字符，需进一步分页"
@@ -354,16 +397,33 @@ class ReviewAgent(AgentBase):
                     if response and (draft is not None or prepared is not None) and (
                             prepared is None or not anchor_work_remains):
                         service.save(signature, batch, {}, draft=True)
-                    errors.extend(list(result.unresolved) + problems or ["批次语义核查未完成"])
+                    reasons = list(dict.fromkeys(list(result.unresolved) + problems or ["批次语义核查未完成"]))
+                    errors.extend(reasons)
                     recovery_reason = recovery_reason or str(result.payload.get("recovery_required") or "")
                     recovery_blocked = recovery_blocked or bool(result.payload.get("recovery_blocked"))
                     failed.append(batch.key)
+                    # Only validated local errors qualify. A transport failure
+                    # without a model response may benefit from a later retry.
+                    local_failure = bool(response and (problems or result.payload.get("grounding_conflicts")))
+                    if local_failure and not recovery_blocked:
+                        conflicts = _review_grounding_conflicts(response, context)
+                        remaining = [str((item.get("block_id"), item.get("summary"))) for pos, item in
+                            enumerate(response.get("issues") or []) if isinstance(item, dict)
+                            and pos in conflicts]
+                        failure = service.record_failure(signature, batch, epoch, reasons, remaining)
+                        if failure["count"] >= 2:
+                            repeated[batch.key] = failure["reasons"]
                     if hasattr(runtime, "emit"):
                         runtime.emit("review_batch_failed", {"task_id": task.task_id, "batch_id": batch.key,
-                            "kind": batch.kind, "reason": "；".join(dict.fromkeys(filter(None, [recovery_reason, *errors])))[:1200],
+                            "kind": batch.kind, "reason": "；".join(dict.fromkeys(
+                                filter(None, [recovery_reason, *errors[page_errors_start:]])))[:1200],
                             "elapsed_seconds": round(time.monotonic() - started, 3),
                             "model_attempts": network.model_attempts - attempts_before if network is not None else None,
                             "llm_calls": usage.llm_calls - llm_before, "tool_calls": usage.tool_calls - tools_before})
+                    if (local_failure and not recovery_blocked and not task.budget.exceeded_by(usage, include_tools=False)
+                            and (network is None or network.remaining() > 0)):
+                        index += 1
+                        continue
                     break
                 # Historical closure belongs exclusively to the dedicated history pass.
                 if batch.kind != "history":
@@ -381,20 +441,12 @@ class ReviewAgent(AgentBase):
                     "model_attempts": network.model_attempts - attempts_before if network is not None else None,
                     "llm_calls": usage.llm_calls - llm_before, "tool_calls": usage.tool_calls - tools_before})
             index += 1
-            if index == len(content) and not followups_built:
-                digests = [row for response in responses for row in response.get("consistency_digest") or []]
-                followups = [entry for batch in followup_batches(
-                    latest_review_issues(context.objects.get("review_issue") or []), digests,
-                    max_global_chars=_global_digest_chars(context, len(self.SYSTEM)))
-                    for entry in _batch_review_pages(context, batch, system_chars=len(self.SYSTEM))]
-                pending.extend(followups)
-                planned.extend(batch.key for batch, _ in followups)
-                followups_built = True
         complete = bool(content) and followups_built and not failed and len(completed) == len(pending)
         coverage = {"status": "complete" if complete else "incomplete", "signature": signature,
             "completed": len(completed), "total": len(planned), "completed_batch_ids": completed,
             "pending_batch_ids": [key for key in planned if key not in completed], "reused_batch_ids": reused,
             "followup_plan_pending": not followups_built, "failed_batch_ids": failed,
+            "repeated_failures": repeated,
             "aggregation": "minimum_per_category_then_grounded_issue_deductions",
             "cross_section_method": "grounded_digest_comparison", "errors": errors}
         combined = aggregate_responses(responses)
@@ -402,10 +454,26 @@ class ReviewAgent(AgentBase):
         result = self._run_single(task, context, runtime, usage, tools,
                                   _prepared_payload=combined, _coverage=coverage)
         if not complete:
-            # A partial pass cannot close historical issues or dispatch manuscript edits.
+            # Publish only open findings from certified pages. Historical issues
+            # keep their existing state until independent full coverage.
+            result.outcome = TaskOutcome.partial
             result.summary = f"独立语义审阅未完成，已核准 {len(completed)}/{len(planned)} 批；稿件质量待复核"
-            result.proposed_changes = []
+            known = {row.get("issue_id") for row in ledger if row.get("review_scope") == "partial"
+                     and row.get("review_signature") == signature and row.get("reviewed_manuscript") == identity}
+            prior_by_id = {row.get("issue_id"): row for row in history}
+            result.proposed_changes = [ChangeProposal(kind="review_issue",
+                object_id=_review_object_id(issue, task, context),
+                payload={**issue.to_dict(), "status": "open", "dedupe_key": issue.issue_id,
+                         "review_scope": "partial", "review_signature": signature,
+                         "partial_generation": generation, "reviewed_manuscript": identity,
+                         "history_before_partial": prior_by_id.get(issue.issue_id)},
+                rationale="已核准审阅页发现的问题，全文覆盖尚未完成")
+                for issue in result.issues if issue.issue_id not in known]
+            result.payload["partial_finding_ids"] = [issue.issue_id for issue in result.issues]
             result.followup_needs = [need for need in result.followup_needs if need.kind == NeedKind.review]
+            if repeated and set(failed) == set(repeated) and len(completed) + len(repeated) == len(planned):
+                result.payload["checkpoint_repair_stalled"] = True
+                result.payload["deferred_reason"] = "独立页已处理；待补审页连续两次出现相同定位或覆盖缺口"
             if recovery_reason:
                 result.payload["recovery_required"] = recovery_reason
                 if recovery_blocked:
@@ -560,7 +628,7 @@ class ReviewAgent(AgentBase):
         if _coverage is not None and _coverage.get("status") != "complete":
             semantic_reviewed = False
             unresolved.append("分批审阅覆盖尚未完成；已完成范围保留供同稿件续跑")
-        deterministic = [] if _batch else deterministic_issues(context)
+        deterministic = [] if _batch or (_coverage and _coverage["status"] != "complete") else deterministic_issues(context)
         checks = payload.get("previous_issue_checks", []) if isinstance(payload, dict) else []
         checks = [check for check in checks if isinstance(check, dict)] if isinstance(checks, list) else []
         issues = _reuse_review_ids(_merge_issues(issues, deterministic), context, checks)
@@ -868,6 +936,8 @@ def _normalize_review_anchors(payload: dict, context: ContextPack) -> dict:
             items.append(original)
             continue
         item = dict(original)
+        if not item.get('issue_id') and re.fullmatch(r'ISS-\d+', str(item.get('id') or ''), re.I):
+            item['issue_id'] = item['id']
         ids = list(item.get('affected_ids') or [])
         ids.extend(ref.get('id') for ref in item.get('affected_refs') or [] if isinstance(ref, dict))
         location = str(item.get('locator') or '') + ' ' + str(item.get('detail') or '')
@@ -875,6 +945,12 @@ def _normalize_review_anchors(payload: dict, context: ContextPack) -> dict:
         item['affected_ids'] = list(dict.fromkeys(str(value) for value in ids if value))
         targets = ([item['block_id']] if item.get('block_id') else
                    [value for value in item['affected_ids'] if value in blocks])
+        quote = normalize(item.get('quoted_text'))
+        if quote and len(quote) >= 8 and not any(quote in normalize(blocks.get(key)) for key in targets):
+            alternatives = [key for key in item['affected_ids'] if key in blocks and quote in normalize(blocks[key])]
+            if len(alternatives) == 1:
+                item['block_id'] = alternatives[0]
+                item['anchor_recovered'] = True
         if not item.get('quoted_text'):
             quotes = re.findall(r'“([^”]+)”|‘([^’]+)’|"([^"\n]+)"|\x27([^\x27\n]+)\x27', location)
             for candidates in quotes:
@@ -1440,6 +1516,18 @@ def _batch_review_prompt(context, batch, materials=None):
         materials = _batch_review_materials(context, batch)
     brief = (context.objects.get("brief") or [{}])[0]
     scope = batch.scope
+    if materials.get("citation_numbers"):
+        # Local numbering is a projection of the published bibliography. Never
+        # renumber [17] to [1] when the other sixteen records are on other pages.
+        numbers = materials.get("citation_numbers") or {}
+        visible = json.dumps([scope, {k: v for k, v in materials.items() if k != "citation_numbers"}],
+                             ensure_ascii=False)
+        printed = set()
+        for group in re.findall(r"\[([0-9,，、\s–—-]+)\]", visible):
+            for first, last in re.findall(r"(\d+)(?:\s*[-–—]\s*(\d+))?", group):
+                printed.update(n for n in numbers.values() if isinstance(n, int) and int(first) <= n <= int(last or first))
+        materials = {**materials, "citation_numbers": {key: n for key, n in numbers.items()
+                     if n in printed or json.dumps(key, ensure_ascii=False) in visible}}
     if batch.kind == "content":
         from src.publication.review_batches import passage_anchors
         scope = {**scope, "segments": [
@@ -1452,7 +1540,7 @@ def _batch_review_prompt(context, batch, materials=None):
         + "\n仅评价本批所覆盖的范围，不以未提供其他章节扣分；所有问题仍须给出当前正文原句及 block_id。"
         "局部没有问题不等于全稿通过。分项评分按本批给出。")
     if batch.kind != "material":
-        prompt += _research_coverage_prompt(context)
+        prompt += _research_coverage_prompt(context, batch=batch)
     if batch.material_page:
         prompt += (f"\n当前核查关联材料第 {batch.material_page} 页，同一正文的其他材料独立分页。"
                    "对本页列出的材料及正文进行核查。")
@@ -1494,7 +1582,8 @@ def _global_digest_chars(context, system_chars):
     material = {key: material[key] for key in ("review_date", "citation_numbers", "figure_count")}
     repeats = repeated_display_locations(_review_view(context).get("sections", []))
     hints = len("\n跨节出现相同多行公式的正文块，请判断是否必要：" + json.dumps(repeats)) if repeats else 0
-    available = REVIEW_PROMPT_CHARS - system_chars - len(_batch_review_prompt(context, empty, material)) - hints
+    number_map_chars = len(json.dumps(material["citation_numbers"], ensure_ascii=False, separators=(",", ":")))
+    available = REVIEW_PROMPT_CHARS - system_chars - len(_batch_review_prompt(context, empty, material)) - hints - number_map_chars
     return max(1, min(15000, available))
 
 
@@ -1592,7 +1681,10 @@ def _batch_review_pages(context, batch, *, system_chars, materials=None):
                 del passages[key]
                 omitted.append(key)
     prompt = _batch_review_prompt(context, batch, materials)
-    available = REVIEW_PROMPT_CHARS - system_chars
+    # Leave headroom on evidence-heavy pages for tools and the model's issue
+    # list. A single indivisible record can still use the full hard limit.
+    available = (min(20000, REVIEW_PROMPT_CHARS) if batch.kind == "content"
+                 else REVIEW_PROMPT_CHARS) - system_chars
     if len(prompt) <= available or batch.kind != "content":
         yield batch, prompt
         return
@@ -1620,7 +1712,7 @@ def _batch_review_pages(context, batch, *, system_chars, materials=None):
     yield scoped_page(number, page)
 
 
-def _research_coverage_prompt(context):
+def _research_coverage_prompt(context, *, batch=None):
     import json
     from src.publication.research_coverage import assess_research_coverage
     manuscript = (context.objects.get("manuscript") or [{}])[-1]
@@ -1628,6 +1720,15 @@ def _research_coverage_prompt(context):
     coverage = assess_research_coverage(manuscript)
     if coverage.get("status") == "not_declared":
         return ""
+    if batch is not None and batch.kind == "content":
+        blocks = {row["block_id"] for row in batch.segments}
+        questions = {q for section in manuscript.get("sections") or []
+                     if any(b.get("block_id") in blocks for b in section.get("blocks") or [])
+                     for q in section.get("question_ids") or []}
+        items = [{"question": row["question"], "needs": row["needs"]} for row in coverage["items"]
+                 if row["question_id"] in questions]
+        return ("\n本页对应研究问题与回答要求：" + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+                if items else "")
     return ("\n# 研究问题结构映射（不是实质完成证明）\n" + json.dumps(coverage, ensure_ascii=False)
         + "\n逐项核对 question 与 needs 是否得到实质回答。关联章节仅是导航，不证明已解决。"
         "纯定义、恒等式或计算流程不能替代研究结果；实际作用须交代活动、机制、结果、反事实与技术约束之间的链条。"

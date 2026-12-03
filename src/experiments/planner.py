@@ -66,7 +66,7 @@ def design_experiment(claim: Claim,
                       gaps: list[dict] | None = None,
                       evidence: list[SourceEvidence] | None = None,
                       distinguishing=None,
-                      model: dict | None = None) -> ExperimentSpec:
+                      model: dict | None = None, *, empirical_design: bool = False) -> ExperimentSpec:
     """为一个具体未决命题生成实验/仿真规格。
 
     - `distinguishing` 为 `research.modeling.DistinguishingTest` 时, 目标是"区分两个候选机制";
@@ -79,6 +79,27 @@ def design_experiment(claim: Claim,
     gap = next((g for g in gaps if claim.id in str(g.get("target_ref", ""))), {})
     supporters = [e for e in evidence if e.support.value in ("supports", "partially_supports")]
     model = dict(model or {})
+    if empirical_design:
+        study = claim.study
+        observed = [VariableSpec(name=name, role=role) for role, name in
+                    (("manipulated", study.treatment), ("observed", study.outcome)) if name]
+        scope = "、".join(filter(None, (claim.scope_population, claim.scope_region, claim.scope_period)))
+        spec = ExperimentSpec(claim_id=claim.id, claim_version=claim.version,
+            kind=ExperimentKind.observational, purpose=ExperimentPurpose.test_model_assumption,
+            title=f"观测方案：{claim.statement[:65]}", hypothesis=claim.statement,
+            target_gap="；".join(claim.evidence_requirements), variables=observed,
+            model_ref={"id": model["id"]} if model.get("id") else {},
+            measurement="；".join(claim.evidence_requirements),
+            design=f"在{scope or '待明确的研究范围'}内记录以下观测：" + "；".join(claim.evidence_requirements),
+            baseline=study.counterfactual or "待确定可比对照及时间窗口",
+            confounders=list(study.confounders), data_sources=[e.title for e in supporters],
+            decision_rule="事先约定指标、方向与判断阈值；取得可比观测并排除替代解释后评估各环节。",
+            metrics=[study.outcome] if study.outcome else [],
+            stop_criteria="缺少可比观测、数据使用权限或对照口径时停止效应判断。",
+            limitations=["待取得所列数据，此方案不提供实测效应或因果识别结果。"])
+        report = validate_spec(spec)
+        spec.validation = report.to_dict()
+        return spec
 
     variables: list[VariableSpec] = []
     for var, domain in (claim.variable_domains or {}).items():
@@ -187,8 +208,7 @@ def design_experiment(claim: Claim,
         parameter_ranges={v.name: (v.range if v.range and "待" not in v.range
                                    else f"(待定, 需物理依据: {v.name})")
                           for v in variables if v.range},
-        repetitions=("重复次数依目标区间宽度与效应量确定; 当前缺少方差/效应量估计, "
-                     "先做 5~10 次试跑估计方差, 再按所需精度反推次数 (不预设统一值)"),
+        repetitions=("重复次数待定，需依据先导数据的方差、效应量及目标精度计算"),
         random_seed="固定并写入配置 hash",
         solver="(待定: 依模型方程选择, 需记录离散化步长与收敛检查)",
         numerical_precision="记录浮点精度与误差量级, 与解析特例对比",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re as _re
 import xml.etree.ElementTree as ET
+from html import unescape
 
 from langchain_core.tools import tool
 
@@ -14,6 +15,12 @@ SEMANTIC_SCHOLAR_SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/se
 OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY", "")
 
 MAX_QUERY_LEN = 100
+
+
+def _index_error(name: str, exc: Exception) -> dict:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    reason = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
+    return {"source": name, "error": f"{name} 检索失败 ({reason})"}
 
 
 def _clean_query(query: str) -> str:
@@ -80,6 +87,8 @@ def merge_papers(existing: list[dict], found: list[dict]) -> list[dict]:
                           or (norm and (not doi or not old.get("doi"))
                               and _norm_title(old.get("title", "")) == norm)), None)
         if duplicate is not None:
+            if p.get("api_source") == "Crossref" and p.get("abstract") and not duplicate.get("abstract"):
+                duplicate["abstract_provider"] = "Crossref"
             # Prefer a publication candidate, but keep the real excerpt and preprint link.
             formal = bool(p.get("published") and "arxiv" not in str(p.get("venue", "")).lower()
                           and not doi.startswith("10.48550/arxiv"))
@@ -152,7 +161,7 @@ def arxiv_search(query: str, max_results: int = 20) -> list[dict]:
     try:
         response = get_with_retry(ARXIV_API_URL, params=params, read_timeout=30)
     except Exception as exc:
-        return [{"source": "arXiv", "error": f"arXiv 请求失败 ({type(exc).__name__})"}]
+        return [_index_error("arXiv", exc)]
 
     try:
         ns = {
@@ -208,9 +217,11 @@ def semantic_scholar_search(query: str, max_results: int = 20) -> list[dict]:
     params = {
         "query": query,
         "limit": min(max_results, SEMANTIC_SCHOLAR_MAX_RESULTS),
-        "fields": "title,authors,year,abstract,citationCount,externalIds,url,publicationVenue,isRetracted,retractionReason,citationStyles",
+        "fields": "title,authors,year,abstract,citationCount,externalIds,url,publicationVenue,citationStyles",
     }
     headers = {"Accept": "application/json"}
+    if key := os.getenv("SEMANTIC_SCHOLAR_API_KEY"):
+        headers["x-api-key"] = key
 
     try:
         response = get_with_retry(
@@ -218,15 +229,16 @@ def semantic_scholar_search(query: str, max_results: int = 20) -> list[dict]:
         )
         data = response.json()
     except Exception as exc:
-        return [{"source": "Semantic Scholar", "error": f"Semantic Scholar 请求或解析失败 ({type(exc).__name__})"}]
+        return [_index_error("Semantic Scholar", exc)]
 
     papers = []
     for item in data.get("data", []):
-        authors_list = item.get("authors", [])
+        authors_list = item.get("authors") or []
         authors = ", ".join(a.get("name", "") for a in authors_list[:5])
-        year = str(item.get("year", ""))
+        year = str(item.get("year") or "")
         url = item.get("url", "")
-        arxiv_id = item.get("externalIds", {}).get("ArXiv", "")
+        external_ids = item.get("externalIds") or {}
+        arxiv_id = external_ids.get("ArXiv") or ""
         bibtex = ((item.get("citationStyles") or {}).get("bibtex", "") or "").strip()
         venue = (item.get("publicationVenue") or {}).get("name", "") or ""
 
@@ -241,8 +253,7 @@ def semantic_scholar_search(query: str, max_results: int = 20) -> list[dict]:
             "citations": item.get("citationCount", 0),
             "url": url or (f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else ""),
             "arxiv_id": arxiv_id,  # 独立保存, 供 PDF 下载节点构造 arXiv 链接
-            "doi": item.get("externalIds", {}).get("DOI", "") or "",
-            "retracted": bool(item.get("isRetracted")),
+            "doi": external_ids.get("DOI") or "",
             "bibtex": bibtex,
             "published": bool(venue),
         })
@@ -298,7 +309,7 @@ def openalex_search(query: str, max_results: int = 20) -> list[dict]:
         )
         data = resp.json()
     except Exception as exc:
-        return [{"source": "OpenAlex", "error": f"OpenAlex 请求或解析失败 ({type(exc).__name__})"}]
+        return [_index_error("OpenAlex", exc)]
 
     papers = []
     for item in data.get("results", []):
@@ -349,9 +360,29 @@ def openalex_search(query: str, max_results: int = 20) -> list[dict]:
     return papers
 
 
+def _crossref_search(query: str, max_results: int) -> list[dict]:
+    """Discover records in a separate index; publication and claim checks run after selection."""
+    from src.kb.publication import _crossref
+    response = get_with_retry("https://api.crossref.org/works", params={
+        "query": _clean_query(query), "rows": min(max_results, 30)}, read_timeout=15, max_retries=1)
+    papers = []
+    for item in response.json()["message"]["items"]:
+        if not item.get("DOI") or not item.get("title"):
+            continue
+        record = _crossref(item)
+        # A search hit still has to pass our publication verification. Only keep discovery fields.
+        paper = {key: record[key] for key in (
+            "title", "authors", "year", "venue", "doi", "url", "publication_type", "volume", "issue", "pages")}
+        abstract = _re.sub(r"</?(?:[\w.-]+:)?[a-zA-Z][\w.-]*(?:\s+[^<>]*)?/?>", " ", item.get("abstract") or "")
+        papers.append({**paper, "api_source": "Crossref", "source": record["venue"] or "Crossref",
+                       "abstract": " ".join(unescape(abstract).split()),
+                       "citations": item.get("is-referenced-by-count", 0)})
+    return papers
+
+
 @tool
 def search_all_sources(query: str, max_results: int = 20) -> list[dict]:
-    """Search arXiv, Semantic Scholar and OpenAlex, deduplicate by title.
+    """Search arXiv, Semantic Scholar and OpenAlex; try Crossref if index failures leave no abstract.
 
     OpenAlex 支持中文关键词，可补充中文期刊文献。
     注意: 本函数为原始实现, 由 @tool 包装的 search_all_sources_tool 对外暴露。
@@ -369,12 +400,20 @@ def search_all_sources(query: str, max_results: int = 20) -> list[dict]:
         try:
             rows = search(query, max_results)
         except Exception as exc:
-            rows = [{"source": name, "error": f"{name} 检索失败 ({type(exc).__name__})"}]
+            rows = [_index_error(name, exc)]
         failures = [row for row in rows if row.get("error")]
         errors.extend(failures)
         if not failures or any(row.get("title") for row in rows):
             completed += 1
         merge_papers(merged, rows)
+    if errors and max_results > 0 and not any(row.get("abstract") and not row.get("retracted") for row in merged):
+        from src.utils.network_budget import network_allowed
+        if network_allowed():
+            try:
+                merge_papers(merged, _crossref_search(query, max_results))
+                completed += 1
+            except Exception as exc:
+                errors.append(_index_error("Crossref", exc))
     if not completed:
         raise RuntimeError("；".join(str(row["error"]) for row in errors))
     return [*merged, *errors]
