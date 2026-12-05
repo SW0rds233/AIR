@@ -529,8 +529,20 @@ def _rule_verdict(claim: Any, obligation: ProofObligation,
         return False, "", {"detail": "缺少人群/地区/时期范围"}
 
     if kind == "predictive_validation":
-        if study.predictive_validation.strip():
-            return True, study.predictive_validation.strip(), extra
+        plan = study.predictive_validation.strip()
+        if plan.startswith("{"):
+            try:
+                fields = json.loads(plan)
+            except ValueError:
+                fields = {}
+            def describes_method(value):
+                entries = value if isinstance(value, list) else [value]
+                return any(isinstance(entry, str) and entry.strip() for entry in entries)
+
+            if not all(describes_method(fields.get(key)) for key in ("sample_split", "metrics", "baseline")):
+                return False, "", {"detail": "结构化样本外方案须给出 sample_split、metrics 和 baseline"}
+        if plan:
+            return True, plan, extra
         return False, "", {"detail": "缺少样本外划分、评价指标与基线比较方案"}
 
     if kind == "scenario_parameters":
@@ -539,10 +551,9 @@ def _rule_verdict(claim: Any, obligation: ProofObligation,
         return False, "", {"detail": "缺少情景参数、取值范围及依据"}
 
     if kind == "evidence_support":
-        from src.research.evidence import judged_support
         supporters = [e for e in evidence
                       if e.claim_id == claim.id and e.claim_version == claim.version
-                      and getattr(e, "support_scope", "claim") == "claim" and judged_support(e)]
+                      and e.content_supports]
         design = study.design
         has_own_estimate = bool(claim.effect_estimate) and design in (
             StudyDesign.rct, StudyDesign.did, StudyDesign.iv, StudyDesign.rdd,

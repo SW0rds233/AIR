@@ -336,9 +336,9 @@ class StudyPlan(BaseModel):
     rows: list[dict] = Field(default_factory=list)  # 内联小样本 (公开数据)
     notes: str = ""
 
-    @field_validator("scenario_parameters", mode="before")
+    @field_validator("scenario_parameters", "predictive_validation", mode="before")
     @classmethod
-    def _serialize_parameter_mapping(cls, value: Any) -> Any:
+    def _serialize_study_mapping(cls, value: Any) -> Any:
         if not isinstance(value, dict):
             return value
 
@@ -679,9 +679,9 @@ class SourceEvidence(PublicationMetadata):
 
     @property
     def content_supports(self) -> bool:
-        """兼容视图: 是否建立了支持关系 (不再是一个可直接赋 True 的字段)。"""
+        """Whether a checked quotation supports the entire assertion."""
         from src.research.evidence import judged_support
-        return judged_support(self) and self.support_scope == "claim"
+        return self.support == SupportKindOfEvidence.supports and self.support_scope == "claim" and judged_support(self)
 
     @property
     def support_strength(self) -> int:
@@ -1181,6 +1181,7 @@ class ResearchSnapshot(BaseModel):
     dependency_edges: list[tuple[str, str]] = Field(default_factory=list)  # (from -> to)
     novelty: list[NoveltyRecord] = Field(default_factory=list)
     experiment_specs: list[dict] = Field(default_factory=list)
+    review_issues: list[dict[str, Any]] = Field(default_factory=list)
     writing_map: dict[str, str] = Field(default_factory=dict)  # claim_id -> 正文锚点
     # 冻结时该结论所占用的有效验证记录
     verification_index: dict[str, list[str]] = Field(default_factory=dict)

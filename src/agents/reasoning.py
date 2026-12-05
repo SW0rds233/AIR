@@ -108,7 +108,7 @@ class ReasoningAgent(AgentBase):
   数学推导所得的候选断言通常归 descriptive，而不是凭此宣称已证明。
   非人群研究用 scope_conditions 记录对象、环境及适用条件；有样本范围的研究才填
   scope_population/scope_region/scope_period。预测命题的 study.predictive_validation
-  应记录样本外划分、评价指标和基线比较，不能用 design_feasibility 代替。
+  应记录样本外划分、评价指标和基线比较，可用含 sample_split、metrics、baseline 的对象。形式引理和现实预测应分别登记，由预测引用引理。
   情景命题的 study.scenario_parameters 应记录参数、范围和取值依据；
   study.design_feasibility 只表示因果研究设计在现有数据上的可行性。
   数学等价、概率公式和矩阵恒等式不是实证因果/关联命题；研究建议不是数学命题。
@@ -200,7 +200,16 @@ class ReasoningAgent(AgentBase):
         parse_note = ""
         observations = []
 
-        if runtime.llm_available() and not task.budget.exceeded_by(usage):
+        saved_parts = []
+        if (isinstance(rejected_candidate, dict) and not task.hints.get("claim_id")
+                and not (declaration_repair or repair_encoding or repair_claim)):
+            saved_parts = _separate_prediction_lemmas([rejected_candidate])
+        if len(saved_parts) == 2:
+            # An older registration failure retained both original inputs. Reuse
+            # them verbatim, then run ordinary binding and validation on both.
+            claims = saved_parts
+            rejected_candidate = None
+        elif runtime.llm_available() and not task.budget.exceeded_by(usage):
             from langchain_core.messages import HumanMessage, SystemMessage
 
             from src.agents.research_focus import focused_questions
@@ -339,6 +348,8 @@ class ReasoningAgent(AgentBase):
         binding_candidates = [{**candidate, "id": candidate.get("id") or target_id}
                               if target_id and (repair_encoding or repair_claim or rejected_candidate)
                               else candidate for candidate in claims[:3]]
+        if not (repair_encoding or repair_claim or rejected_candidate):
+            binding_candidates = _separate_prediction_lemmas(binding_candidates)
         bound_candidates = bind_candidate_references(binding_candidates, known,
             project_id=task.project_id, problem_id=task.problem_id)
         for candidate in bound_candidates:
@@ -439,8 +450,10 @@ class ReasoningAgent(AgentBase):
                 validated_claim = Claim.model_validate({k: v for k, v in claim.items() if k not in {
                     "status", "assurance", "support_kind", "validation_status", "coverage",
                     "verification_scope", "verification_closure"}})
-                if isinstance((claim.get("study") or {}).get("scenario_parameters"), dict):
-                    claim["study"] = {**claim["study"], "scenario_parameters": validated_claim.study.scenario_parameters}
+                study = claim.get("study") or {}
+                for field in ("scenario_parameters", "predictive_validation"):
+                    if isinstance(study.get(field), dict):
+                        claim["study"] = {**claim["study"], field: getattr(validated_claim.study, field)}
             except ValueError as error:
                 problem = f"候选未登记（{object_id}）: {str(error)[:450]}"
                 registration_errors.append(problem)
@@ -503,8 +516,10 @@ class ReasoningAgent(AgentBase):
                     acceptance=["逐项绑定可定位的原文，区分整条命题、机制环节和参数依据"],
                     hints={"claim_id": object_id, "claim_version": current_version, "assess_registered": True,
                            "trigger_id": f"assess-registered:{object_id}:v{current_version}"}))
-            if (depth < 2 or object_id == target_id) and (claim.get("formal_spec") or claim.get("study", {}).get("design") == "theory" or (
-                    claim.get('claim_type') == 'definitional' and claim.get('lhs') and claim.get('rhs'))):
+            independent_proof = (claim.get("formal_spec")
+                or (claim.get("study", {}).get("design") == "theory" and not has_empirical_context(claim))
+                or (claim.get("claim_type") == "definitional" and claim.get("lhs") and claim.get("rhs")))
+            if (depth < 2 or object_id == target_id) and independent_proof:
                 needs.append(ResearchNeed(kind=NeedKind.derivation,
                     statement="独立核验数学候选: " + statement[:500],
                     why="推理产出尚非核验证据，需要回到具体命题执行证明义务",
@@ -694,13 +709,8 @@ class ReasoningAgent(AgentBase):
 
         question = str((context.objects.get("brief") or [{}])[0].get("main_question")
                        or context.request)
-        related_support = any(
-            str(row.get("relation") or row.get("support") or "")
-            in {"supports", "partially_supports"}
-            and row.get("claim_id") == claim.id and row.get("claim_version", 1) == claim.version
-            and row.get("support_scope", "claim") == "claim"
-            for row in context.objects.get("evidence") or [] if isinstance(row, dict)
-        )
+        related_support = any(item.claim_id == claim.id and item.claim_version == claim.version
+                              and item.content_supports for item in evidence)
         if (task.source_policy in {"both", "user_kb", "autonomous"}
                 and not is_formal_question(question)
                 and claim.study.design.value == "theory"
@@ -1136,6 +1146,35 @@ def _attempt_from_plan(plan_outcome) -> Any:
         return ProofAttempt(**raw)
     except Exception:  # noqa: BLE001 - 载荷不全时给空尝试, 由内核补"无形式化片段"步骤
         return ProofAttempt()
+
+
+def _separate_prediction_lemmas(candidates):
+    """Give an encoded implication its own proof target; keep the field prediction empirical."""
+    from src.research.schemas import FormalSpec, stable_id
+
+    expanded, emitted = [], set()
+    for row in candidates:
+        if (row.get("claim_type") != "predictive" or not (row.get("study") or {}).get("predictive_validation")
+                or not row.get("formal_spec") or row.get("statement_role", "assertion") != "assertion"
+                or any(row.get(key) for key in ("lhs", "rhs", "wrt", "expr"))):
+            expanded.append(row)
+            continue
+        try:
+            spec = FormalSpec.model_validate(row["formal_spec"])
+        except ValueError:
+            expanded.append(row)  # Keep the original validation diagnostic and repair path.
+            continue
+        variables = ", ".join(f"{name}∈{domain}" for name, domain in sorted(spec.variables.items()))
+        premise = " 且 ".join(spec.premises)
+        statement = f"条件引理（{variables}）：" + (f"若 {premise}，则 " if premise else "") + spec.conclusion
+        alias = stable_id("lemma", statement)
+        if alias not in emitted:
+            expanded.append({**{k: row[k] for k in ("variables", "variable_domains", "question_ids") if k in row},
+                             "id": alias, "statement": statement, "claim_type": "descriptive", "study": {"design": "theory"},
+                             "formal_spec": spec.model_dump()})
+            emitted.add(alias)
+        expanded.append({**row, "formal_spec": None, "dependencies": [*(row.get("dependencies") or []), alias]})
+    return expanded
 
 
 def _registered_model_ref(value, models, inherited):

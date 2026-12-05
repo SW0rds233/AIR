@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from pathlib import Path
 
 from src.research.acceptance import GateResult
@@ -53,6 +54,7 @@ def export_package(
     _write_json(root / "routes.json", [r.model_dump(mode="json") for r in snapshot.routes])
     _write_json(root / "gaps.json", [g.model_dump(mode="json") for g in snapshot.gaps])
     _write_json(root / "writing_gaps.json", list(manuscript.gaps) if manuscript is not None else [])
+    _write_json(root / "review_issue.json", snapshot.review_issues)
 
     for record in snapshot.verifications:
         _write_json(root / "verification" / f"{record.id}.json", record.model_dump(mode="json"))
@@ -98,6 +100,7 @@ def export_package(
         },
         "gaps": len(snapshot.gaps),
         "writing_gaps": len(manuscript.gaps) if manuscript is not None else 0,
+        "review_issue_ledger": review_issue_summary(snapshot.review_issues, None),
         "routes": len(snapshot.routes),
         "decisions": len(decisions),
         "verifications": len(snapshot.verifications),
@@ -122,6 +125,17 @@ def export_package(
     }
     _write_json(root / "manifest.json", manifest)
     return root
+
+
+def review_issue_summary(issues: list[dict], report: dict | None) -> dict:
+    registered_ids = {row.get("issue_id") or row.get("id") for row in issues}
+    reported_ids = {row["issue_id"] for row in (report or {}).get("issues") or [] if row.get("issue_id")}
+    matched = sum((row.get("issue_id") or row.get("id")) in reported_ids for row in issues)
+    return {"file": "review_issue.json", "registered": len(issues), "report_available": report is not None,
+            "reported": len(reported_ids), "registered_in_report": matched, "other_registered": len(issues) - matched,
+            "report_only_ids": sorted(reported_ids - registered_ids),
+            "by_status": dict(Counter(row.get("status") or "unknown" for row in issues)),
+            "by_review_signature": dict(Counter(row.get("review_signature") or "unspecified" for row in issues))}
 
 
 def _traceability(snapshot: ResearchSnapshot, manuscript_md: str,

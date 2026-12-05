@@ -51,6 +51,15 @@ def default_db_path(project_id: str) -> Path:
     return DATA_DIR / "research" / f"{project_id}.sqlite"
 
 
+def model_version_index(records: Iterable[tuple[str, int, str]]) -> dict[str, int]:
+    versions = {}
+    for storage_id, revision, public_id in records:
+        versions[storage_id] = revision
+        if public_id:
+            versions[public_id] = revision
+    return versions
+
+
 class ResearchStore:
     def __init__(self, project_id: str, db_path: str | Path | None = None):
         self.project_id = project_id
@@ -197,6 +206,12 @@ class ResearchStore:
     def version_index(self, kind: str) -> dict[str, int]:
         """{obj_id: 最新版本号} —— 供上层重建对象的版本号。"""
         with self._lock:
+            if kind == KIND_MODEL:
+                # In SQLite a single MAX picks other columns from the same row.
+                rows = self._conn.execute(
+                    "SELECT obj_id, MAX(version), json_extract(data,'$.id') FROM objects"
+                    " WHERE project_id=? AND kind=? GROUP BY obj_id", (self.project_id, kind))
+                return model_version_index(rows)
             rows = self._conn.execute(
                 "SELECT obj_id, MAX(version) FROM objects WHERE project_id=? AND kind=?"
                 " GROUP BY obj_id",
@@ -205,6 +220,19 @@ class ResearchStore:
         return {r[0]: int(r[1]) for r in rows}
 
     # ---- 对象读写 ----
+    def _storage_id(self, kind: str, obj_id: str) -> str:
+        # Early team models had a generated storage key alongside the public model ID.
+        if kind != KIND_MODEL or obj_id.startswith("modobj-"):
+            return obj_id
+        row = self._conn.execute(
+            "SELECT o.obj_id FROM objects o WHERE o.project_id=? AND o.kind='model'"
+            " AND (o.obj_id=? OR (o.obj_id GLOB 'modobj-*' AND json_extract(o.data,'$.id')=?))"
+            " AND o.version=(SELECT MAX(v.version) FROM objects v WHERE v.project_id=o.project_id"
+            " AND v.kind=o.kind AND v.obj_id=o.obj_id) ORDER BY (o.obj_id=?) DESC LIMIT 1",
+            (self.project_id, obj_id, obj_id, obj_id),
+        ).fetchone()
+        return row[0] if row else obj_id
+
     def put(
         self,
         kind: str,
@@ -221,6 +249,7 @@ class ResearchStore:
         - 同版本不同内容 → VersionConflict (绝不覆盖, 也绝不静默降级)。
         """
         with self._lock:
+            obj_id = self._storage_id(kind, obj_id)
             latest = self.latest_version(kind, obj_id)
             if expected_revision is not None and latest != expected_revision:
                 raise RevisionConflict(
@@ -246,6 +275,7 @@ class ResearchStore:
     def get(self, kind: str, obj_id: str, version: int | None = None,
             strip_meta: bool = True) -> dict | None:
         with self._lock:
+            obj_id = self._storage_id(kind, obj_id)
             if version is None:
                 row = self._conn.execute(
                     "SELECT data, version FROM objects WHERE project_id=? AND kind=? AND obj_id=?"
@@ -265,6 +295,7 @@ class ResearchStore:
 
     def latest_version(self, kind: str, obj_id: str) -> int:
         with self._lock:
+            obj_id = self._storage_id(kind, obj_id)
             row = self._conn.execute(
                 "SELECT MAX(version) FROM objects WHERE project_id=? AND kind=? AND obj_id=?",
                 (self.project_id, kind, obj_id),
@@ -314,6 +345,7 @@ class ResearchStore:
 
     def list_versions(self, kind: str, obj_id: str) -> list[dict]:
         with self._lock:
+            obj_id = self._storage_id(kind, obj_id)
             rows = self._conn.execute(
                 "SELECT version, data FROM objects WHERE project_id=? AND kind=? AND obj_id=?"
                 " ORDER BY version",
@@ -361,11 +393,12 @@ class ResearchStore:
             versions: dict[str, int] = {}
             try:
                 for kind, obj_id, data in writes:
-                    ver = self.latest_version(kind, obj_id) + 1
+                    storage_id = self._storage_id(kind, obj_id)
+                    ver = self.latest_version(kind, storage_id) + 1
                     self._conn.execute(
                         "INSERT INTO objects(project_id, kind, obj_id, version, data, created_at)"
                         " VALUES (?,?,?,?,?,?)",
-                        (self.project_id, kind, obj_id, ver,
+                        (self.project_id, kind, storage_id, ver,
                          json.dumps(data, ensure_ascii=False), utcnow()),
                     )
                     versions[obj_id] = ver

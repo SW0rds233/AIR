@@ -29,6 +29,7 @@ from src.agents.protocol import (
 from src.agents.runtime import AgentRuntime, TaskCancelled, ToolSpec
 from src.agents.tools import latex_tool
 from src.agents.writer_plan import (
+    FORMAL_SUPPORT_KINDS,
     build_paper_outline,
     claim_basis,
     linked_source_ids,
@@ -1330,6 +1331,13 @@ def _section_material(packet: WritingPacket, role: str,
             **({"surrounding_passage": row["_writer_context"]} if row.get("_writer_context") else {}),
         })
     pieces = []
+    if packet.models:
+        selection = [{"id": model.get("id"), "name": model.get("name"),
+                      "selected": model.get("selected") is True, "claim_id": model.get("claim_id"),
+                      "claim_version": model.get("claim_version"), "source_refs": model.get("source_refs") or []}
+                     for model in packet.models[:10]]
+        pieces.append("模型比较记录（selected 为 false 的模型仅可作为候选讨论）："
+                      + json.dumps(selection, ensure_ascii=False))
     if role in {"result", "conclusion", "revision"}:
         pieces.append("命题陈述与实际检验的目标逐项对应（只有 checked 中的算式可归于核验）。"
                       "其余推论须给出推导；从模型变量推广到行为或经验结果须给出桥接假设。\n"
@@ -1420,7 +1428,9 @@ def _abstract_of(packet: WritingPacket) -> str:
     if supported:
         example = supported[0]
         basis = next((row for row in claim_basis(packet) if row["id"] == example.get("id")), None)
-        parts.append(f"当前有 {len(supported)} 条获支持的命题。{_fallback_claim_text(example, basis, limit=200)}。")
+        status = ("通过形式核验的条件推论" if all(c.get("support_kind") in FORMAL_SUPPORT_KINDS for c in supported)
+                  else "获支持的命题")
+        parts.append(f"当前有 {len(supported)} 条{status}。{_fallback_claim_text(example, basis, limit=200)}。")
     if refuted:
         parts.append(f"另有 {len(refuted)} 条命题已被反例否决，例如："
                      f"{clip(str(refuted[0].get('statement', '')), 200)}。")

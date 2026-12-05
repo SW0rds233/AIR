@@ -35,6 +35,7 @@ from src.agents.protocol import (
 )
 from src.agents.runtime import AgentRuntime, TaskCancelled, ToolSpec
 from src.publication.review_batches import REVIEW_PROMPT_CHARS
+from src.publication.review_repair import is_page_issue_label
 
 __all__ = ["REVIEW_CATEGORIES", "ReviewAgent", "deterministic_issues"]
 
@@ -273,8 +274,20 @@ class ReviewAgent(AgentBase):
         service_factory = getattr(runtime, "review_checkpoint_service", None)
         service = (service_factory(problem_id=task.problem_id, run_id=task.run_id)
                    if service_factory else ReviewCheckpointService())
-        content = list(_content_review_pages(context, limit=limit, system_chars=len(self.SYSTEM)))
+        page_policy = {key: value for key, value in policy.items() if key not in {"system", "global_system"}}
+        def input_hash(batch, prompt):
+            system = _GLOBAL_SYSTEM if batch.kind == "global" else self.SYSTEM
+            return page_input_hash(prompt, identity, {**page_policy, "system": system})
+        content = []
+        for batch, prompt in _content_review_pages(context, limit=limit, system_chars=len(self.SYSTEM)):
+            if batch.kind == "material" and service.load(input_hash(batch, prompt), batch, draft=True) == {"retry_mode": "split_material"}:
+                parts = _material_retry_pages(batch, prompt, system_chars=len(self.SYSTEM))
+                if parts:
+                    content.extend(parts)
+                    continue
+            content.append((batch, prompt))
         responses, completed, reused, failed, errors = [], [], [], [], []
+        newly_verified_page_hashes = []
         repeated = {}
         epoch = int(task.hints.get("review_retry_epoch") or 0)
         recovery_reason = ""
@@ -285,10 +298,6 @@ class ReviewAgent(AgentBase):
         index = 0
         network = current_budget()
         content_keys = {batch.key for batch, _ in content if batch.kind == "content"}
-        page_policy = {key: value for key, value in policy.items() if key not in {"system", "global_system"}}
-        def input_hash(batch, prompt):
-            system = _GLOBAL_SYSTEM if batch.kind == "global" else self.SYSTEM
-            return page_input_hash(prompt, identity, {**page_policy, "system": system})
         def publish_plan():
             pages = []
             for batch, prompt in pending:
@@ -296,6 +305,7 @@ class ReviewAgent(AgentBase):
                     "segments": [{"segment_id": s["segment_id"], "block_id": s["block_id"],
                                   "offset": s["offset"], "length": len(s["text"])} for s in batch.segments],
                     "material_ids": batch.material_ids,
+                    **({"review_focus": batch.review_focus} if batch.review_focus else {}),
                     "history_ids": [row.get("issue_id") for row in batch.history],
                     "digest_segments": [row.get("segment_id") for row in batch.digests],
                     "prompt_chars": len(_GLOBAL_SYSTEM if batch.kind == "global" else self.SYSTEM) + len(prompt),
@@ -404,6 +414,11 @@ class ReviewAgent(AgentBase):
                         # A plan marker has no score or scientific output. Retry the
                         # full reading with less simultaneous output, once.
                         service.save(cache_sig, batch, {"retry_mode": "findings_only"}, draft=True)
+                material_timeout = (batch.kind == "material" and not response
+                                    and result.payload.get("review_call_timed_out"))
+                if material_timeout and _material_retry_pages(batch, prompt, system_chars=len(system)):
+                    # This marker describes a plan, never a verdict obtained from a tool read.
+                    service.save(page_sig, batch, {"retry_mode": "split_material"}, draft=True)
                 details = result.payload.get("validation_details") or {}
                 note_review = (global_note_review(batch, response, _review_block_texts(context), REVIEW_PROMPT_CHARS)
                                if batch.kind == "global" and response.get("unresolved") else None)
@@ -462,7 +477,7 @@ class ReviewAgent(AgentBase):
                             service.save(cache_sig, batch, response, draft=True)
                             capture = {}
                             result = self._run_single(task, context, runtime, usage, page_tools,
-                                                      _batch=True, _capture=capture, _prepared_payload=response)
+                                                      _batch=True, _capture=capture, _prepared_payload=response, _page=batch)
                             response = capture
                 output_error = result.payload.get("review_output_error")
                 digest_problems = digest_errors(batch, response) if response else []
@@ -473,7 +488,7 @@ class ReviewAgent(AgentBase):
                     problems.append("仍有未解释为可定位审阅问题的未决事项，不能标记本批已完成")
                 if response.get("review_blockers"):
                     problems.append("审阅人明确报告本页无法核实的范围：" + "；".join(as_list_of_str(response["review_blockers"])))
-                elif any(re.fullmatch(r"ISS-\d+", note, re.I) for note in as_list_of_str(response.get("unresolved"))):
+                elif any(is_page_issue_label(note) for note in as_list_of_str(response.get("unresolved"))):
                     problems.append("未决审阅编号没有对应的可核准问题，请补充描述和定位")
                 if batch.kind == "history":
                     history_by_id = {row["issue_id"]: row for row in batch.history if row.get("issue_id")}
@@ -504,7 +519,8 @@ class ReviewAgent(AgentBase):
                     failed.append(batch.key)
                     # Only validated local errors qualify. A transport failure
                     # without a model response may benefit from a later retry.
-                    local_failure = bool(response or output_error in {"empty_output", "invalid_json", "invalid_schema"})
+                    local_failure = bool(response or (material_timeout and batch.review_focus)
+                                         or output_error in {"empty_output", "invalid_json", "invalid_schema"})
                     if local_failure and not recovery_blocked:
                         conflicts = _review_grounding_conflicts(response, context)
                         remaining = [str((item.get("block_id"), item.get("summary"))) for pos, item in
@@ -541,6 +557,7 @@ class ReviewAgent(AgentBase):
                 if batch.kind != "content":
                     response["consistency_digest"] = []
                 service.save(cache_sig, batch, response)
+                newly_verified_page_hashes.append(cache_sig)
             responses.append(response)
             completed.append(batch.key)
             if hasattr(runtime, "emit"):
@@ -557,6 +574,7 @@ class ReviewAgent(AgentBase):
                                "completed": sum(b.kind == kind and b.key in completed for b, _ in pending)}
                         for kind in sorted({b.kind for b, _ in pending})},
             "completed": len(completed), "total": len(planned), "completed_batch_ids": completed,
+            "newly_verified_page_hashes": newly_verified_page_hashes,
             "pending_batch_ids": [key for key in planned if key not in completed], "reused_batch_ids": reused,
             "followup_plan_pending": not followups_built, "failed_batch_ids": failed,
             "repeated_failures": repeated,
@@ -723,7 +741,7 @@ class ReviewAgent(AgentBase):
                                       for key, value in raw_notes.items()
                                       if key in _CATEGORY_WEIGHTS and value}
                 notes = as_list_of_str(payload.get("unresolved"))
-                local_refs = {note for note in notes if re.fullmatch(r"ISS-\d+", note, re.I)}
+                local_refs = {note for note in notes if is_page_issue_label(note)}
                 if local_refs:
                     # A local reference is redundant only if it names one validated
                     # finding. A dangling label still needs the reviewer's diagnosis.
@@ -1120,7 +1138,7 @@ def _normalize_review_anchors(payload: dict, context: ContextPack) -> dict:
             if isinstance(item.get(field), str):
                 value = item[field].strip().lower()
                 item[field] = aliases.get(value, value)
-        if not item.get('issue_id') and re.fullmatch(r'ISS-\d+', str(item.get('id') or ''), re.I):
+        if not item.get('issue_id') and is_page_issue_label(item.get('id')):
             item['issue_id'] = item['id']
         ids = list(item.get('affected_ids') or [])
         ids.extend(ref.get('id') for ref in item.get('affected_refs') or [] if isinstance(ref, dict))
@@ -1520,7 +1538,7 @@ def _merge_issues(primary: list[ReviewIssueRef],
         criteria = tuple(sorted({" ".join(s.split()) for s in issue.acceptance if s.strip()}))
         # Numbered labels restart on each reviewer page, even on two material
         # pages discussing different defects in the same manuscript block.
-        local_label = bool(re.fullmatch(r"ISS-\d+", issue.issue_id, re.I))
+        local_label = is_page_issue_label(issue.issue_id)
         keys = [] if local_label else [(scope, "id", issue.issue_id)]
         if summary and (anchors or local_label):
             keys.append((scope, "summary", summary, quote))
@@ -1791,6 +1809,28 @@ def _batch_review_prompt(context, batch, materials=None):
 
 
 _REVIEW_MATERIAL_FIELDS = ("claims", "models", "verifications", "obligations", "sources")
+
+
+def _material_retry_pages(batch, prompt, *, system_chars):
+    """After a timeout, divide the required checks once, keeping their full shared context."""
+    if batch.review_focus:
+        return []
+    field, units = "material_ids", batch.material_ids
+    if len(units) < 2:
+        field, units = "segment_ids", [s["segment_id"] for s in batch.segments]
+    if len(units) < 2:
+        return []
+    middle = (len(units) + 1) // 2
+    parts = []
+    for group in (units[:middle], units[middle:]):
+        focus = {field: group}
+        part_prompt = (prompt + "\n本材料页上次超时。保留上文所有原文、关联材料及评分要求。"
+                       "本次只须逐项核查下列范围；使用上文其他材料作对照，指出冲突和无法核实之处。"
+                       "\n# 本次核查范围\n" + json.dumps(focus, ensure_ascii=False))
+        if len(part_prompt) + system_chars > REVIEW_PROMPT_CHARS:
+            return []
+        parts.append((replace(batch, review_focus=focus), part_prompt))
+    return parts
 
 
 def _global_digest_chars(context, system_chars):

@@ -34,6 +34,7 @@ class ReviewBatch:
     digests: list[dict] = field(default_factory=list)
     material_page: int = 0
     material_ids: list[str] = field(default_factory=list)
+    review_focus: dict = field(default_factory=dict)
 
     @property
     def key(self):
@@ -43,6 +44,7 @@ class ReviewBatch:
     def scope(self):
         return {"kind": self.kind, "segments": self.segments,
                 "previous_issues": self.history, "consistency_digest": self.digests,
+                **({"review_focus": self.review_focus} if self.review_focus else {}),
                 **({"material_page": self.material_page} if self.material_page else {})}
 
 

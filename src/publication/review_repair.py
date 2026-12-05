@@ -6,6 +6,11 @@ import re
 from src.publication.review_batches import digest_errors, passage_anchors
 
 
+def is_page_issue_label(value):
+    """Recognize reviewer-local numbered IDs, including category and date prefixes."""
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z]{1,16}(?:-[0-9]+)+", value))
+
+
 def parse_review_output(text):
     """Recover explicitly named JSON sections, as emitted by some tool-capable models."""
     from src.agents.base import extract_json
@@ -206,7 +211,7 @@ def repair_inputs(batch, response, blocks, conflicts):
                 excerpts[key] = [quote for text in spans for quote in passage_anchors(text)]
     issues = response.get("issues") or []
     labels = [item for item in response.get("unresolved") or [] if isinstance(item, str)
-              and re.fullmatch(r"ISS-\d+", item, re.I)
+              and is_page_issue_label(item)
               and not any(str(issue.get("issue_id") or "").casefold() == item.casefold()
                           for issue in issues if isinstance(issue, dict))] if issues else []
     if not targets and not labels and not (batch.kind == "content" and digest_errors(batch, response)):

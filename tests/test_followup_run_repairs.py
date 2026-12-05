@@ -118,7 +118,7 @@ def test_review_quota_failure_requires_recovery_without_auto_retry(monkeypatch):
     assert not result.followup_needs
 
 
-@pytest.mark.parametrize('version,relation,expected', [(1, 'partially_supports', 'closed'),
+@pytest.mark.parametrize('version,relation,expected', [(1, 'partially_supports', 'blocked'), (1, 'supports', 'closed'),
     (2, 'supports', 'blocked'), (1, 'insufficient', 'blocked')])
 def test_evidence_recheck_closes_only_current_supported_obligation(version, relation, expected):
     from src.agents.reasoning import ReasoningAgent

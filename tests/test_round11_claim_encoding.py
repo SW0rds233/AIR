@@ -43,6 +43,32 @@ def test_scenario_parameter_mapping_registers_without_fabricating_an_estimate(mo
     assert not VerificationService().check(empty, obligation).closed
 
 
+def test_prediction_keeps_its_empirical_obligation_separate_from_its_encoded_lemma(monkeypatch):
+    design = {"sample_split": "按海区留出", "metrics": "采纳时序的秩相关", "baseline": "共同阈值"}
+    spec = {"variables": {"a": "Real", "b": "Real"}, "premises": ["a <= b", "b <= 1"], "conclusion": "a <= 1"}
+    candidate = {"statement": "在共同覆盖路径下，低阈值船队预期更早采纳。", "claim_type": "predictive",
+                 "formal_spec": spec, "study": {"design": "theory", "predictive_validation": design}}
+    run, prompts = reasoning_with(monkeypatch, candidate)
+    result = run()
+    claims = [Claim.model_validate(row.payload) for row in result.proposed_changes if row.kind == "claim"]
+    predicted, = [c for c in claims if c.claim_type == "predictive"]
+    lemma, = [c for c in claims if c.formal_spec]
+    assert lemma.id in predicted.dependencies and lemma.formal_spec.model_dump() == spec
+    assert predicted.statement == candidate["statement"] and predicted.formal_spec is None
+    assert predicted.status == "proposed" and predicted.evidence_grade == "unsupported"
+    assert json.loads(predicted.study.predictive_validation) == design
+    resumed = run(hints={"rejected_candidate": candidate})
+    assert [(p.object_id, p.payload["statement"]) for p in resumed.proposed_changes if p.kind == "claim"] == [
+        (claim.id, claim.statement) for claim in claims]
+    assert len(prompts) == 1
+    duties = {o.kind: o for o in obligations_for_claim(predicted)}
+    assert "predictive_validation" in duties and not VerificationService().check(predicted, duties["evidence_support"]).closed
+    predicted.study.predictive_validation = '{"metrics":"秩相关"}'
+    assert not VerificationService().check(predicted, duties["predictive_validation"]).closed
+    predicted.study.predictive_validation = json.dumps({**design, "baseline": [" "]})
+    assert not VerificationService().check(predicted, duties["predictive_validation"]).closed
+
+
 def test_variable_mismatch_gets_one_bound_repair_with_the_original_goal(monkeypatch):
     spec = {"variables": {"R": "Real"}, "premises": ["N > 0", "R >= 0"], "conclusion": "R*N >= 0"}
     candidate = {"statement": "若船数为正且速率非负，则总量非负", "claim_type": "descriptive",

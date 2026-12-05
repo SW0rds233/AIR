@@ -26,7 +26,7 @@ from src.agents.protocol import (
 )
 from src.agents.runtime import AgentRuntime, ToolSpec
 from src.agents.tools import readonly_data_tools
-from src.research.schemas import ResearchModel
+from src.research.schemas import ResearchModel, stable_id
 from src.agents.research_focus import focused_questions, question_ids_for
 
 __all__ = ["ModelingAgent", "normalise_model_candidate", "validate_model_payload"]
@@ -215,6 +215,8 @@ class ModelingAgent(AgentBase):
             # This path proposes conditional models. Selection requires the independent evidence comparison above.
             model["selected"] = False
             model["question_ids"] = question_ids_for(model, task, context)
+            model["id"] = stable_id("mdl", task.project_id, task.problem_id, task.run_id,
+                                    task.task_id, model.get("name") or index, index)
             claim_id = str(model.get('claim_id') or '')
             if claim_id and claim_id not in known_claim_ids:
                 problem = f'候选模型 {index+1} 的 claim_id={claim_id} 未登记；保留未绑定模型，待明确关联'
@@ -349,8 +351,7 @@ class ModelingAgent(AgentBase):
             evidence = [item for item in evidence
                         if mentions(anchors, f"{item.title} {item.excerpt}")]
         grounded_ids = {str(row.get("id")) for row in _model_grounding_evidence(context)
-                        if _has_checked_support(row) and row.get("claim_id") == claim.id
-                        and row.get("support_scope", "claim") == "claim"
+                        if _has_checked_support(row, whole_claim=True) and row.get("claim_id") == claim.id
                         and row.get("claim_version", 1) == claim.version}
         evidence = [item for item in evidence if item.id in grounded_ids]
         if is_theoretical_claim(claim) or (is_formal_question(question) and not has_empirical_context(claim)):
@@ -498,11 +499,12 @@ def validate_model_payload(model: dict[str, Any], *,
     return problems
 
 
-def _has_checked_support(row):
+def _has_checked_support(row, *, whole_claim=False):
     from src.research.evidence import judged_support
     from src.research.snapshot import _evidence_of
     try:
-        return judged_support(_evidence_of(row))
+        item = _evidence_of(row)
+        return item.content_supports if whole_claim else judged_support(item)
     except (ValueError, TypeError):
         return False
 
@@ -541,7 +543,7 @@ def _modelling_subject(context: ContextPack, task: AgentTask | None = None):
             rows = [row for row in rows if question_ids.intersection(row.get("question_ids") or [])]
         supported = {(row.get("claim_id"), row.get("claim_version", 1))
                      for row in _model_grounding_evidence(context)
-                     if row.get("support_scope", "claim") == "claim" and _has_checked_support(row)}
+                     if _has_checked_support(row, whole_claim=True)}
         rows.sort(key=lambda row: (row.get("id"), row.get("version", 1)) not in supported)
     for row in rows:
         candidate = _parse(Claim, row)

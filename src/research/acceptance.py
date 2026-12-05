@@ -83,6 +83,21 @@ def _judgement_gap_hint(bound: list, reviewed: list, targets: int) -> str:
     return ""
 
 
+def evidence_support_gap(claim: Claim, materials: list, *, label: str) -> str:
+    """Describe evidence for this exact assertion, independent of other claims or theorem proofs."""
+    from src.research.evidence import judged_support, quote_is_locatable
+
+    bound = [row for row in materials if (row.claim_id, row.claim_version) == (claim.id, claim.version)]
+    reviewed = [row for row in bound if row.reviewer in {"llm", "human"}]
+    if any(row.content_supports for row in reviewed):
+        return ""
+    quoted = sum(quote_is_locatable(row, row.support_evidence) for row in reviewed)
+    partial = sum(judged_support(row) for row in reviewed)
+    return (f"{label} {claim.id} v{claim.version} 的整条支持为 0/{len(materials)} 条材料；"
+            f"绑定当前版本 {len(bound)}，语义判读 {len(reviewed)}，判读引文可定位 {quoted}，局部支持 {partial}。"
+            + _judgement_gap_hint(bound, reviewed, 1))
+
+
 def theory_validity_gate(
     claims: list[Claim],
     obligations: list[ProofObligation],
@@ -96,20 +111,11 @@ def theory_validity_gate(
     if not claims:
         unresolved.append("没有已登记命题可供核验")
     if snapshot is not None and snapshot.evidence:
-        from src.research.evidence import judged_support, quote_is_locatable
-        targets = {(claim.id, claim.version) for claim in claims if is_applied_assertion(claim)
-                   and claim.status not in (ClaimStatus.supported, ClaimStatus.refuted)}
-        if targets:
-            materials = snapshot.evidence
-            bound = [row for row in materials if (row.claim_id, row.claim_version) in targets]
-            reviewed = [row for row in bound if row.reviewer in {"llm", "human"}]
-            supported = [row for row in reviewed if judged_support(row)]
-            if not any(row.support_scope == "claim" for row in supported):
-                quoted = sum(quote_is_locatable(row, row.support_evidence) for row in reviewed)
-                unresolved.append(f"未定应用命题的整条支持为 0/{len(materials)} 条材料；"
-                                  f"绑定当前版本 {len(bound)}，语义判读 {len(reviewed)}，"
-                                  f"判读引文可定位 {quoted}，局部支持 {len(supported)}。"
-                                  + _judgement_gap_hint(bound, reviewed, len(targets)))
+        for claim in claims:
+            if is_applied_assertion(claim) and claim.status not in (ClaimStatus.supported, ClaimStatus.refuted):
+                gap = evidence_support_gap(claim, snapshot.evidence, label="未定应用命题")
+                if gap:
+                    unresolved.append(gap)
     obligations = [obligation for obligation in obligations
                    if current_claim_versions.get(obligation.claim_id,
                                                   obligation.claim_version)

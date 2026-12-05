@@ -489,7 +489,7 @@ def novelty_comparison_for(claim: Claim, *, lookup: Any,
 def model_proposal_for(claim: Claim, *, evidence: list[Any], contract: Any = None,
                        available: dict[str, bool] | None = None,
                        ) -> ReasoningOutcome:
-    """从已读原文提出**候选模型并比较**, 再显式选中一个。
+    """从已读原文提出候选模型并比较，登记比较支持的选择。
 
     为什么必须有多个候选: 早期实现按命题类型套一个通用模板就结束, 于是
     "候选与舍弃理由"无从审查。这里至少构造互相竞争的候选, 比较来源/忠实度/可验证性,
@@ -500,7 +500,7 @@ def model_proposal_for(claim: Claim, *, evidence: list[Any], contract: Any = Non
     """
     from src.research.capability import candidate_scheme, declare_capability
     from src.research.modeling import compare_from_evidence
-    from src.research.schemas import ObjectRef, Origin, ResearchModel
+    from src.research.schemas import ObjectRef, Origin, ResearchModel, stable_id
 
     usable = [e for e in evidence if getattr(e, "excerpt", "")]
     if not usable:
@@ -520,6 +520,7 @@ def model_proposal_for(claim: Claim, *, evidence: list[Any], contract: Any = Non
     models: list[ResearchModel] = []
     for mechanism in comparison.mechanisms:
         models.append(ResearchModel(
+            id=stable_id("mdl", claim.id, claim.version, mechanism.structural_key or mechanism.id),
             name=f"{mechanism.name}-{claim.id}",
             natural_language=f"基于 {len(usable)} 条原文的候选机制 "
                              f"({mechanism.name}), 待核验; {fidelity_note}",
@@ -540,23 +541,22 @@ def model_proposal_for(claim: Claim, *, evidence: list[Any], contract: Any = Non
             ok=False, summary="原文不足以形成候选机制",
             payload={"requires_evidence": True})
 
-    # 提出候选后**必须显式选中一个**, 否则 `ResearchModel.selected` 永远为假,
-    # "结论依据哪个模型"无从审计。
-    chosen = next((m for m in models if m.name.startswith(
-        next((x.name for x in comparison.mechanisms if x.id == comparison.selected), ""))),
-        models[0])
-    chosen.selected = True
-    updated = claim.model_copy(update={
-        "model_ref": ObjectRef(id=chosen.id, version=chosen.version)})
+    chosen = next((model for mechanism, model in zip(comparison.mechanisms, models)
+                   if comparison.selected and mechanism.id == comparison.selected), None)
+    updated = claim
+    if chosen:
+        chosen.selected = True
+        updated = claim.model_copy(update={"model_ref": ObjectRef(id=chosen.id, version=chosen.version)})
+    selection = f"选中 {chosen.name}" if chosen else comparison.why_selected
     return ReasoningOutcome(
         ok=True, progressed=True,
-        summary=(f"{len(models)} 个候选模型, 选中 {chosen.name}; "
+        summary=(f"{len(models)} 个候选模型, {selection}; "
                  f"弱候选 {len(comparison.weak)} 个"),
         notes=([(f"{claim.id}: 候选模型 {len(models)} 个, 其中 "
                   f"{len(comparison.weak)} 个为弱候选 (缺来源或无可观测预测)")]
                if comparison.weak else []),
         payload={"models": [m.model_dump(mode="json") for m in models],
-                 "chosen_id": chosen.id,
+                 "chosen_id": chosen.id if chosen else "",
                  "updated_claim": updated.model_dump(mode="json"),
                  "comparison": comparison.to_dict(),
                  "declaration": declaration.describe(),

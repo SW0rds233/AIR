@@ -837,6 +837,11 @@ def _record_delivery_verdict(package: Path, delivery: dict, **run_fields: Any) -
     manifest["delivery_blocking"] = list(delivery.get("blocking") or [])
     if "review" in delivery:
         manifest["review"] = delivery["review"]
+        if "review_issue_ledger" in manifest:
+            from src.research.package import review_issue_summary
+
+            issues = json.loads((package / "review_issue.json").read_text("utf-8"))
+            manifest["review_issue_ledger"] = review_issue_summary(issues, delivery["review"])
     if "writing_checkpoint" in delivery:
         manifest["writing_checkpoint"] = delivery["writing_checkpoint"]
     path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
