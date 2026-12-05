@@ -12,13 +12,15 @@ def _study(claim: Any) -> dict:
 
 def has_empirical_context(claim: Any) -> bool:
     study = _study(claim)
+    get = claim.get if isinstance(claim, dict) else lambda key: getattr(claim, key, None)
+    if get("claim_type") == "predictive" and study.get("predictive_validation"):
+        return True
     if study.get("design", "none") not in ("none", "theory", ""):
         return True
     if any(study.get(key) for key in (
         "rows", "data_ref", "data_table", "population", "region", "period",
         "treatment", "outcome", "treatment_col", "outcome_col")):
         return True
-    get = claim.get if isinstance(claim, dict) else lambda key: getattr(claim, key, None)
     if get("effect_estimate") or study.get("data_source_kind") not in (None, "", "unspecified"):
         return True
     if study.get("design") == "theory" and get("formal_spec") and not uses_population_scope(claim):

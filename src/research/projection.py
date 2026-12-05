@@ -146,7 +146,9 @@ def object_payload_for(task: AgentTask, result: AgentResult, proposal: ChangePro
 。
     """
     payload = dict(proposal.payload)
-    object_id = proposal.object_id or _object_id_for(kind, proposal, task)
+    # A versioned model is cited by its public ID throughout the research chain.
+    model_id = payload.get("id") if kind == "model" else ""
+    object_id = proposal.object_id or model_id or _object_id_for(kind, proposal, task)
     payload.setdefault("id", object_id)
     payload["_submitted_by"] = result.agent or task.agent
     payload["_task_id"] = task.task_id
@@ -220,8 +222,11 @@ def object_rows(store: ResearchStore, kind: str, *, limit: int | None = 40,
     留空表示"刻意要项目级视图" (例如历史归档浏览), 调用方要显式选择。
     """
     stored = KIND_MAP.get(kind, kind)
-    rows = store.list_latest(stored)
-    if run_id:
+    if stored == "model":
+        rows = store.list_latest(stored, strip_meta=False, run_id=run_id)
+    else:
+        rows = store.list_latest(stored)
+    if run_id and stored != "model":
         rows = [row for row in rows
                 if str((row.get("_scope") or {}).get("run_id", "")) == run_id]
     if stored == "review_issue":
@@ -236,7 +241,11 @@ def object_rows(store: ResearchStore, kind: str, *, limit: int | None = 40,
             row.update(Claim.model_validate(row).model_dump(mode="json"))
         object_id = str(row.get("id", ""))
         if object_id:
-            revision = store.latest_version(stored, object_id)
+            if stored == "model":
+                revision = row.pop("__version__")
+                row.pop("__obj_id__")
+            else:
+                revision = store.latest_version(stored, object_id)
             row["_storage_revision"] = revision
             # 命题的 version 表示陈述/编码版本；仅证明状态变化也会追加
             # 存储修订，不能让后者冒充新的科学命题版本。

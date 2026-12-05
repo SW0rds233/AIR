@@ -80,6 +80,7 @@ def snapshot_from_store(store: Any, *, project_id: str, problem_id: str, run_id:
         ("gap", snapshot.gaps, _gap_of),
         ("route", snapshot.routes, _route_of),
         ("validation_plan", snapshot.experiment_specs, _validation_plan_of),
+        ("review_issue", snapshot.review_issues, _row_payload),
     )
     skipped: list[dict[str, Any]] = []
     counts: dict[str, int] = {}
@@ -97,7 +98,20 @@ def snapshot_from_store(store: Any, *, project_id: str, problem_id: str, run_id:
     foreign: set[str] = set()
     for kind, _target, _mapper in plan:
         try:
-            if kind == "evidence" and isinstance(store, ResearchStore):
+            if kind == "review_issue":
+                # A reused issue ID may have newer revisions in another run.
+                rows = store.list_latest(kind, run_id=run_id) if run_id and isinstance(store, ResearchStore) else store.list_latest(kind)
+                rows = [row for row in rows or [] if
+                        ((row.get("_scope") or {}).get("run_id") or row.get("run_id") or "") == run_id]
+            elif kind == "model" and isinstance(store, ResearchStore):
+                rows = store.list_latest(kind, strip_meta=False, run_id=run_id)
+                if not rows and run_id:
+                    # Single-problem imports predate run attribution.
+                    rows = [row for row in store.list_latest(kind, strip_meta=False)
+                            if not ((row.get("_scope") or {}).get("run_id") or row.get("run_id"))]
+                for row in rows:
+                    row["version"] = row["__version__"]
+            elif kind == "evidence" and isinstance(store, ResearchStore):
                 rows = store.list_latest(kind, strip_meta=False)
             else:
                 rows = list(store.list_latest(kind) or [])

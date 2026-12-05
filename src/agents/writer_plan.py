@@ -10,6 +10,8 @@ from src.publication.references import research_citation_eligible
 from src.publication.schemas import WritingPacket
 from src.publication.research_coverage import plan_question_coverage
 
+FORMAL_SUPPORT_KINDS = {"symbolic_check", "constraint_solve", "formal_proof", "theorem_application"}
+
 
 def build_paper_outline(packet: WritingPacket) -> list[dict[str, str | int]]:
     """Plan the argument from the registered result state, not a claimed result."""
@@ -18,11 +20,12 @@ def build_paper_outline(packet: WritingPacket) -> list[dict[str, str | int]]:
     finding = ("研究结果与证据链" if settled else
                "候选机制与可检验命题" if packet.claims or packet.models else
                "证据现状与未决问题")
-    formal_kinds = {"symbolic_check", "constraint_solve", "formal_proof", "theorem_application"}
-    if (settled and all(row.get("support_kind") in formal_kinds for row in settled)
-            and any(row.get("claim_type") in {"causal", "scenario", "associational", "predictive", "descriptive"}
-                    and row.get("status") not in {"supported", "refuted"} for row in packet.claims)):
-        finding = "形式推导与待检验命题"
+    formal_only = bool(settled) and all(row.get("support_kind") in FORMAL_SUPPORT_KINDS for row in settled)
+    if formal_only:
+        applied = any(row.get("mechanism_links") or row.get("evidence_requirements") or (
+            row.get("claim_type") in {"causal", "scenario", "associational", "predictive", "descriptive"}
+            and row.get("status") not in {"supported", "refuted"}) for row in packet.claims)
+        finding = "形式推导与待检验命题" if applied else "形式核验结果"
     from src.publication.writing_checks import requests_estimation
     estimation = requests_estimation(packet)
     return plan_question_coverage([
@@ -37,7 +40,8 @@ def build_paper_outline(packet: WritingPacket) -> list[dict[str, str | int]]:
              "按原题给出可代入的条件推算方法：定义结果量、比较基线、计算规则、参数单位、测量与来源。"
              "没有实测参数时保留符号，说明取值变化怎样改变方向或临界条件。" if estimation else "")},
         {"heading": finding, "level": 1, "role": "result",
-         "purpose": ("呈现回答研究问题的已确定结论、条件与证据；恒等式、定义和计数一致性放方法说明，不充作原创贡献。" if settled else
+         "purpose": ("给出实际核验的前提与目标，分清公式的条件性推论、未编码的分支和仍待观测的实际效果。" if formal_only else
+                     "呈现回答研究问题的已确定结论、条件与证据；恒等式、定义和计数一致性放方法说明，不充作原创贡献。" if settled else
                      "提出待核验机制、可证伪含义和现有证据边界，不宣称已测得效应。"
                      if packet.claims or packet.models else
                      "如实汇总已登记证据及当前未决问题；没有模型或命题时不编造机制。")},
@@ -106,6 +110,8 @@ def repeated_display_locations(sections: list[dict]) -> list[list[str]]:
 
 def claim_basis(packet: WritingPacket) -> list[dict[str, Any]]:
     """Pair each current statement with the actual checked expression and open conditions."""
+    from src.research.mechanisms import evidence_targets
+
     basis = []
     for claim in packet.claims[:20]:
         claim_id = claim.get("id")
@@ -137,6 +143,8 @@ def claim_basis(packet: WritingPacket) -> list[dict[str, Any]]:
             checked.append(proof)
         checked.sort(key=lambda proof: proof["scope"] != "target")
         basis.append({"id": claim_id, "version": version, "status": claim.get("status", "proposed"),
+                      "support_kind": claim.get("support_kind"), "evidence_grade": claim.get("evidence_grade"),
+                      "empirical_targets": evidence_targets(claim) if claim.get("mechanism_links") or claim.get("evidence_requirements") else {},
                       "statement": claim.get("statement"), "checked": checked[:4],
                       "open_conditions": [o.get("statement") for o in packet.obligations
                                           if current(o) and o.get("status", "open") in {"open", "blocked"}

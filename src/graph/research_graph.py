@@ -1212,7 +1212,7 @@ class TeamRun:
             return (self.projection.rows(kind) if hasattr(self.projection, "rows")
                     else object_rows(self.projection.store, kind,
                                      limit=None if kind == "review_issue" else 40, run_id=self.run_id))
-        def source_rows(kind):
+        def source_rows(kind, task=None):
             rows = projected(kind)
             from src.agents.review_state import latest_review_issues
             limit = 40
@@ -1230,7 +1230,16 @@ class TeamRun:
                          if ref_kind == "source"}
                 # A missing citation is, by definition, not in the cited set.
                 # Preserve sources named by the current review before trimming.
-                cited.update(ref.get('id') for issue in latest_review_issues(projected('review_issue'))
+                issues = latest_review_issues(projected('review_issue'))
+                if issues and manuscripts and task is not None and task.agent == "review":
+                    from src.publication.manuscript_state import manuscript_identity
+                    identity = manuscript_identity(manuscripts[-1])
+                    # A page's new findings must not reorder its own input sources on restart.
+                    # Findings predating that page still guide source selection.
+                    issues = [(issue.get("history_before_partial") or {})
+                              if issue.get("review_scope") == "partial" and issue.get("_task_id") == task.task_id
+                              and issue.get("reviewed_manuscript") == identity else issue for issue in issues]
+                cited.update(ref.get('id') for issue in issues
                              for ref in issue.get('affected_refs') or [] if isinstance(ref,dict))
                 cited.update(gap.get('source_id') for manuscript in manuscripts[-1:]
                              for gap in manuscript.get('gaps') or [] if gap.get('kind')=='ineligible_reference')
@@ -1246,6 +1255,7 @@ class TeamRun:
         self._cached_default_builder = make_context_builder(
             brief_getter=lambda: self.outcome.brief,
             object_source=source_rows,
+            evidence_source=lambda task: source_rows("evidence", task),
             source_sets=source_sets,
             request=self.request,
             attachments=self.attachments,
@@ -1525,8 +1535,12 @@ class TeamRun:
         previous = (row.get("hints") or {}).get("checkpoint_resume") or {}
         attempts = int(previous.get("attempts", 0)) + 1
         high = int(previous.get("high_water", previous.get("completed", 0)))
-        advanced = completed > high if task.agent == "review" else (
-            previous.get("signature") != signature or completed > int(previous.get("completed", -1)))
+        verified_hashes = set(previous.get("verified_page_hashes") or [])
+        fresh_hashes = set((result.payload.get("review_coverage") or {}).get("newly_verified_page_hashes") or [])
+        if task.agent == "review":
+            advanced = completed > high or bool(fresh_hashes - verified_hashes)
+        else:
+            advanced = previous.get("signature") != signature or completed > int(previous.get("completed", -1))
         stalled = 0 if advanced else int(previous.get("stalled", 0)) + 1
         if attempts > total + 2 or stalled >= 2:
             result.payload["checkpoint_resume_stalled"] = True
@@ -1537,7 +1551,8 @@ class TeamRun:
             return False
         row["hints"] = {**(row.get("hints") or {}), "checkpoint_resume": {
             "signature": signature, "completed": completed, "high_water": max(high, completed),
-            "attempts": attempts, "stalled": stalled}}
+            "attempts": attempts, "stalled": stalled,
+            **({"verified_page_hashes": sorted(verified_hashes | fresh_hashes)} if task.agent == "review" else {})}}
         row["attempt"] = int(row.get("attempt", 1)) + 1
         state.pending_retries.add(assignment_key(state.brief, task.agent, task.objective))
         self.save_state()
@@ -1794,6 +1809,7 @@ def saved_run_resumable(payload: dict, loop: TeamLoopState | None = None) -> boo
 
 def make_context_builder(*, brief_getter: Callable[[], ResearchBrief | None],
                          object_source: Callable[[str], list[dict[str, Any]]],
+                         evidence_source: Callable[[AgentTask], list[dict[str, Any]]] | None = None,
                          source_sets: list[dict[str, Any]] | None = None,
                          gaps: list[dict[str, Any]] | None = None,
                          attachments: list[dict[str, Any]] | None = None,
@@ -1814,7 +1830,7 @@ def make_context_builder(*, brief_getter: Callable[[], ResearchBrief | None],
         for kind in ("claim", "obligation", "model", "evidence", "verification",
                      "validation_plan", "manuscript", "figure", "gap", "dataset",
                      "case", "revision_task", "review_issue"):
-            rows = object_source(kind)
+            rows = evidence_source(task) if kind == "evidence" and evidence_source else object_source(kind)
             if rows:
                 pack.objects[kind] = rows
         if brief is not None:

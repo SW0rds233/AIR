@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """ValidationPlanningAgent 验证方案。"""
 
+import json
 from typing import Any
 
 from src.agents.base import (
@@ -70,14 +71,15 @@ class ValidationPlanningAgent(AgentBase):
         # 先把内核生成的规格 (若有) 作为草稿交给模型/规则细化。
         # 规格构造与拒绝判据由 reasoning_kernel.validation_plan_for 负责。
         kernel_outcome = self.plan_via_kernel(task, context)
+        candidates = []
         if kernel_outcome is not None and not kernel_outcome.ok \
                 and kernel_outcome.payload.get("refused"):
-            # 内核明确拒绝: 不得用规则模板顶上, 否则就是"套模板充数"
-            return self.partial(task, kernel_outcome.summary,
-                                unresolved=[kernel_outcome.summary], usage=usage,
-                                payload={"schema": "ValidationPlan/v1",
-                                         "refused": True,
-                                         "reason": kernel_outcome.payload.get("reason", "")})
+            candidates = _comparison_candidates(task, context)
+            if len(candidates) < 2:
+                return self.partial(task, kernel_outcome.summary,
+                                    unresolved=[kernel_outcome.summary], usage=usage,
+                                    payload={"schema": "ValidationPlan/v1", "refused": True,
+                                             "reason": kernel_outcome.payload.get("reason", "")})
         if kernel_outcome is not None and kernel_outcome.ok:
             # 内核已经给出规格: 它是 `ExperimentSpec` 的结构, 不能当自由文本方案再走
             # `validate_plan_payload` (那套字段是"自然语言方案"的契约, 会误判为缺判据)。
@@ -95,13 +97,25 @@ class ValidationPlanningAgent(AgentBase):
                          "spec": kernel_outcome.payload["spec"],
                          "executed": False})
 
-        if runtime.llm_available() and not task.budget.exceeded_by(usage):
+        if runtime.llm_available("validation") and not task.budget.exceeded_by(usage):
             from langchain_core.messages import HumanMessage, SystemMessage
 
+            if candidates:
+                material = json.dumps([{k: row.get(k) for k in (
+                    "id", "version", "question_ids", "name", "mechanism", "variables", "formal_encoding",
+                    "distinguishing", "open_conditions", "source_refs")}
+                    for row in candidates], ensure_ascii=False)
+                instructions = ("从下列登记候选中选至少两个进行同一观测下的比较。competing 填模型 id；"
+                    "每个 metrics 项写出可测的 name、判别规则 criterion 和 predictions 对象，"
+                    "将模型 id 映射为其对这个指标的具体预测。design 给出处理、观测和分析单位，"
+                    "budget.data 说明需从何处取得或怎样采集测量数据。若无法形成可区分设计，如实说明。\n")
+                context_text = instructions + material
+            else:
+                context_text = context_summary(context)
             prompt = (
                 f"# 验证需求\n{task_intent(task)}\n"
                 f"# 预期收益\n{task.expected_gain or '(未声明)'}\n"
-                f"# 上下文\n{context_summary(context)}"
+                f"# 上下文\n{context_text}"
             )
             llm = runtime.llm(task, usage, stage="validation")
             try:
@@ -113,13 +127,17 @@ class ValidationPlanningAgent(AgentBase):
             if isinstance(payload, dict):
                 plan = payload
 
-        if not plan:
+        if not plan and not candidates:
             plan = self.fallback_plan(task, context)
             if parse_note:
                 plan.setdefault("limitations", []).append(
                     f"模型输出不可用 ({parse_note}), 本方案由规则模板生成")
 
         problems = validate_plan_payload(plan)
+        if candidates:
+            problems.extend(_check_model_comparison(plan, candidates))
+            if parse_note:
+                problems.append(parse_note)
         if problems:
             return self.blocked(
                 task, "验证方案缺少可执行内容: " + "; ".join(problems[:3]),
@@ -132,12 +150,16 @@ class ValidationPlanningAgent(AgentBase):
                 usage=usage, payload={"schema": "ValidationPlan/v1", "plan": plan})
 
         plan["executed"] = False          # 明确标注: 建议, 未执行
+        model_versions = {row["id"]: row["version"] for row in candidates if row["id"] in plan["competing"]}
+        if model_versions:
+            plan["execution_status"] = "proposed"
+            plan["model_refs"] = [{"id": key, "version": version} for key, version in model_versions.items()]
         plan["validation_problems"] = problems
         change = build_proposal(
             "validation_plan",
             payload={**plan, "subquestion": task.subquestion, "executed": False},
             rationale="按竞争解释与可用数据给出验证实施建议 (未执行)",
-            input_versions={},
+            input_versions=model_versions,
         )
         summary = ("给出验证方案 (未执行): "
                    f"{len(plan.get('competing') or [])} 个竞争解释, "
@@ -273,7 +295,7 @@ def validate_plan_payload(plan: dict[str, Any]) -> list[str]:
     if not isinstance(competing, list) or len(competing) < 2:
         problems.append("验证方案没有列出至少两个竞争解释 (无法区分则不需要该验证)")
     metrics = plan.get("metrics") or []
-    if not metrics:
+    if not isinstance(metrics, list) or not metrics:
         problems.append("验证方案没有给出判据指标")
     else:
         for index, metric in enumerate(metrics, 1):
@@ -285,7 +307,11 @@ def validate_plan_payload(plan: dict[str, Any]) -> list[str]:
                 problems.append(f"第 {index} 个判据没有给出判据内容")
             elif "未指定阈值" in criterion or "未给出" in criterion:
                 problems.append(f"第 {index} 个判据缺少可执行的阈值")
-    for index, parameter in enumerate(plan.get("parameters") or [], 1):
+    parameters = plan.get("parameters", [])
+    if not isinstance(parameters, list):
+        problems.append("参数必须按项列出")
+        parameters = []
+    for index, parameter in enumerate(parameters, 1):
         if not isinstance(parameter, dict):
             problems.append(f"第 {index} 个参数不是对象")
             continue
@@ -297,6 +323,71 @@ def validate_plan_payload(plan: dict[str, Any]) -> list[str]:
     if plan.get("executed") is True:
         problems.append("本轮范围内验证方案不得标记为已执行")
     return problems
+
+
+def _comparison_candidates(task: AgentTask, context: ContextPack) -> list[dict]:
+    """A failed claim-specific task must never substitute a different model comparison."""
+    claim_ids = {row.get("id") for row in _rows(context, "claim")}
+    if (task.hints.get("claim_id") or task.hints.get("claim_version") is not None
+            or any(ref.id.startswith("clm-") or ref.id in claim_ids for ref in task.input_refs)):
+        return []
+    models = _rows(context, "model")
+    model_ids = {row.get("id") for row in models}
+    versions = {ref.id: ref.version for ref in task.input_refs
+                if ref.id in model_ids or ref.id.startswith(("mdl-", "modobj-"))}
+    if versions:
+        models = [row for row in models if row.get("id") in versions and versions[row["id"]] == row.get("version")]
+        if {row["id"] for row in models} != set(versions):
+            return []
+    else:
+        brief = next(iter(_rows(context, "brief")), {})
+        question = next((row for row in brief.get("subquestions") or []
+                         if row.get("subquestion_id") == task.subquestion and row.get("kind") == "validation_plan"), None)
+        if not question:
+            return []
+        related = {task.subquestion, *(question.get("depends_on") or [])}
+        models = [row for row in models if related.intersection(row.get("question_ids") or [])
+                  or row.get("_task_id") in task.depends_on]
+    return [row for row in models if row.get("id") and isinstance(row.get("version"), int) and row["version"] > 0
+            and (row.get("mechanism") or row.get("formal_encoding") or row.get("distinguishing"))]
+
+
+def _check_model_comparison(plan: dict, candidates: list[dict]) -> list[str]:
+    problems = []
+    ids = {row["id"] for row in candidates}
+    competing = plan.get("competing")
+    if not isinstance(competing, list) or not all(isinstance(key, str) and key in ids for key in competing):
+        return ["competing 应仅列出本次比较的已登记模型 id"]
+    compared = set(competing)
+    if len(compared) < 2:
+        return ["方案至少须比较两个不同的已登记候选模型"]
+    design, budget = plan.get("design"), plan.get("budget")
+    if not isinstance(design, dict) or not all(_specified(design.get(k)) for k in ("treatment", "outcome", "units")):
+        problems.append("请给出处理或分组、可测结果与观测单位")
+    if not isinstance(budget, dict) or not _specified(budget.get("data")):
+        problems.append("请说明测量数据来源或采集方法")
+    covered = set()
+    metrics = plan.get("metrics")
+    for metric in metrics if isinstance(metrics, list) else []:
+        if not isinstance(metric, dict):
+            continue
+        predictions = metric.get("predictions")
+        if (not _specified(metric.get("name")) or not _specified(metric.get("criterion"))
+                or not isinstance(predictions, dict) or not predictions.keys() <= compared
+                or not all(_specified(value) for value in predictions.values())
+                or len({"".join(value.split()).casefold() for value in predictions.values()}) < 2):
+            problems.append("每个判据须写明测量指标及至少两个已登记模型针对此指标的不同预测")
+        else:
+            covered.update(predictions)
+    if compared - covered:
+        problems.append("有候选模型缺少可区分的观测预测")
+    return problems
+
+
+def _specified(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() not in {
+        "", "tbd", "n/a", "unknown", "待定", "待补", "未知", "见资料范围",
+    }
 
 
 def _rows(context: ContextPack, kind: str) -> list[dict[str, Any]]:

@@ -78,7 +78,7 @@ def test_unbound_sources_do_not_create_cartesian_claim_links_or_fallback_claims(
 
 def test_lexical_candidate_cannot_pass_evidence_obligation():
     from src.research.evidence import grade_evidence
-    from src.research.schemas import SourceEvidence, ProofObligation
+    from src.research.schemas import SourceEvidence, ProofObligation, SupportKindOfEvidence
     from src.research.verification_service import _rule_verdict
     claim = Claim(id="claim", statement="information reduces search time")
     source = SourceEvidence(title="Observed vessel study", claim_id="claim", source_id="doc",
@@ -88,6 +88,9 @@ def test_lexical_candidate_cannot_pass_evidence_obligation():
     assert not source.content_supports
     assert not _rule_verdict(claim, duty, [source])[0]
     source.reviewer, source.support_evidence = "human", QUOTE
+    assert not source.content_supports
+    assert not _rule_verdict(claim, duty, [source])[0]
+    source.support = SupportKindOfEvidence.supports
     assert source.content_supports
     assert _rule_verdict(claim, duty, [source])[0]
 

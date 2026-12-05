@@ -45,10 +45,12 @@ def apply_review_gate(delivery: dict[str, Any], review: dict[str, Any]) -> dict[
         # A new partial review can have different evidence for the same draft.
         review.update(latest, decision="unreviewed", semantic_reviewed=False)
     review["state"] = review_state(review)
+    coverage = review.get("review_coverage") or {}
+    partial_review = coverage.get("status") == "incomplete" and bool(coverage.get("completed"))
     if review.get("semantic_reviewed") is False or review.get("decision") == "unreviewed":
         review.update(score=None, accepted=False, current=False)
         if result.get('level') in {'研究备忘录','条件性研究报告','论文草稿'}:
-            result['level'] += '（未审阅）'
+            result['level'] += '（审阅未完成）' if partial_review else '（未审阅）'
     result["review"] = dict(review)
     accepted = review.get("accepted", review.get("decision") == "accepted")
     if not accepted or not review.get("current"):
@@ -57,6 +59,8 @@ def apply_review_gate(delivery: dict[str, Any], review: dict[str, Any]) -> dict[
             result['level'] = '完整论文（待复审）' if not review.get('current') else '论文草稿（待修订）'
         reason = ("最后一版未审阅：独立语义审阅未完成或审阅早于最新稿件"
                   if not review.get("current") else "独立审阅尚未达到通过门槛")
+        if partial_review:
+            reason = f"独立审阅完成 {coverage['completed']}/{coverage.get('total', '?')} 批，全文结论待定"
         result["blocking"] = list(result.get("blocking") or [])
         if reason not in result["blocking"]:
             result["blocking"].append(reason)
@@ -206,6 +210,16 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
             "evidence": len(snapshot.evidence),
             "manuscript_chars": len(manuscript_md or ""),
         })
+    # A verified conditional identity does not resolve the separately registered
+    # empirical premises needed for its real-world application.
+    from src.research.acceptance import evidence_support_gap
+    from src.research.classification import is_theoretical_claim
+    for claim in snapshot.claims:
+        if (claim.status.value == "supported" and claim.mechanism_links and claim.evidence_requirements
+                and is_theoretical_claim(claim)):
+            gap = evidence_support_gap(claim, snapshot.evidence, label="条件命题的现实应用")
+            if gap:
+                assessment.unresolved.append(gap + "形式核验仅适用于所列前提。")
     if not has_text:
         assessment.notes.append("没有正文: 只能作为研究备忘录导出")
     if assessment.unresolved:

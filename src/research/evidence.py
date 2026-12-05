@@ -232,7 +232,7 @@ def independent_supporters(evidence: list[SourceEvidence]) -> list[SourceEvidenc
     seen: set[str] = set()
     out: list[SourceEvidence] = []
     for item in evidence:
-        if not judged_support(item) or item.support_scope != "claim":
+        if not item.content_supports:
             continue
         key = item.independence_key
         if not key or key in seen:

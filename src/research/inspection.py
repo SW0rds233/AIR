@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
+from src.research.store import model_version_index
 
 from src.research.schemas import (
     Assumption,
@@ -39,10 +40,14 @@ class RunInspectionStore:
                 for row in self._records(kind)]
 
     def version_index(self, kind):
+        if kind == "model":
+            return model_version_index((row["__obj_id__"], row["__version__"], row.get("id"))
+                                       for row in self._records(kind))
         return {row["__obj_id__"]: row["__version__"] for row in self._records(kind)}
 
     def get(self, kind, obj_id):
-        return next((row for row in self._records(kind) if row["__obj_id__"] == obj_id), None)
+        return next((row for row in self._records(kind)
+                     if row["__obj_id__"] == obj_id or (kind == "model" and row.get("id") == obj_id)), None)
 
     def _belongs(self, row):
         return (row.get("run_id") or (row.get("_scope") or {}).get("run_id")) == self.run_id

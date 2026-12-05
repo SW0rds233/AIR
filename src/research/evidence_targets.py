@@ -72,6 +72,6 @@ def evidence_link(claim_id: str, claim_version: int, row: dict, *, reviewer: str
         scope_conditions=conditions, source_material_fingerprint=fingerprint,
         excerpt=str(row.get("support_evidence") or row.get("excerpt") or "")[:300],
         locator=str(row.get("locator") or row.get("location") or ""),
-        condition_match=scope == "claim" and relation in {"supports", "partially_supports"},
+        condition_match=scope == "claim" and relation == "supports",
         condition_notes=str(row.get("support_reason") or row.get("note") or ""),
         review_status="unchecked" if relation == "insufficient" else "verified", reviewer=reviewer)
