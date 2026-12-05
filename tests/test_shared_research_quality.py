@@ -239,7 +239,7 @@ def test_task_progress_is_saved_before_final_package(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
 
     class EmptyStore:
-        def list_latest(self, kind):
+        def list_latest(self, kind, **_kwargs):
             return []
 
     task = AgentTask(agent="evidence", objective="查文献", project_id="proj", problem_id="prob")
