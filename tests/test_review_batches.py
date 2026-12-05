@@ -23,6 +23,8 @@ def test_batch_windows_cover_oversized_block_without_truncation():
 
 
 def test_failed_batch_resumes_and_new_manuscript_cannot_reuse_checkpoints(tmp_path, monkeypatch):
+    # This scenario interrupts the second request before the third has started.
+    monkeypatch.setattr("src.config.REVIEW_PARALLELISM", 1)
     ctx = context(["甲" * 4000, "乙" * 4000, "丙" * 4000])
     store = ResearchStore("test", str(tmp_path / "review.db"))
     runtime = SimpleNamespace(llm_available=lambda *_: True, emit=lambda *_: None,

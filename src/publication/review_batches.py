@@ -124,6 +124,18 @@ def passage_anchors(text: str) -> list[str]:
             for start in range(0, len(part.strip()), 160)]
 
 
+def literal_review_quote(quote, text):
+    """Restore typographic double quotes only when one exact original span matches."""
+    if not isinstance(quote, str) or not quote or quote in text:
+        return quote
+    marks = str.maketrans({'“': '"', '”': '"'})
+    original, requested = text.translate(marks), quote.translate(marks)
+    offset = original.find(requested)
+    if offset >= 0 and original.find(requested, offset + 1) < 0:
+        return text[offset:offset + len(quote)]
+    return quote
+
+
 def normalize_batch_digests(batch: ReviewBatch, payload: dict) -> dict:
     """Resolve the reviewer's selected window and passage against the exact input."""
     rows = payload.get("consistency_digest")
@@ -146,6 +158,8 @@ def normalize_batch_digests(batch: ReviewBatch, payload: dict) -> dict:
             segment = by_segment.get(row["segment_id"])
             if segment:
                 row = {**row, "heading": segment.get("heading", "")}
+                if row.get("block_id") == segment["block_id"] and "quoted_text" in row:
+                    row["quoted_text"] = literal_review_quote(row["quoted_text"], segment["text"])
         normalized.append(row)
     return {**payload, "consistency_digest": normalized}
 
@@ -250,14 +264,20 @@ class ReviewCheckpointService:
         if self.store is None:
             return {}
         row = self.store.get("review_page_failure", self._id(signature, batch)) or {}
-        return row if row.get("epoch") == epoch else {}
+        # Older failure counts compared only the diagnostic text. They must not
+        # prevent the field-aware repair from examining an existing paid draft.
+        return row if row.get("epoch") == epoch and isinstance(row.get("remaining"), list) else {}
 
     def record_failure(self, signature, batch, epoch, reasons, blockers):
         previous = self.failure(signature, batch, epoch)
         fingerprint = _hash([sorted(set(reasons)), sorted(set(blockers))])
-        count = 1 + (previous.get("count", 0) if previous.get("fingerprint") == fingerprint else 0)
+        remaining = sorted(set(blockers))
+        # Wording changes, or a different accusation on the same page, do not
+        # establish progress. Only a strict reduction of the pending fields does.
+        advanced = "remaining" in previous and set(remaining) < set(previous["remaining"])
+        count = 1 if advanced else previous.get("count", 0) + 1
         row = {"run_id": self.run_id, "problem_id": self.problem_id, "batch_id": batch.key,
-               "epoch": epoch, "fingerprint": fingerprint, "count": count, "reasons": reasons}
+               "epoch": epoch, "fingerprint": fingerprint, "count": count, "reasons": reasons, "remaining": remaining}
         if self.store is not None:
             self.store.put("review_page_failure", self._id(signature, batch), row)
         return row

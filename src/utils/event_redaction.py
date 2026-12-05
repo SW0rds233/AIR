@@ -29,6 +29,16 @@ def _redact_text(value: str) -> str:
     return _API_TOKEN.sub(_HIDDEN, value)
 
 
+def redact_event_payload(kind: str, payload: dict) -> dict:
+    """Keep the bounded review coverage readable in the live and archived delivery receipt."""
+    result = redact_event_value(payload)
+    if kind == "delivery_assessed" and isinstance(payload.get("review"), dict):
+        coverage = payload["review"].get("review_coverage")
+        if isinstance(coverage, dict):
+            result.setdefault("review", {})["review_coverage"] = redact_event_value(coverage)
+    return result
+
+
 def redact_event_value(value: Any, *, max_chars: int = 2000,
                        max_items: int = 30, max_depth: int = 3,
                        _depth: int = 0) -> Any:

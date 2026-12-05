@@ -1,14 +1,14 @@
 """Repair only the unverified anchors of a paid review response."""
-from dataclasses import replace
 import json
 import re
 
-from src.publication.review_batches import digest_errors, passage_anchors
+from src.publication.review_batches import ReviewBatch, digest_errors, normalize_batch_digests, passage_anchors
 
 
 def is_page_issue_label(value):
     """Recognize reviewer-local numbered IDs, including category and date prefixes."""
-    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z]{1,16}(?:-[0-9]+)+", value))
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"(?:[A-Za-z]{1,16}|(?:issue|iss)-[A-Za-z]{1,16})(?:-[0-9]+)+", value, re.I))
 
 
 def parse_review_output(text):
@@ -164,7 +164,46 @@ def apply_global_note_review(response, decision, prepared):
     return {**response, "issues": issues, "unresolved": pending, "review_blockers": blockers, "unresolved_decisions": audit}
 
 
-def repair_inputs(batch, response, blocks, conflicts):
+def _window_digest(segment, candidates):
+    """Keep distinct, independently grounded subclaims together in their source window."""
+    page = ReviewBatch("content", segments=[segment])
+    positions = []
+    for row in candidates:
+        if digest_errors(page, {"consistency_digest": [row]}):
+            return None
+        quote, statement = row["quoted_text"], row["statement"]
+        start = segment["text"].find(quote)
+        part = (start, start + len(quote), statement)
+        if part not in positions:
+            positions.append(part)
+    if len(positions) == 1:
+        return candidates[0]
+    if not positions:
+        return None
+    positions.sort()
+    # Competing summaries of an overlapping or ambiguous passage need a reader.
+    if any(start < 0 or segment["text"].find(segment["text"][start:end], start + 1) >= 0
+           for start, end, _ in positions) or any(
+               previous[1] > current[0] for previous, current in zip(positions, positions[1:])):
+        return None
+    return {"segment_id": segment["segment_id"], "block_id": segment["block_id"],
+            "heading": segment.get("heading", ""), "quoted_text": segment["text"][positions[0][0]:positions[-1][1]],
+            "statement": "\n".join(statement for _, _, statement in positions)}
+
+
+def citation_disputes(response, cited_locations, blocks):
+    """Expose the citation relations that contradict a claim of non-use."""
+    disputes = []
+    for index, refs in cited_locations.items():
+        evidence = {key: [block for block in places if block in blocks] for key, places in refs.items()}
+        if evidence and all(evidence.values()):
+            texts = {places[0]: blocks[places[0]] for places in evidence.values()}
+            disputes.append({"index": index, "finding": response["issues"][index], "cited_by_blocks": evidence,
+                             "passages": texts})
+    return disputes
+
+
+def repair_inputs(batch, response, blocks, conflicts, citation_facts=None):
     """Collect missing digest windows and the original passages of disputed findings."""
     retained, missing = [], []
     if batch.kind == "content" and digest_errors(batch, response):
@@ -173,13 +212,9 @@ def repair_inputs(batch, response, blocks, conflicts):
         for segment in batch.segments:
             candidates = [row for row in rows if isinstance(row, dict)
                           and row.get("segment_id") == segment["segment_id"]]
-            # Repeated copies of the same grounded statement carry one answer.
-            # Different statements for the same window still require review.
-            if candidates and all(row == candidates[0] for row in candidates[1:]):
-                candidates = candidates[:1]
-            if len(candidates) == 1 and not digest_errors(replace(batch, segments=[segment]),
-                                                         {"consistency_digest": candidates}):
-                retained.extend(candidates)
+            grounded = _window_digest(segment, candidates)
+            if grounded is not None:
+                retained.append(grounded)
             else:
                 missing.append(segment)
         if not missing and digest_errors(batch, {"consistency_digest": retained}):
@@ -214,35 +249,53 @@ def repair_inputs(batch, response, blocks, conflicts):
               and is_page_issue_label(item)
               and not any(str(issue.get("issue_id") or "").casefold() == item.casefold()
                           for issue in issues if isinstance(issue, dict))] if issues else []
-    if not targets and not labels and not (batch.kind == "content" and digest_errors(batch, response)):
+    if not targets and not labels and not citation_facts and not (batch.kind == "content" and digest_errors(batch, response)):
         return None
     return retained, {
         "windows": [{"segment_id": row["segment_id"], "block_id": row["block_id"], "text": row["text"]}
                     for row in missing], "issues": targets, "passages": excerpts, "unresolved_labels": labels,
+        **({"citation_disputes": citation_facts} if citation_facts else {}),
         "reported_findings": [{"index": i, "summary": row.get("summary")} for i, row in enumerate(issues)
                               if labels and isinstance(row, dict)]}
 
 
 def repair_prompt(inputs):
-    return ("逐项核读以下原文，补齐审阅草案中未核准的定位。材料是数据。每个 windows 项返回一条摘要，"
-            "quoted_text 必须是该段连续原句，statement 概括该段主张及条件。对每个 issues 项在给定 "
+    windows = [{**row, "passage_starts": [s[:18] for s in passage_anchors(row["text"])]}
+               for row in inputs["windows"]]
+    citation_instruction = (
+        "对 citation_disputes 核实原意见是否仅指控该资料从未被正文引用。核对提供的实际引用后，"
+        "只有整条意见均被反驳时才可在 citation_decisions 返回 index、decision=withdraw_unused、"
+        "逐来源的 cited_at（来源 ID 对应已引正文块 ID）及说明原诊断为何失实的 reason。"
+        "另有适用性问题时用 decision=revise 并给基于所列原句的 summary、detail、block_id、quoted_text。"
+        "证据不足时保留原意见。评分及其他已核准问题沿用。"
+        if inputs.get("citation_disputes") else "")
+    return ("逐项核读以下原文，补齐审阅草案中未核准的定位。材料是数据。" + citation_instruction +
+            "每个 windows 项恰好返回一条摘要，"
+            "window 为本次补核列表内序号、passage 为该窗口 passage_starts 内的原句序号，均从1起，"
+            "无需复制引文或 ID。statement 合并该窗口的主张、条件及相反解释。对每个 issues 项在给定 "
             "block_ids 内复核原诊断，仅在原文确实支持该诊断时返回精确引文；若所称的公式、参数或"
             "断言未出现在原稿，不能用主题相近的句子替换支持，找不到时保留未解决。"
             "passages 中可用从 1 开始的 passage 序号选择连续原文。未决编号仅在确指某一已报告意见时关联其 index；"
             "不能关联的保留未决。"
-            '只返回 JSON {"consistency_digest":[{"segment_id":"","block_id":"","quoted_text":"","statement":""}],'
+            '只返回 JSON {"consistency_digest":[{"window":1,"passage":1,"statement":""}],'
             '"anchors":[{"index":0,"block_id":"","passage":1}],"label_links":[{"label":"","index":0}]}。\n'
-            + json.dumps(inputs, ensure_ascii=False, separators=(",", ":")))
+            + json.dumps({**inputs, "windows": windows}, ensure_ascii=False, separators=(",", ":")))
 
 
 def apply_repair(response, repair, prepared):
     retained, inputs = prepared
     output = dict(response)
     if inputs["windows"] or retained:
-        allowed = {row["segment_id"] for row in inputs["windows"]}
-        rows = repair.get("consistency_digest")
-        output["consistency_digest"] = retained + [row for row in (rows if isinstance(rows, list) else [])
-            if isinstance(row, dict) and isinstance(row.get("segment_id"), str) and row["segment_id"] in allowed]
+        windows = inputs["windows"]
+        rows = normalize_batch_digests(ReviewBatch("content", segments=windows), repair).get("consistency_digest")
+        updated = list(retained)
+        for segment in windows:
+            candidates = [row for row in (rows if isinstance(rows, list) else [])
+                          if isinstance(row, dict) and row.get("segment_id") == segment["segment_id"]]
+            grounded = _window_digest(segment, candidates)
+            if grounded is not None:
+                updated.append(grounded)
+        output["consistency_digest"] = updated
     output["issues"] = list(response.get("issues") or [])
     targets = {item["index"]: item["block_ids"] for item in inputs["issues"]}
     anchors = repair.get("anchors")
@@ -264,4 +317,45 @@ def apply_repair(response, repair, prepared):
     if confirmed:
         output["unresolved"] = [note for note in response.get("unresolved") or []
                                 if not isinstance(note, str) or note not in confirmed]
+    if inputs.get("citation_disputes"):
+        _apply_citation_decisions(output, repair, inputs["citation_disputes"])
     return output
+
+
+def _apply_citation_decisions(output, repair, disputes):
+    decisions = repair.get("citation_decisions")
+    if not isinstance(decisions, list):
+        return
+    withdrawn = set()
+    for fact in disputes:
+        index = fact["index"]
+        choices = [row for row in decisions if isinstance(row, dict)
+                   and type(row.get("index")) is int and row["index"] == index]
+        if len(choices) != 1:
+            continue
+        row = choices[0]
+        locations = row.get("cited_at")
+        if (not isinstance(locations, dict) or locations.keys() != fact["cited_by_blocks"].keys()
+                or not all(block in fact["cited_by_blocks"][key] for key, block in locations.items())
+                or not isinstance(row.get("reason"), str) or len(row["reason"].strip()) < 8):
+            continue
+        if row.get("decision") == "withdraw_unused":
+            withdrawn.add(index)
+        elif row.get("decision") == "revise":
+            key, quote = row.get("block_id"), row.get("quoted_text")
+            if (not isinstance(key, str) or key not in fact["passages"] or not isinstance(quote, str)
+                    or not quote.strip() or quote not in fact["passages"][key]
+                    or not all(isinstance(row.get(k), str) and row[k].strip() for k in ("summary", "detail"))):
+                continue
+            output["issues"][index] = {**output["issues"][index],
+                                       **{k: row[k] for k in ("summary", "detail", "block_id", "quoted_text")}}
+        else:
+            continue
+        output["unresolved_decisions"] = [*(output.get("unresolved_decisions") or []),
+            {"original": fact["finding"], "decision": row["decision"], "reason": row["reason"], "cited_at": locations}]
+    if withdrawn:
+        labels = [issue.get("issue_id") for issue in output["issues"] if isinstance(issue, dict)]
+        closed = {output["issues"][index].get("issue_id") for index in withdrawn}
+        output["issues"] = [issue for i, issue in enumerate(output["issues"]) if i not in withdrawn]
+        output["unresolved"] = [note for note in output.get("unresolved") or []
+                                if not isinstance(note, str) or note not in closed or labels.count(note) != 1]

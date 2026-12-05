@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from queue import Empty, Queue
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Lock, Thread
 import sys
 import time
 from typing import Callable, Any
@@ -76,6 +76,7 @@ class NetworkState:
     unavailable_until: float = 0
     workers: BoundedSemaphore = field(default_factory=lambda: BoundedSemaphore(3))
     evidence_model_attempts: int = 0
+    lock: Lock = field(default_factory=Lock, repr=False)
 
 
 @dataclass
@@ -141,6 +142,47 @@ _in_call: ContextVar[bool] = ContextVar("inside_remote_read", default=False)
 _in_model_call: ContextVar[bool] = ContextVar("inside_model_call", default=False)
 
 
+@dataclass
+class PageModelMeter:
+    page_id: str
+    attempts: int = 0
+    attempt_limit: int = 0
+
+    def check_slot(self):
+        if self.attempt_limit and self.attempts >= self.attempt_limit:
+            raise ModelBudgetExceeded("本页预留的审阅模型调用额度已用完，保留当前进度")
+
+
+_page_meter: ContextVar[PageModelMeter | None] = ContextVar("review_page_meter", default=None)
+
+
+@contextmanager
+def page_model_meter(page_id, *, attempt_limit=0):
+    meter = PageModelMeter(page_id, attempt_limit=attempt_limit)
+    token = _page_meter.set(meter)
+    try:
+        yield meter
+    finally:
+        _page_meter.reset(token)
+
+
+def current_review_page():
+    meter = _page_meter.get()
+    return meter.page_id if meter else ""
+
+
+def check_review_model_slot():
+    meter = _page_meter.get()
+    if meter:
+        meter.check_slot()
+    return meter
+
+
+def review_call_fits(budget, timeout):
+    """Allow short configured tasks to start, but yield the tail before a new read."""
+    return budget is None or budget.remaining() >= min(timeout, budget.seconds * 0.25)
+
+
 def current_budget() -> NetworkBudget | None:
     return _current.get()
 
@@ -178,6 +220,7 @@ def model_call(fn: Callable[[], Any], *, timeout: float, phase: str) -> Any:
     token = _in_model_call.set(True)
     try:
         budget.check()
+        meter = check_review_model_slot()
         if budget.role == "evidence":
             limit = evidence_model_limit()
             if budget.state.evidence_model_attempts >= limit:
@@ -188,12 +231,18 @@ def model_call(fn: Callable[[], Any], *, timeout: float, phase: str) -> Any:
                 raise ModelBudgetExceeded(budget.stop_reason)
             if budget.evidence_task_allowance and budget.logical_model_calls >= budget.evidence_task_allowance:
                 raise ModelBudgetExceeded("本次证据任务的模型额度已用完；保留原文与未决项")
-        budget.logical_model_calls += 1
+        with budget.state.lock:
+            budget.logical_model_calls += 1
         if budget.role == "evidence":
             budget.state.evidence_model_attempts += 1
         for attempt in range(3):
             budget.check()
-            budget.model_attempts += 1
+            if meter:
+                meter.check_slot()
+            with budget.state.lock:
+                budget.model_attempts += 1
+            if meter:
+                meter.attempts += 1
             try:
                 return network_call(fn, timeout=timeout, phase=phase)
             except Exception as error:
@@ -204,6 +253,8 @@ def model_call(fn: Callable[[], Any], *, timeout: float, phase: str) -> Any:
                     budget.deferred_reason = '模型连接失败，保留当前任务待恢复'
                     budget.defer(phase, cooldown=True)
                     raise
+                if meter:
+                    meter.check_slot()
                 retry_wait((.8,2.)[attempt])
     finally:
         _in_model_call.reset(token)
@@ -239,7 +290,15 @@ def network_call(fn: Callable[[], Any], *, timeout: float = 120, phase: str = "n
     if budget is None or _in_call.get():
         return fn()
     budget.check()
-    if not budget.state.workers.acquire(blocking=False):
+    acquired = budget.state.workers.acquire(blocking=False)
+    if not acquired and current_review_page():
+        # A timeout can leave one read finishing in the transport pool. Do not
+        # mistake a short queue of other live pages for a network outage.
+        wait_until = time.monotonic() + min(timeout, 30., budget.remaining())
+        while not acquired and (left := wait_until - time.monotonic()) > 0:
+            budget.check()
+            acquired = budget.state.workers.acquire(timeout=min(1., left))
+    if not acquired:
         budget.defer(phase)
         raise NetworkUnavailable("先前网络请求尚未退出，暂不增加后台调用")
     result: Queue = Queue(maxsize=1)
@@ -348,15 +407,16 @@ def retry_wait(seconds: float) -> None:
         time.sleep(seconds)
         return
     budget.check()
-    if budget.retry_attempts >= 3:
-        budget.defer("retry_budget", cooldown=True)
-        raise NetworkUnavailable("本任务共享重试次数已耗尽")
-    wait = min(max(0., seconds), 30 - budget.backoff_used, budget.remaining())
-    if wait <= 0:
-        budget.defer("backoff_budget", cooldown=True)
-        raise NetworkUnavailable("本任务重试等待预算已耗尽")
-    budget.backoff_used += wait
-    budget.retry_attempts += 1
+    with budget.state.lock:
+        if budget.retry_attempts >= 3:
+            budget.defer("retry_budget", cooldown=True)
+            raise NetworkUnavailable("本任务共享重试次数已耗尽")
+        wait = min(max(0., seconds), 30 - budget.backoff_used, budget.remaining())
+        if wait <= 0:
+            budget.defer("backoff_budget", cooldown=True)
+            raise NetworkUnavailable("本任务重试等待预算已耗尽")
+        budget.backoff_used += wait
+        budget.retry_attempts += 1
     budget.event("network_retry", wait_seconds=wait)
     time.sleep(wait)
     budget.check()

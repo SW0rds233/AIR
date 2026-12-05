@@ -72,8 +72,8 @@ def test_certified_issues_survive_commit_restart_and_do_not_invalidate_their_own
     assert second.payload["review_coverage"]["signature"] == cov["signature"]
     assert set(second.payload["review_coverage"]["reused_batch_ids"]) == set(cov["completed_batch_ids"])
     state = SimpleNamespace(results={"review": second}, plan=SimpleNamespace(tasks=[]), review_revisions=0, rounds=4)
-    revision, _ = _review_before_delivery(state, ["review"], 1, 10)
-    assert revision.agent == "writing" and revision.hints["review_issue_ids"] == second.payload["partial_finding_ids"]
+    revision, reason = _review_before_delivery(state, ["review"], 1, 10)
+    assert revision is None and "全文审阅未完成" in reason
     assert _review_before_delivery(state, ["review"], 0, 10)[0] is None
 
     third, store = run()

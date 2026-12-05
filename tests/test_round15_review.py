@@ -82,6 +82,8 @@ def test_new_certified_pages_count_when_a_changed_plan_has_a_lower_completed_tot
 
 @pytest.mark.parametrize("ids,dimension", [(["doc-a", "doc-b"], "material_ids"), (["doc-a"], "segment_ids")])
 def test_timed_out_material_review_reuses_completed_parts_and_preserves_context(tmp_path, monkeypatch, ids, dimension):
+    # The injected timeout is keyed to the ordinal child request.
+    monkeypatch.setattr("src.config.REVIEW_PARALLELISM", 1)
     from src.publication.review_batches import ReviewBatch, ReviewCheckpointService
     from src.research.store import ResearchStore
     from src.utils.network_budget import ModelCallTimeout

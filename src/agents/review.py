@@ -244,7 +244,9 @@ class ReviewAgent(AgentBase):
             digest_errors, followup_batches, library_revision, normalize_batch_digests, page_input_hash, review_signature)
         from src.publication.review_repair import (apply_global_note_review, apply_repair, global_note_review,
             repair_inputs, repair_prompt)
-        from src.utils.network_budget import current_budget
+        from src import config
+        from src.agents.review_dispatch import PageReview, dispatch_pages
+        from src.utils.network_budget import current_budget, review_call_fits
 
         policy = {"review_threshold": task.hints.get("review_threshold", 80),
             "batch_chars": limit, "source_sets": authorized_source_sets(task, context),
@@ -295,7 +297,6 @@ class ReviewAgent(AgentBase):
         pending = list(content)
         followups_built = False
         planned = [batch.key for batch, _ in content]
-        index = 0
         network = current_budget()
         content_keys = {batch.key for batch, _ in content if batch.kind == "content"}
         def publish_plan():
@@ -319,29 +320,14 @@ class ReviewAgent(AgentBase):
             if hasattr(runtime, "emit"):
                 runtime.emit("review_plan", summary)
         publish_plan()
-        stop_calls = False
-        while index < len(pending) or (content_keys and index == len(content) and not followups_built):
-            if index == len(content) and not followups_built:
-                if not content_keys.issubset(completed):
-                    break
-                digests = [row for response in responses for row in response.get("consistency_digest") or []]
-                followups = [entry for batch in followup_batches(
-                    latest_review_issues(context.objects.get("review_issue") or []), digests,
-                    max_global_chars=_global_digest_chars(context, len(_GLOBAL_SYSTEM)))
-                    for entry in _batch_review_pages(context, batch, system_chars=len(
-                        _GLOBAL_SYSTEM if batch.kind == "global" else self.SYSTEM))]
-                pending.extend(followups)
-                planned.extend(batch.key for batch, _ in followups)
-                followups_built = True
-                publish_plan()
-                if index == len(pending):
-                    break
-            batch, prompt = pending[index]
+        def review_page(batch, prompt, task, usage, stop_calls, meter):
+            page = PageReview()
+            errors = page.errors
+            recovery_reason = ""
+            recovery_blocked = False
             system = _GLOBAL_SYSTEM if batch.kind == "global" else self.SYSTEM
             started = time.monotonic()
-            page_errors_start = len(errors)
             llm_before, tools_before = usage.llm_calls, usage.tool_calls
-            attempts_before = network.model_attempts if network is not None else None
             page_sig = input_hash(batch, prompt)
             tool_sig = (page_input_hash(page_sig, "source-tools", library_revision(policy["source_sets"]))
                         if tools else page_sig)
@@ -354,31 +340,32 @@ class ReviewAgent(AgentBase):
                 if response is not None:
                     service.save(page_sig, batch, response)
             if response is not None:
-                reused.append(batch.key)
+                page.reused = True
             else:
                 # Even after an outage, scan the remaining zero-cost checkpoints
                 # so the dashboard doesn't erase certified pages later in the plan.
                 if stop_calls:
-                    index += 1
-                    continue
+                    return page
+                if not review_call_fits(network, config.LLM_TIMEOUT):
+                    page.halt = True
+                    page.recovery_reason = "审阅任务剩余墙钟不足以启动新页，已保留检查点"
+                    return page
                 prior = service.failure(page_sig, batch, epoch) or service.failure(tool_sig, batch, epoch)
                 if prior.get("count", 0) >= 2:
-                    failed.append(batch.key)
-                    repeated[batch.key] = prior["reasons"]
+                    page.failed = True
+                    page.repeated = prior["reasons"]
                     errors.extend(prior["reasons"])
-                    index += 1
-                    continue
+                    return page
                 if len(system) + len(prompt) > REVIEW_PROMPT_CHARS:
                     oversized = f"批次 {batch.key} 单个核查单元仍超过 {REVIEW_PROMPT_CHARS} 字符，需要缩小材料或正文范围"
-                    repeated[batch.key] = [oversized]
+                    page.repeated = [oversized]
                     errors.append(oversized)
-                    failed.append(batch.key)
+                    page.failed = True
                     if hasattr(runtime, "emit"):
                         runtime.emit("review_batch_failed", {"task_id": task.task_id, "batch_id": batch.key,
                             "kind": batch.kind, "reason": oversized, "prompt_chars": len(system) + len(prompt),
                             "elapsed_seconds": 0, "llm_calls": 0, "model_attempts": 0, "tool_calls": 0})
-                    index += 1
-                    continue
+                    return page
                 capture = {}
                 draft = service.load(page_sig, batch, draft=True) or None
                 cache_sig = page_sig
@@ -445,16 +432,21 @@ class ReviewAgent(AgentBase):
                                 recovery_blocked = True
                                 recovery_reason = "审阅服务配额耗尽，请补充配额或切换审阅模型后继续"
                 prepared = None
+                unused_citations = details.get("unused_citations") or {}
                 if (isinstance(response.get("issues"), list) and isinstance(response.get("category_scores"), dict)
                         and not any(details.get(key) for key in (
-                            "invalid_score_categories", "missing_score_explanations", "source_conflicts", "date_conflicts"))):
-                    prepared = repair_inputs(batch, response, _review_block_texts(context),
-                                             _review_grounding_conflicts(response, context))
+                            "invalid_score_categories", "missing_score_explanations", "date_conflicts"))
+                        and set(details.get("source_conflicts") or {}) <= set(unused_citations)):
+                    from src.publication.review_repair import citation_disputes
+                    blocks = _review_block_texts(context)
+                    prepared = repair_inputs(batch, response, blocks, _review_grounding_conflicts(response, context),
+                                             citation_disputes(response, unused_citations, blocks))
                     if prepared is not None:
                         service.save(cache_sig, batch, response, draft=True)
                         correction = repair_prompt(prepared[1])
                         repair = {}
-                        if (prepared[1]["windows"] or prepared[1]["issues"] or prepared[1]["unresolved_labels"]):
+                        if (prepared[1]["windows"] or prepared[1]["issues"] or prepared[1]["unresolved_labels"]
+                                or prepared[1].get("citation_disputes")):
                             if len(correction) > REVIEW_PROMPT_CHARS:
                                 recovery_blocked = True
                                 recovery_reason = f"批次 {batch.key} 定位补核所需原文超过 {REVIEW_PROMPT_CHARS} 字符，需进一步分页"
@@ -482,8 +474,10 @@ class ReviewAgent(AgentBase):
                 output_error = result.payload.get("review_output_error")
                 digest_problems = digest_errors(batch, response) if response else []
                 problems = list(digest_problems)
-                anchor_work_remains = bool(digest_problems) or any("quoted_text" in reason
-                    for reason in result.payload.get("grounding_conflicts") or [])
+                remaining_details = result.payload.get("validation_details") or {}
+                anchor_work_remains = bool(digest_problems or remaining_details.get("unused_citations")) or any(
+                    label in reason for reason in result.payload.get("grounding_conflicts") or []
+                    for label in ("quoted_text", "正文块不存在", "未定位所指的正文块"))
                 if response.get("unresolved"):
                     problems.append("仍有未解释为可定位审阅问题的未决事项，不能标记本批已完成")
                 if response.get("review_blockers"):
@@ -516,19 +510,28 @@ class ReviewAgent(AgentBase):
                     errors.extend(reasons)
                     recovery_reason = recovery_reason or str(result.payload.get("recovery_required") or "")
                     recovery_blocked = recovery_blocked or bool(result.payload.get("recovery_blocked"))
-                    failed.append(batch.key)
+                    page.failed = True
+                    page.recovery_reason = recovery_reason
+                    page.recovery_blocked = recovery_blocked
                     # Only validated local errors qualify. A transport failure
                     # without a model response may benefit from a later retry.
                     local_failure = bool(response or (material_timeout and batch.review_focus)
                                          or output_error in {"empty_output", "invalid_json", "invalid_schema"})
-                    if local_failure and not recovery_blocked:
+                    if (local_failure and not recovery_blocked
+                            and not (meter.attempt_limit and meter.attempts >= meter.attempt_limit)
+                            and not task.budget.exceeded_by(usage, include_tools=False)):
                         conflicts = _review_grounding_conflicts(response, context)
                         remaining = [str((item.get("block_id"), item.get("summary"))) for pos, item in
                             enumerate(response.get("issues") or []) if isinstance(item, dict)
                             and pos in conflicts]
+                        if digest_problems:
+                            unfinished = repair_inputs(batch, response, {}, {})
+                            if unfinished:
+                                remaining.extend("digest:" + segment["segment_id"] for segment in unfinished[1]["windows"])
+                        remaining.extend("citation:" + str(i) for i in remaining_details.get("source_conflicts") or {})
                         failure = service.record_failure(cache_sig, batch, epoch, reasons, remaining)
                         if failure["count"] >= 2:
-                            repeated[batch.key] = failure["reasons"]
+                            page.repeated = failure["reasons"]
                     if hasattr(runtime, "emit"):
                         runtime.emit("review_batch_failed", {"task_id": task.task_id, "batch_id": batch.key,
                             "error_code": output_error or (
@@ -540,34 +543,76 @@ class ReviewAgent(AgentBase):
                             "invalid_score_categories": details.get("invalid_score_categories", []),
                             "missing_score_explanations": details.get("missing_score_explanations", []),
                             "kind": batch.kind, "reason": "；".join(dict.fromkeys(
-                                filter(None, [recovery_reason, *errors[page_errors_start:]])))[:1200],
+                                filter(None, [recovery_reason, *errors])))[:1200],
                             "elapsed_seconds": round(time.monotonic() - started, 3),
-                            "model_attempts": network.model_attempts - attempts_before if network is not None else None,
+                            "model_attempts": meter.attempts if network is not None else None,
                             "llm_calls": usage.llm_calls - llm_before, "tool_calls": usage.tool_calls - tools_before})
                     if (local_failure and not recovery_blocked and not task.budget.exceeded_by(usage, include_tools=False)
                             and (network is None or network.remaining() > 0)):
-                        index += 1
-                        continue
-                    stop_calls = True
-                    index += 1
-                    continue
+                        return page
+                    page.halt = recovery_blocked or (not local_failure and output_error != "budget_exhausted")
+                    return page
                 # Historical closure belongs exclusively to the dedicated history pass.
                 if batch.kind != "history":
                     response["previous_issue_checks"] = []
                 if batch.kind != "content":
                     response["consistency_digest"] = []
                 service.save(cache_sig, batch, response)
-                newly_verified_page_hashes.append(cache_sig)
-            responses.append(response)
-            completed.append(batch.key)
+                page.verified_hash = cache_sig
+            page.response = response
+            page.metrics = {"elapsed_seconds": round(time.monotonic() - started, 3),
+                            "model_attempts": meter.attempts if network is not None else None,
+                            "llm_calls": usage.llm_calls - llm_before, "tool_calls": usage.tool_calls - tools_before}
+            return page
+
+        completed_count = 0
+        def on_complete(batch, result):
+            nonlocal completed_count
+            completed_count += 1
             if hasattr(runtime, "emit"):
-                runtime.emit("review_batch_completed", {"task_id": task.task_id,
-                    "batch_id": batch.key, "kind": batch.kind, "reused": batch.key in reused,
-                    "completed": len(completed), "signature": signature,
-                    "elapsed_seconds": round(time.monotonic() - started, 3),
-                    "model_attempts": network.model_attempts - attempts_before if network is not None else None,
-                    "llm_calls": usage.llm_calls - llm_before, "tool_calls": usage.tool_calls - tools_before})
-            index += 1
+                runtime.emit("review_batch_completed", {"task_id": task.task_id, "batch_id": batch.key,
+                    "kind": batch.kind, "reused": result.reused, "completed": completed_count,
+                    "signature": signature, **result.metrics})
+
+        spent_calls = usage.llm_calls
+        def run_phase(entries):
+            nonlocal recovery_reason, recovery_blocked, stop_calls, spent_calls
+            pages = dispatch_pages(entries, task=task, usage=usage, workers=config.REVIEW_PARALLELISM,
+                                   review=review_page, on_complete=on_complete, stop_calls=stop_calls,
+                                   previous_attempts=spent_calls)
+            spent_calls += sum(page.spent_calls for page in pages)
+            for (batch, _), page in zip(entries, pages):
+                if page.response is not None:
+                    responses.append(page.response)
+                    completed.append(batch.key)
+                if page.reused:
+                    reused.append(batch.key)
+                if page.verified_hash:
+                    newly_verified_page_hashes.append(page.verified_hash)
+                if page.failed:
+                    failed.append(batch.key)
+                if page.repeated:
+                    repeated[batch.key] = page.repeated
+                errors.extend(page.errors)
+                if page.recovery_blocked or not recovery_reason:
+                    recovery_reason = page.recovery_reason or recovery_reason
+                recovery_blocked |= page.recovery_blocked
+                stop_calls |= page.halt
+
+        stop_calls = False
+        run_phase(content)
+        if content_keys and content_keys.issubset(completed):
+            digests = [row for response in responses for row in response.get("consistency_digest") or []]
+            followups = [entry for batch in followup_batches(
+                latest_review_issues(context.objects.get("review_issue") or []), digests,
+                max_global_chars=_global_digest_chars(context, len(_GLOBAL_SYSTEM)))
+                for entry in _batch_review_pages(context, batch, system_chars=len(
+                    _GLOBAL_SYSTEM if batch.kind == "global" else self.SYSTEM))]
+            pending.extend(followups)
+            planned.extend(batch.key for batch, _ in followups)
+            followups_built = True
+            publish_plan()
+            run_phase(followups)
         complete = bool(content) and followups_built and not failed and len(completed) == len(pending)
         coverage = {"status": "complete" if complete else "incomplete", "signature": signature,
             "by_kind": {kind: {"total": sum(b.kind == kind for b, _ in pending),
@@ -665,10 +710,11 @@ class ReviewAgent(AgentBase):
                 raise
             except Exception as e:  # noqa: BLE001
                 payload, parse_note = None, f"审阅调用失败: {e}"
-                from src.utils.network_budget import ModelCallTimeout, current_budget
+                from src.utils.network_budget import ModelBudgetExceeded, ModelCallTimeout, current_budget
                 network = current_budget()
                 call_timed_out = isinstance(e, ModelCallTimeout)
-                output_error = "timeout" if call_timed_out else "call_failed"
+                output_error = ("timeout" if call_timed_out else
+                                "budget_exhausted" if isinstance(e, ModelBudgetExceeded) else "call_failed")
                 if (not _batch and isinstance(e, ModelCallTimeout) and not task.budget.exceeded_by(usage)
                         and (network is None or network.remaining() > 5)):
                     runtime.emit("review_timeout_retry", {"task_id": task.task_id, "compact": True})
@@ -686,7 +732,8 @@ class ReviewAgent(AgentBase):
                 payload = _normalize_review_anchors(payload, context)
                 date_conflicts = _review_date_conflicts(payload)
                 anchor_conflicts = _review_grounding_conflicts(payload, context)
-                source_conflicts = _review_source_conflicts(payload, context)
+                unused_citations = {}
+                source_conflicts = _review_source_conflicts(payload, context, unused_citations=unused_citations)
                 contradictions = date_conflicts + list(anchor_conflicts.values()) + list(source_conflicts.values())
                 global_check = _page is not None and _page.kind == "global"
                 if global_check:
@@ -694,7 +741,7 @@ class ReviewAgent(AgentBase):
                         if not isinstance(item, dict) or _issue_from(item) is None or item.get("category") not in REVIEW_CATEGORIES:
                             contradictions.append(f"第 {i+1} 条意见的类别或严重度格式不合规，需独立选择一个合法值。")
                 if (contradictions and _prepared_payload is None
-                        and (not _batch or global_check or source_conflicts or date_conflicts)
+                        and (not _batch or global_check or date_conflicts or source_conflicts.keys() - unused_citations.keys())
                         and not task.budget.exceeded_by(usage, include_tools=False)):
                     # One factual correction, not a second vote or a score booster.
                     import json
@@ -715,7 +762,8 @@ class ReviewAgent(AgentBase):
                     except Exception as error:
                         unresolved.append(f"审阅一致性复核未完成: {type(error).__name__}")
                 grounding_conflicts = _review_grounding_conflicts(payload, context)
-                source_conflicts = _review_source_conflicts(payload, context)
+                unused_citations = {}
+                source_conflicts = _review_source_conflicts(payload, context, unused_citations=unused_citations)
                 grounding_conflicts.update(source_conflicts)
                 for index, item in enumerate(payload.get("issues") or []):
                     category = item.get("category") if isinstance(item, dict) else None
@@ -781,6 +829,8 @@ class ReviewAgent(AgentBase):
                 date_conflicts = _review_date_conflicts(payload)
                 validation_details["date_conflicts"] = date_conflicts
                 validation_details["source_conflicts"] = source_conflicts
+                if unused_citations:
+                    validation_details["unused_citations"] = unused_citations
                 if date_conflicts:
                     semantic_reviewed = False
                     unresolved.extend(date_conflicts)
@@ -1147,6 +1197,9 @@ def _normalize_review_anchors(payload: dict, context: ContextPack) -> dict:
         item['affected_ids'] = list(dict.fromkeys(str(value) for value in ids if value))
         targets = ([item['block_id']] if item.get('block_id') else
                    [value for value in item['affected_ids'] if value in blocks])
+        if item.get('quoted_text') and len(targets) == 1 and targets[0] in blocks:
+            from src.publication.review_batches import literal_review_quote
+            item['quoted_text'] = literal_review_quote(item['quoted_text'], blocks[targets[0]])
         quote = normalize(item.get('quoted_text'))
         if quote and len(quote) >= 8 and not any(quote in normalize(blocks.get(key)) for key in targets):
             alternatives = [key for key in item['affected_ids'] if key in blocks and quote in normalize(blocks[key])]
@@ -1188,7 +1241,7 @@ def _metadata_check_matches(check, source, key):
             and check.get('source_url') == source['publication_source_url'])
 
 
-def _review_source_conflicts(payload: dict, context: ContextPack) -> dict[int, str]:
+def _review_source_conflicts(payload: dict, context: ContextPack, *, unused_citations=None) -> dict[int, str]:
     """Challenge unsupported bibliographic accusations, without passing the review."""
     complaints = []
     for index, issue in enumerate(payload.get('issues') or []):
@@ -1230,6 +1283,8 @@ def _review_source_conflicts(payload: dict, context: ContextPack) -> dict[int, s
             targets.update(key for key in cited if key in text)
             used = {key:cited[key]['cited_by_blocks'] for key in targets if key in cited}
             if used:
+                if unused_citations is not None and not identity:
+                    unused_citations[index] = used
                 conflicts[index] = '未引用指控与当前结构化引用矛盾: ' + str(used) + '；核对真实引用句，适用性问题另述。'
                 continue
         if not identity:
@@ -1649,6 +1704,10 @@ def _batch_review_materials(context, batch):
                 for section in manuscript.get("sections") or []]
     sections = [section for section in sections if section["blocks"]]
     scoped_paper = {**manuscript, "sections": sections}
+    # The published passage and its evidence are the inputs to a fresh audit.
+    # A writer's change log belongs to the independent history recheck only.
+    if batch.kind != "history":
+        scoped_paper["revision_log"] = []
     references = {ref.get("id") for section in sections for block in section["blocks"]
                   for ref in block.get("refs") or [] if isinstance(ref, dict)}
     citation_rows = _resolved_review_citations(manuscript, context.objects.get("evidence") or [])
@@ -1939,11 +1998,8 @@ def _batch_review_pages(context, batch, *, system_chars, materials=None):
     """Fit the serialized prompt, including evidence; keep a complete record on each page."""
     if materials is None:
         materials = _batch_review_materials(context, batch)
-    if batch.kind == "global" or (batch.kind == "history" and
-            len(_batch_review_prompt(context, batch, materials)) + system_chars > REVIEW_PROMPT_CHARS):
-        # All content/material checks have completed. Global comparison uses the
-        # grounded digest pairs. Long history checks likewise use the grounded
-        # excerpts and retain every issue; insufficient evidence stays unresolved.
+    if batch.kind == "global":
+        # Global comparison uses the grounded digest pairs after the content audit.
         materials = {key: materials[key] for key in ("review_date", "citation_numbers", "figure_count")}
     if batch.kind == "history":
         # Recheck the published passage in addition to its digest. Keep whole
@@ -1951,8 +2007,11 @@ def _batch_review_pages(context, batch, *, system_chars, materials=None):
         targets = {ref.get("id") for issue in batch.history for ref in issue.get("affected_refs") or []
                    if isinstance(ref, dict)}
         current = {k: v for k, v in _review_block_texts(context).items() if k in targets}
-        materials["current_passages"] = passages = {}
-        materials["digest_only_blocks"] = omitted = sorted(current)
+        passages, omitted = {}, sorted(current)
+        materials = {**materials, "current_passages": passages, "digest_only_blocks": omitted}
+        if len(_batch_review_prompt(context, batch, materials)) + system_chars > REVIEW_PROMPT_CHARS:
+            materials = {key: materials[key] for key in (
+                "review_date", "citation_numbers", "figure_count", "current_passages", "digest_only_blocks")}
         for key in sorted(current, key=lambda key: len(current[key])):
             passages[key] = current[key]
             omitted.remove(key)

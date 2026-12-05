@@ -125,6 +125,32 @@ def test_revisioned_source_is_not_replaced_by_a_new_excerpt_or_doi(tmp_path):
     assert "version_mismatch" not in legacy and legacy["doi"] == "10.1234/first"
 
 
+def test_revising_from_a_ranked_assessment_keeps_the_version_of_the_cited_document():
+    from types import SimpleNamespace
+    from src.agents.protocol import AgentTask, ObjectRef, UsageRecord
+    from src.agents.writing import WritingAgent
+    from src.publication.schemas import Block, Manuscript, Section, WritingPacket
+
+    source = {"id": "doc", "source_id": "doc", "version": 7, "publication_status": "published",
+              "publication_type": "journal-article", "publication_verified_by": "crossref",
+              "title": "Survey", "year": "2024", "authors": "A Researcher", "venue": "Journal",
+              "relation": "insufficient", "locator": "p.1", "excerpt": "Prior description"}
+    passage = {**source, "id": "assessment", "version": 1, "relation": "background",
+               "excerpt": "Another passage", "locator": "p.2"}
+    block = Block(text="初稿", refs=[ObjectRef(id="doc", version=7)], ref_kinds=["source"])
+    prior = Manuscript(sections=[Section(heading="结果", blocks=[block])])
+    packet = WritingPacket(prior_manuscript=prior.to_dict(), sources=[source, passage])
+    import json
+    reply = {"blocks": [{"block_id": block.block_id, "text": "修订后的材料说明", "source_ids": ["doc"]}]}
+    runtime = SimpleNamespace(llm_available=lambda *a: True,
+        llm=lambda *a, **kw: SimpleNamespace(invoke=lambda messages: SimpleNamespace(content=json.dumps(reply))))
+    draft, note = WritingAgent()._patch_batch_with_llm(AgentTask(agent="writing", objective="修订"),
+        runtime, UsageRecord(), packet, target_ids=[block.block_id], check_abstract=False)
+    assert draft is not None, note
+    revised = draft.all_blocks()[0]
+    assert revised.refs[0].version == revised.input_versions["doc"] == 7
+
+
 def test_writer_and_citation_revisions_record_the_version_the_writer_received():
     from src.agents.protocol import AgentTask, ContextPack
     from src.agents.writing import _manuscript_from_payload, apply_block_patch, build_packet_from_context

@@ -168,7 +168,8 @@ cp .env.example .env             # Windows: copy .env.example .env
 | `LLM_MAX_RETRIES` | SDK 层兼容配置，固定为 0；重试由共享网络预算管理，避免多层叠加 | `0` |
 | `TASK_MAX_WALL_SECONDS` | 单次任务执行窗口；写作、审阅可以从检查点续跑 | `600` 秒 |
 | `WRITING_TASK_MAX_WALL_SECONDS` / `REVIEW_TASK_MAX_WALL_SECONDS` | 写作和审阅的单次执行窗口，受整轮剩余时间约束 | 通用窗口的 2 倍 / 3 倍 |
-| `RESEARCH_MAX_TOKENS` / `RESEARCH_MAX_COST_USD` / `RESEARCH_MAX_WALL_SECONDS` | 整轮 token、费用及累计活跃研究时间上限；恢复不重置已用量 | `0` 表示不限 |
+| `RESEARCH_MAX_TOKENS` / `RESEARCH_MAX_COST_USD` / `RESEARCH_MAX_WALL_SECONDS` | 整轮 token、费用及累计活跃研究时间上限，恢复时沿用原预算 | `0` / `0` / `5400`，显式设为 `0` 表示该项不限 |
+| `REVIEW_PARALLELISM` | 可同时审阅的独立批次数，取值 1–3 | `3` |
 
 `review_threshold` 和 `max_review_revisions` 是请求参数；未指定修订次数时使用 `MAX_REVISIONS`（默认 1），显式指定 0 表示不自动修订，仍须审阅已有完整稿件。旧的 `STAGNATION_LIMIT`、`THEORY_PROPOSER*` 不再作为当前团队图的配置入口。
 

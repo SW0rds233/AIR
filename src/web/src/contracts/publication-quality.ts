@@ -10,7 +10,7 @@ export interface PublicationQuality {
     semantic_reviewed?: boolean; decision?: string; reviewed_version?: string | number | null;
     partial_findings?: Array<{ issue_id?: string; severity?: string; summary: string; quoted_text?: string }>;
     coverage?: { completed?: number; total?: number; status?: string; followup_plan_pending?: boolean;
-      by_kind?: Record<string, { completed: number; total: number }> };
+      errors?: string[]; by_kind?: Record<string, { completed: number; total: number }> };
   };
   question_coverage?: {
     mapped?: number; answered?: number; total?: number; status?: string;

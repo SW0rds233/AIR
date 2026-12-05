@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from src.research.projection import object_rows
-from src.utils.event_redaction import redact_event_value
+from src.utils.event_redaction import redact_event_payload
 from src.utils.file_utils import sanitize_filename
 
 
@@ -52,7 +52,7 @@ def append_run_event(*, project_id: str, problem_id: str, run_id: str,
     record = {"at": at or datetime.now(timezone.utc).isoformat(),
               "project_id": project_id, "problem_id": problem_id,
               "run_id": run_id, "event": kind,
-              "payload": redact_event_value(payload)}
+              "payload": redact_event_payload(kind, payload)}
     path = root / "events.jsonl"
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")

@@ -5,12 +5,14 @@ from src.publication.manuscript_state import manuscript_identity
 from src.publication.research_coverage import assess_research_coverage
 from src.research.questions import research_questions_from_brief
 from src.publication.review_status import review_state
+from src.utils.event_redaction import redact_event_value
 
 
 def latest_review_attempt(run: dict) -> dict:
     results = run.get("results") or {}
     stored = (run.get("delivery") or {}).get("review") or {}
-    if run.get("status") == "stopped" and stored.get("reviewed_manuscript") and stored.get("review_coverage"):
+    frozen = run.get("status") == "stopped" or str(run.get("stop_reason") or "").startswith("运行总预算已耗尽")
+    if frozen and stored.get("reviewed_manuscript") and stored.get("review_coverage"):
         # The export reconciles successful in-flight pages after a cancellation.
         return stored
     for tid in reversed(run.get("task_order") or []):
@@ -91,6 +93,8 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
                    "coverage": {"signature": coverage.get("signature"),
                                 "completed": coverage.get("completed"), "total": coverage.get("total"),
                                 "by_kind": coverage.get("by_kind") or {},
+                                "errors": redact_event_value(list(dict.fromkeys(item for item in coverage.get("errors") or []
+                                                            if isinstance(item, str) and item.strip())), max_items=12),
                                 "status": coverage.get("status"),
                                 "followup_plan_pending": coverage.get("followup_plan_pending", False)}},
         "question_coverage": questions,
