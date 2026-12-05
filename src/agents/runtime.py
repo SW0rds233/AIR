@@ -242,12 +242,17 @@ class BudgetedLLM:
         over = self.budget.exceeded_by(self.usage, include_tools=False)
         if over:
             raise TaskCancelled(f"预算已用尽 ({'; '.join(over)})")
+        from src.config import LLM_TIMEOUT
+        from src.utils.network_budget import (TaskDeadlineExceeded, check_review_model_slot, current_budget, current_review_page,
+            model_call, review_call_fits, task_network_budget)
+        network = current_budget() or self._network_budget
+        check_review_model_slot()
+        if current_review_page() and not review_call_fits(network, LLM_TIMEOUT):
+            raise TaskDeadlineExceeded("审阅任务剩余墙钟不足以启动下一次模型核读，保留已完成检查点")
         if self._on_event:
             self._on_event("llm_started", {"task_id": self._task_id, "agent": self._stage})
         try:
-            from src.config import LLM_TIMEOUT
-            from src.utils.network_budget import current_budget, model_call, task_network_budget
-            with task_network_budget(current_budget() or self._network_budget):
+            with task_network_budget(network):
                 result = model_call(lambda: self._inner.invoke(*args, **kwargs),
                                       timeout=LLM_TIMEOUT, phase="llm")
         except Exception as exc:
@@ -535,6 +540,8 @@ class AgentRuntime:
         #: None** (显式离线)。两者混在一起, 离线模式下角色会以为模型可用、调用时抛
         #: `RuntimeError`, 再退回确定性实现 —— 症状被掩盖成"跑通了", 实际每次都在
         #: 走异常路径。这里按需解析一次并缓存, 让"有没有模型"成为**实测事实**。
+        from threading import RLock
+        self._model_lock = RLock()
         self._resolved_llm: dict[str, Any] = {}
         # Only executed, authorized tool observations populate this run-local cache.
         self.search_cache: dict[str, list[dict]] = {}
@@ -599,22 +606,20 @@ class AgentRuntime:
     def _resolve_llm(self, stage: str) -> Any:
         """解析某个角色的模型 (缓存); 工厂返回 None 或抛错都如实记为该角色无模型。"""
         key = str(stage or "")
-        if key in self._resolved_llm:
+        with self._model_lock:
+            if key not in self._resolved_llm:
+                try:
+                    self._resolved_llm[key] = self._llm_factory(key) if self._llm_factory else None
+                except Exception as e:  # noqa: BLE001 - 配置失败留在事件日志
+                    self.emit("llm_unavailable", {"stage": key, "reason": f"{type(e).__name__}: {e}"})
+                    self._resolved_llm[key] = None
             return self._resolved_llm[key]
-        if self._llm_factory is None:
-            self._resolved_llm[key] = None
-            return None
-        try:
-            model = self._llm_factory(key)
-        except Exception as e:  # noqa: BLE001 - 取模型失败要可见, 但不能拖垮研究
-            self.emit("llm_unavailable", {"stage": key,
-                                          "reason": f"{type(e).__name__}: {e}"})
-            model = None
-        self._resolved_llm[key] = model
-        return model
 
     # ---- 事件 ----
     def emit(self, kind: str, payload: dict[str, Any]) -> None:
+        from src.utils.network_budget import current_review_page
+        if page_id := current_review_page():
+            payload = {"review_batch_id": page_id, **payload}
         self.events.append({"kind": kind, "payload": dict(payload)})
         self.sink.event(kind, payload)
 

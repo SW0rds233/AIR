@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import shutil
+from threading import RLock
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -193,9 +194,9 @@ class _EventBridge:
         self.events: list[dict[str, Any]] = []
 
     def event(self, kind: str, payload: dict[str, Any]) -> None:
-        from src.utils.event_redaction import redact_event_value
+        from src.utils.event_redaction import redact_event_payload
 
-        record = {"type": kind, "at": datetime.now(timezone.utc).isoformat(), "payload": redact_event_value(payload)}
+        record = {"type": kind, "at": datetime.now(timezone.utc).isoformat(), "payload": redact_event_payload(kind, payload)}
         self.events.append(record)
         try:
             self._emit(record)
@@ -262,14 +263,18 @@ class TeamSession:
         self.bridge = _EventBridge(outlet)
         original = team.runtime.sink
         bridge = self.bridge
+        event_lock = RLock()
 
         class _Fanout:
             def event(self, kind: str, payload: dict[str, Any]) -> None:
-                try:
-                    original.event(kind, payload)
-                except Exception:  # noqa: BLE001
-                    pass
-                bridge.event(kind, payload)
+                # Keep each journal write and SSE delivery intact when
+                # independent review pages publish at the same time.
+                with event_lock:
+                    try:
+                        original.event(kind, payload)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    bridge.event(kind, payload)
 
         self._fanout = _Fanout()
         team.runtime.sink = self._fanout
@@ -402,8 +407,9 @@ class TeamSession:
         compile_status = "not_attempted"
         compile_log = ""
         stopped = self.team.outcome.status in {"stopped", "interrupted"}
+        budget_limited = self.team.outcome.stop_reason.startswith("运行总预算已耗尽")
         previous_review = self.team.outcome.delivery.get("review")
-        if stopped and manuscript_obj is not None:
+        if (stopped or budget_limited) and manuscript_obj is not None:
             previous_review = _stopped_review(self.team, manuscript_obj)
         snapshot = _snapshot_from_store(store, self.team)
         references = []
@@ -417,8 +423,8 @@ class TeamSession:
                                     references={row["source_id"]: format_reference(row)
                                                 for row in references if row.get("title")},
                                     figures=figure_paths)
-            if stopped:
-                tex_text = _partial_manuscript_tex(tex_text, previous_review)
+            if stopped or budget_limited:
+                tex_text = _partial_manuscript_tex(tex_text, previous_review, budget_limited=budget_limited)
         assessment = assess_delivery(
             store, project_id=self.team.project_id, problem_id=self.team.problem_id,
             run_id=run_id or self.team.run_id, manuscript_md=manuscript_md,
@@ -516,6 +522,9 @@ class TeamSession:
             delivery_result.update(accepted=False, level="部分成果（运行已停止）")
             delivery_result.setdefault("unresolved", []).append(
                 "运行已停止，已封存已提交的研究结果与稿件。")
+        elif budget_limited:
+            delivery_result.update(accepted=False, level="部分成果（运行预算已耗尽）")
+            delivery_result.setdefault("unresolved", []).append("已达到整轮研究预算，已封存现有成果和审阅进度。")
         if previous_review is not None:
             # Older checkpoints kept the full judgement only under latest_attempt.
             attempt = previous_review.get("latest_attempt") or {}
@@ -708,9 +717,9 @@ def _stopped_review(team: TeamRun, manuscript) -> dict:
             "semantic_reviewed": False, "current": False}
 
 
-def _partial_manuscript_tex(tex: str, review: dict) -> str:
+def _partial_manuscript_tex(tex: str, review: dict, *, budget_limited: bool = False) -> str:
     """Mark the local reading copy without altering the manuscript or its review fingerprint."""
-    note = "研究运行已停止，以下为已保存的部分稿。"
+    note = "研究运行预算已耗尽，以下为已保存的部分稿。" if budget_limited else "研究运行已停止，以下为已保存的部分稿。"
     if not review.get("semantic_reviewed"):
         note += "全文审阅未完成。"
         coverage = review.get("review_coverage") or {}

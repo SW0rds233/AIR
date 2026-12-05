@@ -93,7 +93,9 @@ def describe_node(node_name: str, node_state: dict) -> str:
                 action = "已复用核准结果"
             elapsed = state.get("elapsed_seconds")
             duration = f" · 本次 {elapsed:.1f} 秒" if isinstance(elapsed, (int, float)) else ""
-            return f"[审阅] {state.get('batch_id') or state.get('kind') or '批次'} {action}{duration}"
+            reason = (state.get("reason") or state.get("error_code")) if event == "review_batch_failed" else ""
+            detail = f" · {reason}" if reason else ""
+            return f"[审阅] {state.get('batch_id') or state.get('kind') or '批次'} {action}{duration}{detail}"[:300]
         if event == "llm_started":
             return f"[{agent or '模型'} · 模型] 正在生成本步骤的回应…"
         if event == "task_heartbeat":

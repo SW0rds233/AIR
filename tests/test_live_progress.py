@@ -26,6 +26,26 @@ def test_batch_events_show_the_recorded_outcome_duration_and_journal_time(tmp_pa
     assert "已核准" in emitted[1]["text"] and "11.8" in emitted[1]["text"]
 
 
+def test_review_failure_reason_and_final_coverage_survive_live_export(tmp_path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    emitted = []
+    team = SimpleNamespace(project_id="p", problem_id="q", run_id="r",
+                           runtime=SimpleNamespace(sink=SimpleNamespace(event=lambda *args: None)))
+    TeamSession(team, emit=emitted.append)
+    reason = "摘要重复覆盖窗口 Bearer secret-test-value"
+    team.runtime.sink.event("review_batch_failed", {"batch_id": "content-a", "reason": reason})
+    team.runtime.sink.event("delivery_assessed", {"phase": "after_export", "review": {
+        "review_coverage": {"by_kind": {"content": {"completed": 7, "total": 12}},
+                            "errors": [reason], "repeated_failures": {"content-a": [reason]}}}})
+    progress = json.loads((tmp_path / "research/p/r/progress/progress.json").read_text("utf8"))
+    coverage = progress["delivery"]["review"]["review_coverage"]
+    assert "摘要重复覆盖窗口" in emitted[0]["text"]
+    assert coverage["by_kind"]["content"] == {"completed": 7, "total": 12}
+    assert coverage["errors"] == coverage["repeated_failures"]["content-a"] == ["摘要重复覆盖窗口 [已隐藏]"]
+    assert "secret-test-value" not in str(emitted) + str(progress)
+
+
 def test_bound_llm_emits_visible_output_but_not_private_reasoning():
     events = []
 

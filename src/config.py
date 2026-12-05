@@ -250,10 +250,13 @@ LLM_MAX_RETRIES = 0  # Compatibility name; retries belong to the shared task bud
 TASK_MAX_WALL_SECONDS = float(os.getenv("TASK_MAX_WALL_SECONDS", "600"))
 WRITING_TASK_MAX_WALL_SECONDS = float(os.getenv("WRITING_TASK_MAX_WALL_SECONDS", str(2 * TASK_MAX_WALL_SECONDS)))
 REVIEW_TASK_MAX_WALL_SECONDS = float(os.getenv("REVIEW_TASK_MAX_WALL_SECONDS", str(3 * TASK_MAX_WALL_SECONDS)))
+REVIEW_PARALLELISM = int(os.getenv("REVIEW_PARALLELISM", "3"))
+if not 1 <= REVIEW_PARALLELISM <= 3:
+    raise ValueError("REVIEW_PARALLELISM 须为 1 到 3 的整数")
 
 # ===== 理论研究模式的资源预算 =====
 # 除动作/工具调用次数外, 还要限制模型 token、费用与墙钟时间; 任一超限即**停止并导出
 # 部分报告**, 而不是继续跑到失败。三者都为上限, 0 表示不限制。
 RESEARCH_MAX_TOKENS = int(os.getenv("RESEARCH_MAX_TOKENS", "0"))
 RESEARCH_MAX_COST_USD = float(os.getenv("RESEARCH_MAX_COST_USD", "0"))
-RESEARCH_MAX_WALL_SECONDS = float(os.getenv("RESEARCH_MAX_WALL_SECONDS", "0"))
+RESEARCH_MAX_WALL_SECONDS = float(os.getenv("RESEARCH_MAX_WALL_SECONDS", "5400"))

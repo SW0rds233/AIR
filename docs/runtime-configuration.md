@@ -9,7 +9,8 @@ Windows 的 `start.bat` 默认使用同目录 `.env` 中声明的配置，并优
 | 单次模型调用 | `LLM_TIMEOUT=300` | 单次等待上限。实际等待还受当前任务剩余时间约束。 |
 | 单个任务执行窗口 | `TASK_MAX_WALL_SECONDS=600` | 每次派工的墙钟窗口。写作和审阅保存检查点后可以在受限恢复流程中继续。 |
 | 角色窗口覆盖 | `WRITING_TASK_MAX_WALL_SECONDS`、`REVIEW_TASK_MAX_WALL_SECONDS` | 写作默认使用两倍通用窗口，审阅使用三倍。显式配置须大于 0，实际执行受整轮剩余时间约束。 |
-| 整轮研究 | `RESEARCH_MAX_TOKENS`、`RESEARCH_MAX_COST_USD`、`RESEARCH_MAX_WALL_SECONDS` | 全程共享限制；0 表示该项不限制。恢复任务不能重置总限额。墙钟记录累计活跃运行时间，暂停不计入。 |
+| 审阅并发 | `REVIEW_PARALLELISM=3` | 允许 1 到 3 个独立页同时审阅，1 为串行。依赖前序摘要的跨章审阅等待前序结果。 |
+| 整轮研究 | `RESEARCH_MAX_TOKENS`、`RESEARCH_MAX_COST_USD`、`RESEARCH_MAX_WALL_SECONDS` | 新运行默认累计活跃时间上限为 5,400 秒；显式设置 0 可取消对应上限。续跑共用原预算，暂停时间不计入。到限后封存已完成的成果。 |
 
 SDK 自动重试固定为 0，失败重试由共享任务预算处理。`.env` 中的 `LLM_MAX_RETRIES=0` 为兼容声明。单次请求的有效等待时间受当前角色窗口和整轮剩余时间约束。
 

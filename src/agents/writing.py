@@ -264,11 +264,14 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             summary += f"; {len(problems)} 处待核查"
         last_revision = manuscript.revision_log[-1] if manuscript.revision_log else {}
         unaddressed = as_list_of_str(last_revision.get("unaddressed_blocks"))
+        unlocated = as_list_of_str(last_revision.get("unlocated_issue_ids"))
         pending_notes = []
         if unaddressed:
             summary += f"；{len(unaddressed)} 个修订段落待处理"
             pending_notes.append("待修订段落：" + "、".join(unaddressed))
-        outcome = self.partial if problems or unaddressed else self.completed
+        if unlocated:
+            pending_notes.append("缺少正文定位的修订意见：" + "、".join(unlocated))
+        outcome = self.partial if problems or pending_notes else self.completed
         result = outcome(task, summary, changes=changes, artifacts=[artifact],
                          needs=needs, unresolved=[*pending_notes, *problems[:5], *_gap_texts(manuscript)],
                          usage=usage,
@@ -362,18 +365,37 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         versions = {c["id"]: int(c.get("version") or 1) for c in packet.claims if c.get("id")}
         targets = revision_targets(prior, packet.review_issues, task.hints, limit=None, claim_versions=versions)
         if not targets:
+            if task.hints.get("review_issue_ids"):
+                return None, "本次审阅意见未定位到可修改的正文块，保留原稿与定位缺口"
             return self._patch_batch_with_llm(task, runtime, usage, packet)
         current, notes, changed = prior, [], []
         critical = {key for key, _ in anchored_science_findings(targets, packet.review_issues)}
         groups = [[b for b in targets if b.block_id in critical], [b for b in targets if b.block_id not in critical]]
         batches = [group[i:i + 12] for group in groups for i in range(0, len(group), 12)]
+        issue_targets = [(issue, {b.block_id for b in revision_targets(prior, [issue], {}, limit=None)})
+                         for issue in packet.review_issues if issue.get("issue_id")]
+        # The supervisor builds these strings from the review ledger. Keep any
+        # independent task requirements while sending each issue with its own blocks.
+        review_criteria = {issue.get("summary", "") + ": " + "; ".join(issue.get("acceptance") or [])
+                           for issue, _ in issue_targets}
         for index, batch in enumerate(batches):
             if task.budget.exceeded_by(usage):
                 notes.append('修订预算耗尽，保留已完成批次')
                 break
-            next_packet = packet.model_copy(update={'prior_manuscript':current.to_dict()})
-            patched, note = self._patch_batch_with_llm(task, runtime, usage, next_packet,
-                target_ids=[b.block_id for b in batch], check_abstract=(index == 0))
+            block_ids = [b.block_id for b in batch]
+            next_packet = packet.model_copy(update={"prior_manuscript": current.to_dict()})
+            scoped_task = task
+            if task.hints.get("review_cycle") and issue_targets:
+                applicable = [issue for issue, linked in issue_targets if linked.intersection(block_ids)]
+                next_packet.review_issues = applicable
+                # The review workflow derives its requirements from individual issues.
+                # Only a requirement tied to this batch can authorize a prose change.
+                criteria = [c for c in task.acceptance_criteria if c not in review_criteria]
+                criteria.extend(c for issue in applicable for c in issue.get("acceptance") or [])
+                criteria = list(dict.fromkeys(criteria))
+                scoped_task = task.model_copy(update={"acceptance_criteria": criteria})
+            patched, note = self._patch_batch_with_llm(scoped_task, runtime, usage, next_packet,
+                target_ids=block_ids, check_abstract=(index == 0))
             if note:
                 notes.append(note)
             if patched is None:
@@ -402,6 +424,12 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                  for b in current.all_blocks() if b.block_id in changed}
         current.revision_log[-1]["unchecked_claim_refs"] = {key: ids for key, ids in stale.items() if ids}
         current.revision_log[-1]['unaddressed_blocks'] = pending
+        unlocated = [issue["issue_id"] for issue, linked in issue_targets if not linked]
+        if unlocated:
+            current.revision_log[-1]["unlocated_issue_ids"] = unlocated
+            notes.append("以下意见缺少可定位正文，保留待核：" + "、".join(unlocated))
+            current.gaps.append({"kind": "revision_pending", "issue_ids": unlocated,
+                                 "detail": notes[-1], "blocking": False})
         if pending:
             current.gaps.append({'kind':'revision_pending', 'block_ids':pending,
                                  'detail':'定位块尚未修改或仍保留被质疑的原句，须逐项复审', 'blocking':False})
@@ -472,7 +500,10 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                         for ref in issue.get('affected_refs') or [] if isinstance(ref, dict)}
         priority_ids.update(ref.id for block in targets for kind, ref in zip(block.ref_kinds, block.refs) if kind == 'source')
         sources = rank_sources(packet.sources, limit=12, priority_ids=priority_ids)
-        source_ids = _source_versions(s for s in sources if research_citation_eligible(s))
+        # Ranked passages can be separate assessment records with their own revision.
+        # The bibliography and the block read-set cite the registered document.
+        document_versions = _source_versions(packet.sources)
+        source_ids = {key: document_versions[key] for key in _source_documents(sources)}
         material = _section_material(packet, "revision", sources)
         current_claims = {c["id"]: int(c.get("version") or 1) for c in packet.claims if c.get("id")}
         reviewed_claims = {}
@@ -501,7 +532,10 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             messages = [
                 SystemMessage(content=self.SYSTEM),
                 HumanMessage(content="只局部修订给定正文块，保持科学对象身份和证据边界。不得改写全稿。\n"
-                    + json.dumps({"objective": task.objective, "acceptance": task.acceptance_criteria, "issues": packet.review_issues,
+                    + json.dumps({"objective": task.objective, "acceptance": task.acceptance_criteria,
+                                  "issues": [{key: value for key, value in issue.items()
+                                              if not key.startswith("_") and key not in {"history_before_partial", "reviewed_manuscript"}}
+                                             for issue in packet.review_issues],
                                   "blocks": [b.to_dict() for b in targets], "section_context": neighbors}, ensure_ascii=False)
                     + "\n本批各块可核对的当前命题版本：" + json.dumps(reviewed_claims, ensure_ascii=False)
                     + ("\n对照修正后的推论核查摘要。如原摘要仍相符，返回 abstract_checked=true；如需修订，返回完整的顶层 abstract。原摘要："
@@ -733,6 +767,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             f"研究问题: {packet.main_question or packet.original_request}\n"
             f"全部子问题及回答要求: {json.dumps(packet.research_questions, ensure_ascii=False)}\n"
             f"实际核验目标与开放条件: {json.dumps(claim_basis(packet), ensure_ascii=False)}\n"
+            f"{_pending_checks_prompt(packet)}\n"
             f"可用章节功能: {json.dumps(outline, ensure_ascii=False)}\n"
             "按论证需要安排 4–7 节，保留 introduction、method、result、conclusion 并依序展开。"
             "可将文献比较纳入引言、将边界讨论纳入结果。每节给出切题的标题和论证目的。\n"
@@ -1304,6 +1339,28 @@ def _enrich_registered_sources(sources: list[dict[str, Any]], source_set_ids) ->
     return enriched
 
 
+def _pending_claim_checks(packet: WritingPacket):
+    versions = {row.get("id"): str(row.get("version") or 1) for row in packet.claims}
+    return [row for row in packet.obligations if row.get("required", True) and not row.get("stale")
+            and row.get("status", "open") in {"open", "blocked"}
+            and row.get("claim_id") in versions
+            and versions[row["claim_id"]] == str(row.get("claim_version") or 1)]
+
+
+def _pending_checks_prompt(packet: WritingPacket) -> str:
+    import json
+    pending = _pending_claim_checks(packet)
+    if not pending:
+        return ""
+    return ("未关闭的必检项（按命题版本）：若本段使用相应命题，在 ref_ids 标识命题，"
+            "在同段将具体预测或机制表述为待核验，说明缺少的观测或未排除的解释，"
+            "并设置 needs_check=true。把已核准的代数引理另段陈述。只有真正讨论该项时才在 ref_ids 附义务 ID。\n"
+            + json.dumps([{"claim_id": row["claim_id"], "claim_version": row.get("claim_version") or 1,
+                           "id": row.get("id"), "kind": row.get("kind"),
+                           "statement": clip(str(row.get("statement") or ""), 250)}
+                          for row in pending], ensure_ascii=False))
+
+
 def _section_material(packet: WritingPacket, role: str,
                       sources: list[dict[str, Any]]) -> str:
     """Give each section only the registered evidence it can actually use."""
@@ -1331,6 +1388,8 @@ def _section_material(packet: WritingPacket, role: str,
             **({"surrounding_passage": row["_writer_context"]} if row.get("_writer_context") else {}),
         })
     pieces = []
+    if pending := _pending_checks_prompt(packet):
+        pieces.append(pending)
     if packet.models:
         selection = [{"id": model.get("id"), "name": model.get("name"),
                       "selected": model.get("selected") is True, "claim_id": model.get("claim_id"),
@@ -1383,10 +1442,6 @@ def _section_material(packet: WritingPacket, role: str,
             pieces.append("局限与已登记缺口逐项对应：说明缺口改变哪项判断，及可补做的观测。"
                           "在实际解释该缺口的块 ref_ids 中给出其 id；多个同因缺口可合段。"
                           + json.dumps(packet.research_gaps, ensure_ascii=False))
-        pieces.append("未关闭义务: " + json.dumps([
-            {"status": row.get("status"), "statement": row.get("statement")}
-            for row in packet.obligations if row.get("status", "open") in {"open", "blocked"}
-        ][:12], ensure_ascii=False)[:4500])
     return "\n".join(pieces)
 
 
@@ -1529,6 +1584,7 @@ def finalise_manuscript(manuscript: Manuscript, packet: WritingPacket,
 
     # 内部 claim id 只用于结构化追溯，不得进入读者可见文本。
     known_claims = {str(c["id"]): int(c.get("version") or 1) for c in packet.claims if c.get("id")}
+    pending_claims = {(row["claim_id"], str(row.get("claim_version") or 1)) for row in _pending_claim_checks(packet)}
     manuscript.title = _strip_internal_ids(manuscript.title)
     manuscript.abstract = _strip_internal_ids(manuscript.abstract)
     manuscript.keywords = [_strip_internal_ids(value) for value in manuscript.keywords]
@@ -1549,6 +1605,9 @@ def finalise_manuscript(manuscript: Manuscript, packet: WritingPacket,
                 block.text = re.sub(re.escape(claim_id), "", block.text)
                 text = block.text
         block.text = _strip_internal_ids(block.text)
+        if any(kind == RefKind.claim.value and (ref.id, str(ref.version)) in pending_claims
+               for kind, ref in zip(block.ref_kinds, block.refs)):
+            block.needs_check = True
         text = block.text
         if block.role == BlockRole.claim and not existing:
             # 模型偶尔把“因此可化为…/下一步…”一类过渡推理标成结论块。

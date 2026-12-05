@@ -377,27 +377,33 @@ def _aligned(record: VerificationRecord, claim: Claim) -> bool:
     return True
 
 
-def _pending_disclosure(claim_id: str, blocks: list | None) -> bool:
+def _pending_disclosure_problems(claim_id: str, version: int, blocks: list | None) -> list[str]:
     from src.publication.claims import asserts_completed_proof
 
-    linked = []
+    problems = []
+    found = False
     for block in blocks or []:
         row = block.model_dump(mode='json') if hasattr(block, 'model_dump') else block
-        if any(kind == 'claim' and ref.get('id') == claim_id
-               for kind, ref in zip(row.get('ref_kinds') or [], row.get('refs') or [])):
-            linked.append(row)
-    if not linked:
-        return False  # A global disclaimer cannot qualify an unlocated assertion.
-    for row in linked:
+        refs = [ref for kind, ref in zip(row.get('ref_kinds') or [], row.get('refs') or [])
+                if kind == 'claim' and ref.get('id') == claim_id]
+        if not refs:
+            continue
+        found = True
+        block_id = row.get('block_id') or '未登记位置'
         text = str(row.get('text') or '')
-        if (not row.get('needs_check') or asserts_completed_proof(text)
-                or not re.search(r'待核验|尚未.{0,12}核验|未经.{0,12}核验|未完成.{0,12}核验', text)):
-            return False
+        if any(ref.get('version', 1) != version for ref in refs):
+            problems.append(f"{block_id} 引用的命题版本不符")
+        if not row.get('needs_check'):
+            problems.append(f"{block_id} 缺少待核查标记")
+        if not re.search(r'待核验|尚未.{0,12}核验|未经.{0,12}核验|未完成.{0,12}核验|待检验(?:的)?(?:命题|预测)', text):
+            problems.append(f"{block_id} 未匹配到命题的逐段待核验标识，需复核措辞及命题引用")
+        if asserts_completed_proof(text) or _asserts_experiment_result(text):
+            problems.append(f"{block_id} 未经核准的结论被写入正文（声称完成证明或得到实测结果）")
         for clause in re.split(r'[。！？；\n]', text):
             for match in re.finditer(r'(?:已|已经)(?:证明|证实|核验)|定理成立', clause):
                 if not re.search(r'不(?:能|得|可)?|并非|未', clause[max(0, match.start()-10):match.start()]):
-                    return False
-    return True
+                    problems.append(f"{block_id} 未经核准的结论被写入正文（声称已证实）")
+    return list(dict.fromkeys(problems)) if found else ["没有可定位的命题正文块"]
 
 
 def delivery_gate(manuscript: str, snapshot: ResearchSnapshot,
@@ -423,10 +429,12 @@ def delivery_gate(manuscript: str, snapshot: ResearchSnapshot,
             continue  # History is retained, but only the current version governs delivery.
         if obligation.required and obligation.status in (ObligationStatus.open, ObligationStatus.blocked) \
                 and obligation.claim_id in mapped:
-            if _pending_disclosure(obligation.claim_id, blocks):
+            problems = _pending_disclosure_problems(obligation.claim_id, obligation.claim_version, blocks)
+            if not problems:
                 unresolved.append(f"未关闭义务 {obligation.id} 已作为待核验候选披露，仍不构成已证结论")
             else:
-                reasons.append(f"未关闭义务 {obligation.id} 的结论被写入正文")
+                reasons.append(f"未关闭义务 {obligation.id} 对应 {obligation.claim_id} v{obligation.claim_version}，"
+                               + "；".join(problems))
 
     # 正文不得把"证明计划"当作"已完成证明"陈述
     if snapshot.attempts:

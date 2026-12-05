@@ -109,8 +109,8 @@ def _review_recovery(state, task_order, manuscript):
     if last < 0 or state.results[task_order[last]].payload.get("semantic_reviewed"):
         return None, ""
     latest = state.results[task_order[last]].payload
-    if latest.get("partial_revision_ready"):
-        return None, ""
+    if latest.get("partial_revision_ready"):  # Saved runs may carry the old handoff marker.
+        return None, _incomplete_review_reason(latest)
     if latest.get("recovery_blocked"):
         return None, str(latest.get("recovery_required") or "审阅服务不可用，需要外部恢复后继续")
     from src.publication.manuscript_state import manuscript_identity
@@ -127,6 +127,12 @@ def _review_recovery(state, task_order, manuscript):
                      hints={"review_recovery_for": identity["content_hash"]}), ""
 
 
+def _incomplete_review_reason(verdict):
+    coverage = verdict.get("review_coverage") or {}
+    progress = f"（已核准 {coverage['completed']}/{coverage['total']} 批）" if coverage.get("total") else ""
+    return f"全文审阅未完成{progress}，保留当前版本、已登记意见和待补审页"
+
+
 def _review_before_delivery(state, task_order, max_revisions, max_rounds, remaining_budget=None):
     """A failed current review gets a bounded repair or an explicit partial reason."""
     reviews = [(tid, state.results[tid]) for tid in task_order if tid in state.results
@@ -135,8 +141,9 @@ def _review_before_delivery(state, task_order, max_revisions, max_rounds, remain
         return None, ""
     review_id, result = reviews[-1]
     verdict = result.payload
-    partial_ids = set(verdict.get("partial_finding_ids") or []) if verdict.get("checkpoint_repair_stalled") else set()
-    if verdict.get("accepted") or not (verdict.get("semantic_reviewed") or partial_ids):
+    if (verdict.get("review_coverage") or {}).get("status") == "incomplete" or verdict.get("checkpoint_repair_stalled"):
+        return None, _incomplete_review_reason(verdict)
+    if verdict.get("accepted") or not verdict.get("semantic_reviewed"):
         return None, ""
     if state.review_revisions >= max_revisions:
         return None, "审阅未通过；已达到修订次数上限，保留未解决问题"
@@ -151,8 +158,7 @@ def _review_before_delivery(state, task_order, max_revisions, max_rounds, remain
     if any((row.get("hints") or {}).get("review_task_id") == review_id for row in state.plan.tasks):
         return None, "审阅未通过；本轮修订已尝试但仍有未解决问题"
     from src.agents.review import repair_owner
-    issues = [issue for issue in result.issues if repair_owner(issue) == "writing"
-              and (verdict.get("semantic_reviewed") or issue.issue_id in partial_ids)]
+    issues = [issue for issue in result.issues if repair_owner(issue) == "writing"]
     if not issues:
         return None, "审阅未通过；剩余问题需补充科学依据或修正模型，不能靠文字修订解决"
     attempts: dict[str, int] = {}
@@ -655,7 +661,7 @@ class TeamRun:
         closing = closing and any(row.get("agent") == "writing" for row in state.plan.tasks)
         if not resumable and decision.decision in {
                 DecisionKind.dispatch, DecisionKind.deliver, DecisionKind.stop_with_report}:
-            writer_pos, review_pos, written = _review_positions(state.results, self.outcome.task_order)
+            writer_pos, _, written = _review_positions(state.results, self.outcome.task_order)
             manuscript = self._latest_manuscript() or written
             final_review = _final_review_task(state.results, self.outcome.task_order, manuscript)
             review_retry, review_stop = _review_recovery(state, self.outcome.task_order, manuscript)
@@ -668,13 +674,6 @@ class TeamRun:
                                   for row in state.plan.tasks)
             if review_stop:
                 decision = SupervisorDecision(decision=DecisionKind.stop_with_report, reason=review_stop)
-            elif (final_review is None and review_pos >= 0 and
-                  state.results[self.outcome.task_order[review_pos]].payload.get("partial_revision_ready")):
-                revision, reason = _review_before_delivery(state, self.outcome.task_order,
-                    self.max_review_revisions, self.max_rounds, self.runtime.run_budget)
-                decision = (SupervisorDecision(decision=DecisionKind.dispatch, tasks=[revision],
-                            reason="修订已核准页的问题，再对新版本进行独立审阅") if revision else
-                            SupervisorDecision(decision=DecisionKind.stop_with_report, reason=reason))
             elif review_retry and review_capacity:
                 decision = SupervisorDecision(decision=DecisionKind.stop_with_report,
                                               reason=review_capacity)
@@ -789,20 +788,13 @@ class TeamRun:
                 if result.pending_resume:
                     if self._recover_checkpoint_task(task, result, state) or self._recover_network_task(task,result,state):
                         return True
-                    if result.payload.get("checkpoint_repair_stalled") and not self.cancel.cancelled:
-                        revision, _ = _review_before_delivery(state, self.outcome.task_order,
-                            self.max_review_revisions, self.max_rounds, self.runtime.run_budget)
-                        if revision:
-                            result.payload.update(pending_resume=False, partial_revision_ready=True)
-                            self.save_state()
-                            break
                     if self.cancel.cancelled:
                         self._finish(state,self.cancel.reason or '用户停止',status='stopped')
                         return False
-                    self._finish(state, str(result.payload.get("deferred_reason") or
-                                            "任务未完成，保留已有成果（可恢复）")
-                                 + '；可在同一会话继续未完成任务',
-                                 status=TaskStatus.partial.value)
+                    reason = result.payload.get("deferred_reason") or "任务未完成，保留已有成果（可恢复）"
+                    if task.agent == "review" and result.payload.get("checkpoint_repair_stalled"):
+                        reason = _incomplete_review_reason(result.payload) + "。" + str(reason)
+                    self._finish(state, str(reason) + '；可在同一会话继续未完成任务', status=TaskStatus.partial.value)
                     return False
                 if task.agent == "review" and result.payload.get("recovery_required"):
                     if result.payload.get("recovery_blocked"):
@@ -979,7 +971,8 @@ class TeamRun:
                 "current": _review_matches_manuscript(self.loop.results, self.outcome.task_order,
                                                        self._latest_manuscript())}
             self.outcome.delivery = apply_review_gate(self.outcome.delivery, review)
-            if not review["current"] and not any(r.pending_resume for r in self.loop.results.values()):
+            if (not review["current"] and not self.outcome.stop_reason.startswith("运行总预算已耗尽")
+                    and not any(r.pending_resume for r in self.loop.results.values())):
                 self.outcome.stop_reason = review["recovery_required"] or "研究已封存，最后一版稿件未复审"
         self.outcome.unresolved_report["delivery"] = dict(self.outcome.delivery)
         if not self.outcome.delivery["accepted"]:
@@ -1672,6 +1665,9 @@ class TeamRun:
         self._clock_started = None
         if isinstance(payload.get("run_budget"), dict):
             self.runtime.run_budget = RunBudget.model_validate(payload["run_budget"])
+        elif "run_budget" in payload and payload["run_budget"] is None:
+            # Explicitly unbounded older runs keep the budget recorded at launch.
+            self.runtime.run_budget = None
         if isinstance(payload.get("supervisor_usage"), dict):
             self._supervisor_usage = UsageRecord.model_validate(payload["supervisor_usage"])
         self.max_review_revisions = int(payload.get(

@@ -169,6 +169,47 @@ def test_stop_interrupts_network_and_exports_committed_draft(tmp_path, monkeypat
         store.close()
 
 
+def test_active_time_budget_seals_current_draft_and_measured_coverage(monkeypatch, tmp_path):
+    from pathlib import Path
+    from src import config
+    from src.agents.protocol import RunBudget, TaskBudget
+    from src.agents.supervisor import ResearchBrief, TeamPlan
+    from src.graph.research_graph import TeamRun, TeamLoopState
+    from src.graph.team_session import TeamSession
+    from src.publication.manuscript_state import manuscript_identity
+    from src.publication.schemas import Block, Manuscript, Section
+    from src.research.progress import append_run_event, write_review_plan
+    from src.research.task_store import TaskStore
+
+    monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    scope = dict(project_id="p", problem_id="q", run_id="r")
+    store = TaskStore("p", db_path=str(tmp_path / "state.sqlite"))
+    try:
+        team = TeamRun(**scope, run_budget=RunBudget(total=TaskBudget(max_seconds=60)), task_store=store)
+        brief = ResearchBrief(main_question="研究", project_id="p", problem_id="q", deliverables=["full_paper"])
+        team.loop = TeamLoopState(brief=brief, plan=TeamPlan())
+        team.outcome.brief, team.outcome.plan = brief, team.loop.plan
+        draft = Manuscript(title="累计时间上限", sections=[Section(heading="结果", blocks=[Block(text="已写入的内容。")])])
+        store.store.put("manuscript", draft.manuscript_id, {**draft.to_dict(), "_scope": scope})
+        identity = manuscript_identity(draft.to_dict())
+        write_review_plan(**scope, plan={"signature": "s", "reviewed_manuscript": identity,
+            "pages": [{"batch_id": key, "kind": "content"} for key in ("a", "b")]})
+        append_run_event(**scope, kind="review_batch_completed", payload={"signature": "s", "batch_id": "a"})
+        team._elapsed_base = 61
+        assert not team.step() and "运行总预算已耗尽" in team.outcome.stop_reason
+        def compile_local(_path, workdir):
+            (Path(workdir) / "manuscript.pdf").write_bytes(b"%PDF-1.7\n" + b"x" * 2048)
+            return True, "Output written"
+        monkeypatch.setattr("src.publication.compiler.compile_latex", compile_local)
+        package = TeamSession(team).export()
+        manifest = json.loads((package / "manifest.json").read_text("utf8"))
+        assert manifest["compilation_status"] == "ok" and not manifest["delivery_accepted"]
+        assert manifest["review"]["score"] is None and manifest["review"]["review_coverage"]["completed"] == 1
+        assert "预算" in manifest["delivery_level"] and "1/2" in (package / "manuscript.tex").read_text("utf8")
+    finally:
+        store.close()
+
+
 def test_stop_during_first_review_measures_only_certified_pages_in_current_plan(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from src.graph.team_session import _stopped_review
