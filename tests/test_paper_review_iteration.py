@@ -300,7 +300,8 @@ def test_patch_records_revision_log_with_issue_ids_and_changed_blocks():
 
     prior = Manuscript(sections=[Section(heading="方法", blocks=[Block(block_id="b1", text="旧文")])])
     packet = WritingPacket(prior_manuscript=prior.to_dict(),
-                           review_issues=[{"issue_id": "i1", "summary": "更换引用"}])
+                           review_issues=[{"issue_id": "i1", "summary": "更换引用",
+                                           "affected_refs": [{"id": "b1", "kind": "block"}]}])
     task = AgentTask(agent="writing", objective="修订", hints={"review_cycle": True,
                                                               "focus_blocks": ["b1"]})
     response = SimpleNamespace(content=json.dumps({"blocks": [{"block_id": "b1", "text": "新文"}]}))

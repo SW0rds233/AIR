@@ -575,9 +575,11 @@ class ReviewAgent(AgentBase):
                     "signature": signature, **result.metrics})
 
         spent_calls = usage.llm_calls
-        def run_phase(entries):
+        def run_phase(entries, workers=None):
             nonlocal recovery_reason, recovery_blocked, stop_calls, spent_calls
-            pages = dispatch_pages(entries, task=task, usage=usage, workers=config.REVIEW_PARALLELISM,
+            # 跨章节补页数量少、要以整稿为输入: 串行执行, 顺序与费用都可预测。
+            pages = dispatch_pages(entries, task=task, usage=usage,
+                                   workers=workers or config.REVIEW_PARALLELISM,
                                    review=review_page, on_complete=on_complete, stop_calls=stop_calls,
                                    previous_attempts=spent_calls)
             spent_calls += sum(page.spent_calls for page in pages)
@@ -612,7 +614,7 @@ class ReviewAgent(AgentBase):
             planned.extend(batch.key for batch, _ in followups)
             followups_built = True
             publish_plan()
-            run_phase(followups)
+            run_phase(followups, workers=1)
         complete = bool(content) and followups_built and not failed and len(completed) == len(pending)
         coverage = {"status": "complete" if complete else "incomplete", "signature": signature,
             "by_kind": {kind: {"total": sum(b.kind == kind for b, _ in pending),
