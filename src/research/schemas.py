@@ -645,6 +645,7 @@ class SourceEvidence(PublicationMetadata):
     support: SupportKindOfEvidence = SupportKindOfEvidence.insufficient
     support_reason: str = ""
     support_scope: Literal["claim", "mechanism_link", "parameter_assumption"] = "claim"
+    scope_relation: SupportKindOfEvidence | None = None  # Direct verdict on this local target, when recorded.
     supported_target: str = ""
     supported_link: str = ""
     condition_notes: list[str] = Field(default_factory=list)
@@ -712,6 +713,8 @@ class EvidenceLink(BaseModel):
     condition_match: bool = False
     condition_notes: str = ""
     support_scope: Literal["claim", "mechanism_link", "parameter_assumption"] = "claim"
+    scope_relation: SupportKindOfEvidence | None = None
+    assessment_target: str = ""
     supported_link: str = ""
     supported_target: str = ""
     scope_conditions: list[str] = Field(default_factory=list)

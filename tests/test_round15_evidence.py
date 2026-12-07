@@ -18,7 +18,8 @@ def test_partial_verdict_about_a_whole_claim_cannot_hide_its_evidence_gap():
     snapshot = ResearchSnapshot(project_id="p", claims=claims, evidence=[partial, whole])
     gap = theory_validity_gate(claims, [], [], [], snapshot).unresolved
     assert not partial.content_supports and grade_evidence([partial]).value == "unsupported"
-    assert whole.content_supports and any("a v1" in msg and "整条支持为 0/2" in msg for msg in gap)
+    assert whole.content_supports and any("a v1" in msg and "整条支持为 0 条" in msg
+                                          and "全库记录 2，绑定当前版本 1" in msg for msg in gap)
     assert not any("b v1" in msg and "整条支持为 0" in msg for msg in gap)
 
 
@@ -65,5 +66,5 @@ def test_formal_result_retains_its_proof_and_discloses_missing_application_evide
     snapshot = ResearchSnapshot(project_id="p", claims=[claim], evidence=[partial])
     with ResearchStore("p", tmp_path / "store.sqlite") as store:
         result = assess_delivery(store, project_id="p", problem_id="q", run_id="r", snapshot=snapshot)
-    assert any("现实应用 c v1" in msg and "0/1" in msg and "局部支持 1" in msg for msg in result.unresolved)
+    assert any("现实应用 c v1" in msg and "整条支持为 0 条" in msg and "局部支持 1" in msg for msg in result.unresolved)
     assert snapshot.claims[0].status.value == "supported"

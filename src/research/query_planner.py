@@ -161,8 +161,9 @@ def choose_queries(planned: list[Query], selected: list[str], limit: int) -> lis
     chosen = pool[:ceiling]
     essential: list[str] = []
     chinese = next((q.text for q in planned if q.angle == "chinese_terms"), "") or next(
-        (q.text for q in planned if re.search(r"[\u4e00-\u9fff]", q.text)), "")
-    english = next((q.text for q in planned if q.angle == "terminology"), "")
+        (q for q in pool if re.search(r"[\u4e00-\u9fff]", q)), "")
+    english = next((q.text for q in planned if q.angle == "terminology"), "") or next(
+        (q for q in pool if re.search(r"[a-zA-Z]{3}", q) and not re.search(r"[\u4e00-\u9fff]", q)), "")
     abbreviation = next((q.text for q in planned if q.angle == "abbreviation"), "")
     if chinese and ceiling >= 2:
         essential.append(chinese)
@@ -172,8 +173,12 @@ def choose_queries(planned: list[Query], selected: list[str], limit: int) -> lis
         essential.append(abbreviation)
     protected: set[str] = set()
     for query in essential:
-        if query in chosen:
-            protected.add(query)
+        # A concrete query that already contains the mapped terminology covers
+        # that language. Do not replace it with a less specific standalone term.
+        covered = next((q for q in chosen if query.casefold() in q.casefold()
+                        and (query != english or not re.search(r"[\u4e00-\u9fff]", q))), "")
+        if covered:
+            protected.add(covered)
             continue
         if len(chosen) < ceiling:
             chosen.append(query)
@@ -184,6 +189,13 @@ def choose_queries(planned: list[Query], selected: list[str], limit: int) -> lis
                 chosen[replacement] = query
         protected.add(query)
     return list(dict.fromkeys(chosen))
+
+
+def search_terms_for_target(statement: str) -> str:
+    """Translate a registered chain into query text while retaining its original target elsewhere."""
+    text = re.sub(r"^\s*(?:[A-Za-z]\d+\s*[:：]|需原文核对\s*[:：])\s*", "", statement)
+    text = re.sub(r"[（(](?:用于|待核对|[^()（）]*?未评估)[^()（）]*[）)]\s*$", "", text)
+    return _clean(re.sub(r"\s*(?:→|->|⇒)\s*", " ", text))[:180]
 
 
 def plan_queries(contract: ProblemContract | None = None, *, goal: str = "",

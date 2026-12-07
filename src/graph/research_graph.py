@@ -1252,6 +1252,10 @@ class TeamRun:
                 # Review/patch the actual current text and tables, never a truncated copy.
                 return rows[-1:]
             if kind == "evidence":
+                if task and task.agent == "evidence" and task.hints.get("assess_registered"):
+                    # The local reader ranks all run-scoped passages against its target,
+                    # then bounds the selected inputs before invoking the model.
+                    return slim_object_rows(rows, limit=len(rows), text_limit=6000)
                 manuscripts = projected('manuscript')
                 cited = {ref.get("id") for manuscript in manuscripts[-1:]
                          for section in manuscript.get("sections", []) for block in section.get("blocks", [])
@@ -1303,7 +1307,12 @@ class TeamRun:
                      for row in self.loop.plan.tasks
                      if row.get("task_id") in self.loop.results
                      and (row.get("hints") or {}).get("verification_only")}
-        for claim in object_rows(store, "claim", run_id=self.run_id):
+        claims = object_rows(store, "claim", run_id=self.run_id, limit=None)
+        versions = {row["id"]: row.get("version", 1) for row in claims}
+        self.loop.open_needs = [need for need in self.loop.open_needs if not (
+            (need.hints.get("assess_registered") or need.hints.get("evidence_followup"))
+            and need.hints.get("claim_version") != versions.get(need.hints.get("claim_id")))]
+        for claim in claims:
             applied = is_applied_assertion(claim)
             if not applied and (not claim.get("formal_spec") or claim.get("statement_role") != "assertion"):
                 continue

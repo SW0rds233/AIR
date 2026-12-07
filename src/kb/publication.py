@@ -24,9 +24,23 @@ def relevance_score(paper, query):
     terms = tokens(query)
     if not terms:
         return 0.0
-    title = tokens(paper.get("title"))
-    body = tokens(paper.get("abstract"))
-    return (2 * len(terms & title) + len(terms & body)) / (3 * len(terms))
+    def overlap(text):
+        text = str(text or "")
+        words = tokens(text)
+        score = 0.
+        for term in terms:
+            if term in words:
+                score += 1.
+            elif re.fullmatch(r"[\u4e00-\u9fff]+", term):
+                if term in text:
+                    score += 1.
+                elif len(term) >= 6:
+                    # A whole Chinese mechanism sentence often has no spaces.
+                    # Partial three-character spans can rank a reading, never certify it.
+                    spans = {term[i:i + 3] for i in range(len(term) - 2)}
+                    score += sum(span in text for span in spans) / len(spans)
+        return score
+    return (2 * overlap(paper.get("title")) + overlap(paper.get("abstract") or paper.get("excerpt"))) / (3 * len(terms))
 
 
 def candidate_priority(paper, query, *, current_year=None):

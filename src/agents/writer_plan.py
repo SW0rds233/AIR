@@ -203,17 +203,19 @@ def rank_sources(rows: list[dict[str, Any]], limit: int = 20,
         if key and key not in unique:
             unique[key] = dict(row)
             assessments = []
-            selected_passage = (row.get('location') or row.get('locator'), row.get('excerpt'))
             for other in by_document.get(key, []):
                 assessment = {field: other.get(field) for field in (
                     'claim_id', 'claim_version', 'support_scope', 'supported_link', 'supported_target',
-                    'condition_notes', 'support_reason', 'source_material_fingerprint') if other.get(field)}
+                    'scope_relation', 'assessment_target', 'condition_notes', 'support_reason',
+                    'source_material_fingerprint') if other.get(field)}
                 assessment['relation'] = other.get('relation') or other.get('support')
                 locator = other.get('location') or other.get('locator')
                 assessment['locator'] = locator
-                if (other.get('reviewer') in {'llm', 'human'} and other.get('source_material_fingerprint')
-                        and (locator, other.get('excerpt')) != selected_passage):
-                    assessment['quote'] = str(other.get('support_evidence') or other.get('excerpt') or '')[:600]
+                if other.get('reviewer') in {'llm', 'human'} and locator:
+                    if other.get('support_evidence'):
+                        assessment['quote'] = other['support_evidence']
+                    elif other.get('excerpt') and other.get('excerpt') != row.get('excerpt'):
+                        assessment['excerpt'] = str(other['excerpt'])[:600]
                 if assessment not in assessments:
                     assessments.append(assessment)
             unique[key]['_support_assessments'] = assessments

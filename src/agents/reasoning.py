@@ -118,6 +118,7 @@ class ReasoningAgent(AgentBase):
   不得把综述、检索进度或写作建议注册成需要证明的科学命题。
   多环节机制先拆成每条只含一个因果箭头的小命题，逐环登记支持与迁移条件；
   整条作用链通过 dependencies 引用小命题，不能用某一环的证据证明全链。
+  从可定位引文提取带研究对象和适用条件的观察；将迁移到其他对象、地区或应用场景所需的前提单列为待核目标。
   自定义量的等式仅表示定义；真实量的乘法分解需声明假设和量纲，不得冒充恒等式。
   定义与其后续性质必须分成不同命题。定义声明全部函数名和形参，指示函数可写
   1[coverage(v,t)=1 ∧ R_avail(v,t)>=D(v,t)]；该检查只核对编码，不证明经验适用性。
@@ -222,10 +223,7 @@ class ReasoningAgent(AgentBase):
                 f"# 预期收益\n{task.expected_gain or '(未声明)'}\n"
                 f"# 建议策略\n{strategy}\n"
                 f"# 可用证据\n"
-                + "\n".join(f"- {clip(str(s.get('locator', '')) , 40)} | "
-                            f"{clip(str(s.get('title', '')), 120)} | "
-                            f"{s.get('relation', 'insufficient')}"
-                            for s in (context.objects.get("evidence") or [])[:15])
+                + _reasoning_passages(task, context)
                 + f"\n# 上下文\n{context_summary(context)}"
             )
             if rejected_candidate:
@@ -1250,6 +1248,45 @@ def _statement_for(task: AgentTask, context: ContextPack) -> str:
     if str(context.request or "").strip():
         return str(context.request).strip()
     return task_intent(task)
+
+
+def _reasoning_passages(task: AgentTask, context: ContextPack) -> str:
+    """Show the observations from which a scoped assertion can actually be formulated."""
+    import json
+    from src.kb.text_quality import source_text_issues
+    from src.research.evidence import quote_is_locatable
+    from src.research.snapshot import _evidence_of
+
+    versions = {c.get("id"): c.get("version", 1) for c in context.objects.get("claim") or []}
+    focus = task.hints.get("claim_id")
+    passages = {}
+    for row in context.objects.get("evidence") or []:
+        if not row.get("excerpt") or source_text_issues(row):
+            continue
+        try:
+            item = _evidence_of(row)
+        except ValidationError:
+            continue
+        if not (item.location or item.page):
+            continue
+        judged = (item.reviewer in {"llm", "human"} and versions.get(item.claim_id) == item.claim_version
+                  and quote_is_locatable(item, item.support_evidence))
+        observation = {"source_id": item.source_id, "title": item.title, "locator": item.location or item.page,
+                       "passage": clip(item.support_evidence if judged else item.excerpt, 450)}
+        if judged:
+            observation.update(claim_id=item.claim_id, claim_version=item.claim_version, relation=item.support.value,
+                               scope=item.support_scope, target=item.supported_link or item.supported_target,
+                               scope_relation=item.scope_relation.value if item.scope_relation else None,
+                               conditions=item.condition_notes)
+        else:
+            observation["status"] = "候选原文，尚无此版本可定位的关系判定"
+        key = (item.source_id, item.location, observation["passage"], observation.get("claim_id"),
+               observation.get("scope"), observation.get("target"))
+        priority = (not (judged and item.claim_id == focus), not judged,
+                    item.support.value not in {"supports", "partially_supports", "contradicts"})
+        passages.setdefault(key, (priority, observation))
+    ordered = sorted(passages.values(), key=lambda pair: pair[0])
+    return json.dumps([row for _, row in ordered[:12]], ensure_ascii=False)
 
 
 def _research_text(context: ContextPack) -> str:

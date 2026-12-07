@@ -397,12 +397,22 @@ class KnowledgeService:
             existence_verified=bool(doc.get("existence_verified")),
         )
 
-    def document_ref(self, doc_id: str) -> SourceRef | None:
-        """读取本轮已命中的文档，无需对同一命中再做关键词匹配。"""
+    def document_ref(self, doc_id: str, *, query: str = "") -> SourceRef | None:
+        """Open a known document, or locate the requested topic inside that document."""
         doc = self._store.get_document(doc_id) if self._store else None
         if not doc:
             return None
-        chunks = self._store.get_chunks(doc_id, limit=1)
+        from src.kb.passages import abstract_offset, passage_rank, passage_terms
+
+        terms = passage_terms(query)
+        abstract = str(doc.get("abstract") or "")
+        offset = abstract_offset(abstract, terms)
+        excerpt = abstract[offset:offset + 600]
+        chunks = self._store.get_chunks(doc_id, limit=0 if query else 1)
+        if chunks and query:
+            best = max(chunks, key=lambda row: passage_rank(row["text"], terms, row.get("heading", "")))
+            rank = passage_rank(best["text"], terms, best.get("heading", ""))
+            chunks = [best] if rank[1] > 0 and rank >= passage_rank(excerpt, terms) else []
         if chunks:
             chunk = chunks[0]
             start, end = int(chunk.get("char_start", -1)), int(chunk.get("char_end", -1))
@@ -412,12 +422,11 @@ class KnowledgeService:
                              locator=f"p{page} chars {start}-{end}" if page else f"chars {start}-{end}",
                              page=page, char_start=start, char_end=end, kind="chunk", topic=self.topic,
                              doi=doc.get("doi", ""), year=str(doc.get("year", "")))
-        abstract = str(doc.get("abstract") or "")[:600]
-        locator = (f"abstract chars 0-{len(abstract)}" if abstract else
+        locator = (f"abstract chars {offset}-{offset + len(excerpt)}" if excerpt else
                    f"metadata: {doc.get('doi') or doc.get('url') or doc_id}")
-        return self._doc_ref({"doc_id": doc_id, "text": abstract, "locator": locator,
-                              "char_start": 0 if abstract else -1,
-                              "char_end": len(abstract) if abstract else -1}, doc)
+        return self._doc_ref({"doc_id": doc_id, "text": excerpt, "locator": locator,
+                              "char_start": offset if excerpt else -1,
+                              "char_end": offset + len(excerpt) if excerpt else -1}, doc)
 
     def _doc_ref(self, item: dict, doc: dict) -> SourceRef:
         from src.utils.file_utils import get_timestamp
@@ -486,7 +495,8 @@ class KnowledgeService:
                 return exact
 
         needle = (ref.excerpt or "").strip()
-        located = self._store.locate(doc_id, needle) if needle else {}
+        abstract_ref = ref.locator.startswith("abstract chars ")
+        located = self._store.locate(doc_id, needle) if needle and not abstract_ref else {}
         if located.get("match_scope") == "section":
             section = next((s for s in self._store.get_sections(doc_id)
                             if s["idx"] == located["section_index"]), None)
@@ -508,11 +518,13 @@ class KnowledgeService:
         # offsets and lowercased search snippets are not source quotations.
         doc = self._store.get_document(doc_id) or {}
         abstract = str(doc.get("abstract") or "")
-        excerpt = abstract[:limit]
+        start = ref.char_start if abstract_ref and ref.char_start >= 0 and ref.excerpt and (
+            abstract.startswith(ref.excerpt, ref.char_start)) else 0
+        excerpt = abstract[start:start + limit]
         return {"text": excerpt, "page": 0,
-                "locator": f"abstract chars 0-{len(excerpt)}" if excerpt else f"metadata: {doc_id}",
-                "source_id": doc_id, "section_heading": "", "char_start": 0 if excerpt else -1,
-                "char_end": len(excerpt) if excerpt else -1, "truncated": len(abstract) > limit,
+                "locator": f"abstract chars {start}-{start+len(excerpt)}" if excerpt else f"metadata: {doc_id}",
+                "source_id": doc_id, "section_heading": "", "char_start": start if excerpt else -1,
+                "char_end": start + len(excerpt) if excerpt else -1, "truncated": len(excerpt) < len(abstract),
                 "failure": "未定位到匹配的全文；仅可核对已登记摘要" if excerpt else "仅检索到书目信息，未定位到可读原文"}
 
     # 解析来源真实性

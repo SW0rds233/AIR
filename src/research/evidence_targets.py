@@ -37,8 +37,12 @@ def target_coverage(claim, rows: list[dict]) -> dict:
             status = "conflicting" if support and contradict else "supported" if support else "contradicted" if contradict else "missing"
             items.append({"target_key": stable_id("target", claim.id, claim.version, scope, statement),
                           "scope": scope, "statement": statement, "status": status,
+                          "scope_relations": sorted({row["scope_relation"] for row in matched if row.get("scope_relation")}),
                           "source_ids": list(dict.fromkeys(row.get("source_id") or row.get("id") for row in matched))})
     return {"total": len(items), "supported": sum(row["status"] == "supported" for row in items),
+            "directly_supported": sum(row["status"] == "supported" and "supports" in row["scope_relations"] for row in items),
+            "partially_supported": sum(row["status"] == "supported" and "supports" not in row["scope_relations"]
+                                       and "partially_supports" in row["scope_relations"] for row in items),
             "contradicted": sum(row["status"] in {"contradicted", "conflicting"} for row in items),
             "missing": sum(row["status"] == "missing" for row in items), "items": items}
 
@@ -62,11 +66,15 @@ def evidence_link(claim_id: str, claim_version: int, row: dict, *, reviewer: str
                 or (scope != "claim" and (not target or not conditions))):
             relation = "insufficient"
     fingerprint = row.get("source_material_fingerprint") or material_fingerprint(row)
+    requested = str(row.get("assessment_target") or "")
     return EvidenceLink(
-        id=stable_id("lnk", claim_id, claim_version, source_id, scope, target, fingerprint),
+        id=stable_id("lnk", claim_id, claim_version, source_id, scope, target, fingerprint,
+                     *([requested] if requested and requested != target else [])),
         claim_ref=ObjectRef(id=claim_id, version=claim_version),
         source_ref=ObjectRef(id=source_id, version=int(row.get("version") or 1)),
         relation=relation, support_scope=scope,
+        assessment_target=requested,
+        scope_relation=row.get("scope_relation") if relation != "insufficient" and scope != "claim" else None,
         supported_link=str(row.get("supported_link") or ""),
         supported_target=str(row.get("supported_target") or ""),
         scope_conditions=conditions, source_material_fingerprint=fingerprint,

@@ -48,4 +48,4 @@ def test_retrieval_plan_and_query_focus_on_registered_question_without_llm():
     plan = EvidenceAgent().plan_retrieval(task, ctx, runtime, UsageRecord())
     assert _query_of(task, ctx) == "业务需要何种通信技术？"
     assert plan["evidence_targets"][0]["question_id"] == "q-technical"
-    assert plan["queries"][0]["text"] == "通信时延与可用性的测量依据"
+    assert plan["queries"][0]["text"] == "业务需要何种通信技术？"
