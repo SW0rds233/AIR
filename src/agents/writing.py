@@ -1391,11 +1391,15 @@ def _section_material(packet: WritingPacket, role: str,
     if pending := _pending_checks_prompt(packet):
         pieces.append(pending)
     if packet.models:
+        from src.research.modeling import conditional_frameworks_for
+        frameworks = set(conditional_frameworks_for(packet.models, packet.research_questions).values())
         selection = [{"id": model.get("id"), "name": model.get("name"),
                       "selected": model.get("selected") is True, "claim_id": model.get("claim_id"),
+                      "conditional_framework": model.get("id") in frameworks,
                       "claim_version": model.get("claim_version"), "source_refs": model.get("source_refs") or []}
                      for model in packet.models[:10]]
-        pieces.append("模型比较记录（selected 为 false 的模型仅可作为候选讨论）："
+        pieces.append("模型比较记录。conditional_framework=true 表示按列明的假设选作条件分析框架，"
+                      "请写明适用域、选择理由与待检验条件。该选择不提供经验支持；其他未选模型仅作候选讨论。"
                       + json.dumps(selection, ensure_ascii=False))
     if role in {"result", "conclusion", "revision"}:
         pieces.append("命题陈述与实际检验的目标逐项对应（只有 checked 中的算式可归于核验）。"
@@ -1584,7 +1588,13 @@ def finalise_manuscript(manuscript: Manuscript, packet: WritingPacket,
 
     # 内部 claim id 只用于结构化追溯，不得进入读者可见文本。
     known_claims = {str(c["id"]): int(c.get("version") or 1) for c in packet.claims if c.get("id")}
-    pending_claims = {(row["claim_id"], str(row.get("claim_version") or 1)) for row in _pending_claim_checks(packet)}
+    from src.publication.claims import discloses_pending_claim, pending_claim_note
+    pending_claims: dict[tuple[str, int], set[str]] = {}
+    obligation_claims = {}
+    for obligation in _pending_claim_checks(packet):
+        claim_ref = (obligation["claim_id"], int(obligation.get("claim_version") or 1))
+        pending_claims.setdefault(claim_ref, set()).add(str(obligation.get("kind") or ""))
+        obligation_claims[(obligation.get("id"), int(obligation.get("version") or 1))] = claim_ref
     manuscript.title = _strip_internal_ids(manuscript.title)
     manuscript.abstract = _strip_internal_ids(manuscript.abstract)
     manuscript.keywords = [_strip_internal_ids(value) for value in manuscript.keywords]
@@ -1605,9 +1615,20 @@ def finalise_manuscript(manuscript: Manuscript, packet: WritingPacket,
                 block.text = re.sub(re.escape(claim_id), "", block.text)
                 text = block.text
         block.text = _strip_internal_ids(block.text)
-        if any(kind == RefKind.claim.value and (ref.id, str(ref.version)) in pending_claims
-               for kind, ref in zip(block.ref_kinds, block.refs)):
+        claim_refs = {(ref.id, ref.version) for kind, ref in zip(block.ref_kinds, block.refs)
+                      if kind == RefKind.claim.value}
+        for kind, ref in list(zip(block.ref_kinds, block.refs)):
+            parent = obligation_claims.get((ref.id, ref.version)) if kind == RefKind.obligation.value else None
+            if parent and parent not in claim_refs:
+                block.add_ref(RefKind.claim.value, ObjectRef(id=parent[0], version=parent[1]))
+                claim_refs.add(parent)
+                existing.add(parent[0])
+        pending_kinds = {kind for key in claim_refs for kind in pending_claims.get(key, ())}
+        block.pending_disclosure = ""
+        if pending_kinds:
             block.needs_check = True
+            if not discloses_pending_claim(block.text):
+                block.pending_disclosure = pending_claim_note(pending_kinds, packet.output_language)
         text = block.text
         if block.role == BlockRole.claim and not existing:
             # 模型偶尔把“因此可化为…/下一步…”一类过渡推理标成结论块。
@@ -2148,6 +2169,8 @@ def render_markdown(manuscript: Manuscript, *,
                 lines.append(text)
                 lines.append("")
             lines.extend(table)
+            if block.pending_disclosure:
+                lines.extend([block.pending_disclosure, ""])
             # Formula/table-only blocks need the same trace anchors as paragraphs.
             lines.append(f"<!-- block:{block.block_id} -->")
             lines.append("")

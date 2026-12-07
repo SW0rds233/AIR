@@ -130,7 +130,7 @@ export function renderCapabilityCard(d: any): string {
   }).join('');
 
   const modelRows = models.map((m: any) => '<tr><td class="mono">' + wbEsc(m.id) + ' v' + wbEsc(m.version) +
-    '</td><td>' + wbEsc(m.name) + '</td><td>' + (m.selected ? '已选' : '候选') + '</td>' +
+    '</td><td>' + wbEsc(m.name) + '</td><td>' + (m.selected ? '已选' : m.conditional_framework ? '已选作条件分析框架' : '候选') + '</td>' +
     '<td>' + wbEsc(String(m.sources)) + '</td><td>' + wbEsc(m.verified_scope || '—') + '</td></tr>').join('');
 
   // R2: 候选机制比较 + 可区分检验 + 术语量纲

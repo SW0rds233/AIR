@@ -38,15 +38,18 @@ def apply_review_gate(delivery: dict[str, Any], review: dict[str, Any]) -> dict[
     """Keep the independent review verdict when publication reassesses a delivery."""
     result = dict(delivery)
     review = dict(review)
-    from src.publication.review_status import review_state
-    latest = review.get("latest_attempt") or {}
-    if (latest.get("review_coverage") or {}).get("status") == "incomplete" and (
+    from src.publication.review_status import incomplete_coverage, review_state, scope_partial_scores
+    latest = scope_partial_scores(review.get("latest_attempt") or {})
+    if latest:
+        review["latest_attempt"] = latest
+    if incomplete_coverage(latest.get("review_coverage") or {}) and (
             latest.get("reviewed_manuscript") and latest["reviewed_manuscript"] == review.get("reviewed_manuscript")):
         # A new partial review can have different evidence for the same draft.
         review.update(latest, decision="unreviewed", semantic_reviewed=False)
+    review = scope_partial_scores(review)
     review["state"] = review_state(review)
     coverage = review.get("review_coverage") or {}
-    partial_review = coverage.get("status") == "incomplete" and bool(coverage.get("completed"))
+    partial_review = incomplete_coverage(coverage) and bool(coverage.get("completed"))
     if review.get("semantic_reviewed") is False or review.get("decision") == "unreviewed":
         review.update(score=None, accepted=False, current=False)
         if result.get('level') in {'研究备忘录','条件性研究报告','论文草稿'}:
@@ -144,9 +147,19 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
     draft_payload = row.get("manuscript", row)
     questions = research_questions or draft_payload.get("research_questions") or []
     models = getattr(snapshot, "models", ())
-    if models and not any(model.selected for model in models) and (
-            any(q.get("kind") == "model_construction" for q in questions)
-            or any(claim.model_ref for claim in snapshot.claims)):
+    from src.research.modeling import conditional_frameworks_for
+    frameworks = conditional_frameworks_for([m.model_dump(mode="json") for m in models], questions)
+    for model in models:
+        if model.id in frameworks.values():
+            theory.unresolved.append(f"模型「{model.name}」选用于条件分析，适用域为{model.applicability}。"
+                                     "尚待检验：" + "；".join(model.open_conditions))
+    selected_refs = {(m.id, m.version) for m in models if m.selected}
+    selected_questions = {qid for m in models if m.selected for qid in m.question_ids}
+    missing_construction = any((q.get("question_id") or q.get("id")) not in selected_questions | frameworks.keys()
+                               for q in questions if q.get("kind") == "model_construction")
+    missing_claim_model = any((ref.id, ref.version) not in selected_refs
+                              for claim in snapshot.claims if (ref := claim.model_ref))
+    if models and (missing_construction or missing_claim_model):
         theory.reasons.append(f"建模任务共登记 {len(models)} 个候选模型，尚未选定可用于结论的模型；"
                               "需给出适用条件、比较依据或可区分候选的观测。")
         theory.passed = False

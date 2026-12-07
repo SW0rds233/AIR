@@ -259,4 +259,4 @@ if not 1 <= REVIEW_PARALLELISM <= 3:
 # 部分报告**, 而不是继续跑到失败。三者都为上限, 0 表示不限制。
 RESEARCH_MAX_TOKENS = int(os.getenv("RESEARCH_MAX_TOKENS", "0"))
 RESEARCH_MAX_COST_USD = float(os.getenv("RESEARCH_MAX_COST_USD", "0"))
-RESEARCH_MAX_WALL_SECONDS = float(os.getenv("RESEARCH_MAX_WALL_SECONDS", "5400"))
+RESEARCH_MAX_WALL_SECONDS = float(os.getenv("RESEARCH_MAX_WALL_SECONDS", "7200"))

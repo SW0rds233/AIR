@@ -938,6 +938,8 @@ def _render_block(block: Block, citations: dict[str, int],
     elif marks and not table:
         out.append(marks)
     out.extend(table)
+    if block.pending_disclosure:
+        out.extend([escape_latex(block.pending_disclosure), ""])
     for kind, ref in zip(block.ref_kinds, block.refs):
         if kind == RefKind.figure.value and ref.id:
             path = figures.get(ref.id, "")

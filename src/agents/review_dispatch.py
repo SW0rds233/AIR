@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from collections import deque
 from contextvars import copy_context
 from dataclasses import dataclass, field
 
@@ -25,7 +26,8 @@ class PageReview:
     spent_calls: int = 0
 
 
-def dispatch_pages(entries, *, task, usage, workers, review, on_complete, stop_calls=False, previous_attempts=0):
+def dispatch_pages(entries, *, task, usage, workers, review, on_complete, stop_calls=False, previous_attempts=0,
+                   interleave_kinds=False):
     """Checkpoint writes happen in review(); only aggregation uses plan order.
 
     Token, cost and tool budgets depend on actual replies. Keep those tasks on
@@ -40,12 +42,24 @@ def dispatch_pages(entries, *, task, usage, workers, review, on_complete, stop_c
         # A material page can search and read, produce its structured answer,
         # and need an anchor correction. Avoid fragmenting a small allowance.
         workers = min(workers, max(1, (budget.max_llm_calls - spent) // 4))
-    results = [None] * len(entries)
-    active = {}
-    cursor = reserved = 0
+    scheduled, results = [], []
+    queues, ready = {}, deque()
 
-    def execute(index, page_task, local, cached_only, allowance):
-        batch, prompt = entries[index]
+    def enqueue(new_entries):
+        for batch, prompt in new_entries:
+            kind = batch.kind if interleave_kinds else None
+            queue = queues.setdefault(kind, deque())
+            if not queue:
+                ready.append(kind)
+            queue.append(len(scheduled))
+            scheduled.append((batch, prompt))
+            results.append(None)
+
+    enqueue(entries)
+    active = {}
+    reserved = 0
+
+    def execute(batch, prompt, page_task, local, cached_only, allowance):
         before = local.llm_calls
         with page_model_meter(batch.key, attempt_limit=allowance) as meter:
             try:
@@ -59,8 +73,8 @@ def dispatch_pages(entries, *, task, usage, workers, review, on_complete, stop_c
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="review-page") as pool:
         try:
-            while cursor < len(entries) or active:
-                while cursor < len(entries) and len(active) < workers:
+            while ready or active:
+                while ready and len(active) < workers:
                     free = workers - len(active)
                     room = budget.max_llm_calls - spent - reserved
                     if budget.max_llm_calls and room <= 0 and active and not stop_calls:
@@ -77,9 +91,13 @@ def dispatch_pages(entries, *, task, usage, workers, review, on_complete, stop_c
                         if allowance:
                             page_task = task.model_copy(update={"budget": budget.model_copy(
                                 update={"max_llm_calls": allowance})})
-                    future = pool.submit(copy_context().run, execute, cursor, page_task, local, cached_only, allowance)
-                    active[future] = (cursor, local, allowance)
-                    cursor += 1
+                    kind = ready.popleft()
+                    index = queues[kind].popleft()
+                    if queues[kind]:
+                        ready.append(kind)
+                    future = pool.submit(copy_context().run, execute, *scheduled[index],
+                                         page_task, local, cached_only, allowance)
+                    active[future] = (index, local, allowance)
                 done, _ = wait(active, return_when=FIRST_COMPLETED)
                 for future in done:
                     index, local, allowance = active.pop(future)
@@ -93,7 +111,7 @@ def dispatch_pages(entries, *, task, usage, workers, review, on_complete, stop_c
                     spent += result.spent_calls
                     stop_calls |= result.halt
                     if result.response is not None:
-                        on_complete(entries[index][0], result)
+                        enqueue(on_complete(scheduled[index][0], result) or ())
         finally:
             # A cancellation/exception can race with other already-paid reads.
             for future, (_, local, _) in active.items():

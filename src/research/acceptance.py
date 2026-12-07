@@ -378,7 +378,7 @@ def _aligned(record: VerificationRecord, claim: Claim) -> bool:
 
 
 def _pending_disclosure_problems(claim_id: str, version: int, blocks: list | None) -> list[str]:
-    from src.publication.claims import asserts_completed_proof
+    from src.publication.claims import asserts_completed_proof, discloses_pending_claim
 
     problems = []
     found = False
@@ -395,7 +395,7 @@ def _pending_disclosure_problems(claim_id: str, version: int, blocks: list | Non
             problems.append(f"{block_id} 引用的命题版本不符")
         if not row.get('needs_check'):
             problems.append(f"{block_id} 缺少待核查标记")
-        if not re.search(r'待核验|尚未.{0,12}核验|未经.{0,12}核验|未完成.{0,12}核验|待检验(?:的)?(?:命题|预测)', text):
+        if not discloses_pending_claim(text + "\n" + str(row.get("pending_disclosure") or "")):
             problems.append(f"{block_id} 未匹配到命题的逐段待核验标识，需复核措辞及命题引用")
         if asserts_completed_proof(text) or _asserts_experiment_result(text):
             problems.append(f"{block_id} 未经核准的结论被写入正文（声称完成证明或得到实测结果）")

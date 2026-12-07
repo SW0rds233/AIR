@@ -21,6 +21,9 @@ def manuscript_identity(row: dict) -> dict:
     for section, original in zip(content["sections"], row.get("sections", [])):
         if original.get("question_ids"):
             section["question_ids"] = original["question_ids"]
+        for block, source in zip(section["blocks"], original.get("blocks", [])):
+            if source.get("pending_disclosure"):
+                block["pending_disclosure"] = source["pending_disclosure"]
     digest = hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True,
                                       separators=(",", ":")).encode("utf-8")).hexdigest()
     return {"manuscript_id": row.get("manuscript_id") or row.get("id") or "",

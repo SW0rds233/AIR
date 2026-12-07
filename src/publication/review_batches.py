@@ -50,7 +50,7 @@ class ReviewBatch:
 
 def review_block_text(block: dict) -> str:
     """Keep prose, formula and raw structured values together, even if co-present."""
-    parts = [str(block[key]) for key in ("text", "math") if block.get(key)]
+    parts = [str(block[key]) for key in ("text", "math", "pending_disclosure") if block.get(key)]
     if block.get("data"):
         parts.append("结构化数据：\n" + _json(block["data"]))
     return "\n".join(parts)
@@ -97,18 +97,31 @@ def _pack(rows: list[dict], max_chars: int):
     return groups
 
 
-def followup_batches(history: list[dict], digests: list[dict], *, max_global_chars=15000) -> list[ReviewBatch]:
+def followup_batches(history: list[dict], digests: list[dict], *, max_global_chars=15000,
+                     pending_blocks=frozenset(), prefix_length=None) -> list[ReviewBatch]:
+    """Publish only pages whose final input is known, in manuscript order.
+
+    A targeted history check needs every window of its target blocks. Untargeted
+    checks need the whole manuscript map. Global groups use the same size-based
+    packing on every resume; only the last group of a contiguous prefix can grow.
+    """
     batches = []
+    manuscript_blocks = pending_blocks | {row["block_id"] for row in digests}
     for rows in _pack(history, 6000):
-        targets = {ref.get("id") for row in rows for ref in row.get("affected_refs") or []
-                   if isinstance(ref, dict)}
-        relevant = [row for row in digests if row.get("block_id") in targets]
-        # Unanchored historical issues need the manuscript-wide map, not omission.
-        batches.append(ReviewBatch("history", history=rows, digests=relevant or digests))
+        targets_by_issue = [{ref.get("id") for ref in row.get("affected_refs") or []
+                             if isinstance(ref, dict)} & manuscript_blocks for row in rows]
+        needs_full_map = not all(targets_by_issue)
+        targets = set().union(*targets_by_issue)
+        if pending_blocks and (needs_full_map or targets & pending_blocks):
+            continue
+        relevant = digests if needs_full_map else [row for row in digests if row.get("block_id") in targets]
+        batches.append(ReviewBatch("history", history=rows, digests=relevant))
     # Two groups plus the system instructions, coverage map and figure/citation
     # metadata fit the usual prompt. Every pair is still reviewed.
-    groups = _pack(digests, max(1, max_global_chars // 2))
-    if len(groups) <= 2:
+    groups = _pack(digests[:prefix_length], max(1, max_global_chars // 2))
+    if pending_blocks:
+        groups = groups[:-1]
+    if not pending_blocks and len(groups) <= 2:
         batches.append(ReviewBatch("global", digests=digests))
     else:
         # Every pair of digest groups is compared; no chapter disappears at a cap.
@@ -229,7 +242,13 @@ def library_revision(topics):
         for path in (db, Path(str(db) + "-wal")):
             try:
                 stat = path.stat()
-                stamps.append((str(path), stat.st_size, stat.st_mtime_ns))
+                # A read-only SQLite connection may create an empty WAL.
+                # With no frames it contains no library updates. Keep every
+                # nonempty WAL and the main database stamp in the signature.
+                if path != db and stat.st_size == 0:
+                    stamps.append((str(path), None))
+                else:
+                    stamps.append((str(path), stat.st_size, stat.st_mtime_ns))
             except FileNotFoundError:
                 stamps.append((str(path), None))
     return _hash(stamps)

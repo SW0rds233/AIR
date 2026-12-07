@@ -203,6 +203,34 @@ def citation_disputes(response, cited_locations, blocks):
     return disputes
 
 
+def record_citation_disputes(response, cited_locations, blocks):
+    """Keep contradicted non-use claims open for source verification at the actual citation."""
+    issues = list(response["issues"])
+    decisions = list(response.get("unresolved_decisions") or [])
+    for fact in citation_disputes(response, cited_locations, blocks):
+        original = fact["finding"]
+        if original.get("severity") not in (None, "", "advisory", "minor", "major", "blocking"):
+            continue
+        passages = {key: text for key, text in fact["passages"].items() if text.strip()}
+        if not passages:
+            continue
+        block_id = next(iter(passages))
+        sources = sorted(fact["cited_by_blocks"])
+        issues[fact["index"]] = {
+            "issue_id": original.get("issue_id"), "category": "citation",
+            "severity": "blocking" if original.get("severity") == "blocking" else "major",
+            "summary": "来源引用存在审阅分歧，须核对引文适用性：" + "、".join(sources),
+            "detail": "稿件已在列明的正文块标注来源。请对照原始文献和正文判断该来源能否支撑具体表述。",
+            "affected_ids": sources + list(dict.fromkeys(key for places in fact["cited_by_blocks"].values() for key in places)),
+            "block_id": block_id, "quoted_text": passages[block_id].strip()[:160],
+            "repair_action": "verify_source", "suggested_owner": "evidence",
+            "acceptance": ["逐处对照来源原文与引用句，记录适用范围及定位，再由审阅人复核。"],
+        }
+        decisions.append({"decision": "needs_verification", "original": original,
+                          "cited_by_blocks": fact["cited_by_blocks"]})
+    return {**response, "issues": issues, "unresolved_decisions": decisions}
+
+
 def repair_inputs(batch, response, blocks, conflicts, citation_facts=None):
     """Collect missing digest windows and the original passages of disputed findings."""
     retained, missing = [], []
@@ -265,7 +293,7 @@ def repair_prompt(inputs):
     citation_instruction = (
         "对 citation_disputes 核实原意见是否仅指控该资料从未被正文引用。核对提供的实际引用后，"
         "只有整条意见均被反驳时才可在 citation_decisions 返回 index、decision=withdraw_unused、"
-        "逐来源的 cited_at（来源 ID 对应已引正文块 ID）及说明原诊断为何失实的 reason。"
+        '逐来源的 cited_at（格式 {"来源 ID":"已引正文块 ID"}）及说明原诊断为何失实的 reason。'
         "另有适用性问题时用 decision=revise 并给基于所列原句的 summary、detail、block_id、quoted_text。"
         "证据不足时保留原意见。评分及其他已核准问题沿用。"
         if inputs.get("citation_disputes") else "")
@@ -322,6 +350,28 @@ def apply_repair(response, repair, prepared):
     return output
 
 
+def _confirmed_citation_locations(raw, cited):
+    if isinstance(raw, dict):
+        pairs = raw.items()
+    elif isinstance(raw, list):
+        pairs = []
+        for item in raw:
+            if not isinstance(item, dict) or ("block_id" in item) == ("block_ids" in item):
+                return {}
+            pairs.append((item.get("source_id"), item.get("block_id", item.get("block_ids"))))
+    else:
+        return {}
+    confirmed = {}
+    for key, places in pairs:
+        if not isinstance(key, str) or key not in cited or key in confirmed:
+            return {}
+        places = [places] if isinstance(places, str) else places
+        if not isinstance(places, list) or not places or any(place not in cited[key] for place in places):
+            return {}
+        confirmed[key] = places[0]
+    return confirmed if confirmed.keys() == cited.keys() else {}
+
+
 def _apply_citation_decisions(output, repair, disputes):
     decisions = repair.get("citation_decisions")
     if not isinstance(decisions, list):
@@ -334,9 +384,8 @@ def _apply_citation_decisions(output, repair, disputes):
         if len(choices) != 1:
             continue
         row = choices[0]
-        locations = row.get("cited_at")
-        if (not isinstance(locations, dict) or locations.keys() != fact["cited_by_blocks"].keys()
-                or not all(block in fact["cited_by_blocks"][key] for key, block in locations.items())
+        locations = _confirmed_citation_locations(row.get("cited_at"), fact["cited_by_blocks"])
+        if (not locations
                 or not isinstance(row.get("reason"), str) or len(row["reason"].strip()) < 8):
             continue
         if row.get("decision") == "withdraw_unused":

@@ -65,10 +65,11 @@ describe('publication quality is anchored to the current manuscript', () => {
 
   test('a provisional denominator never claims full review coverage', () => {
     const node = view({ publication_quality: { delivery: { accepted: true },
-      review: { current: true, semantic_reviewed: true,
+      review: { current: true, semantic_reviewed: true, score: 99,
         coverage: { completed: 1, total: 1, status: 'incomplete', followup_plan_pending: true } } } });
     expect(node.textContent).toContain('后续跨章节审阅待规划');
     expect(node.textContent).toContain('审阅未覆盖全文');
+    expect(node.textContent).not.toContain('评分 99');
     expect(node.querySelector('.ready')).toBeNull();
   });
 

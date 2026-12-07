@@ -32,6 +32,12 @@ def _redact_text(value: str) -> str:
 def redact_event_payload(kind: str, payload: dict) -> dict:
     """Keep the bounded review coverage readable in the live and archived delivery receipt."""
     result = redact_event_value(payload)
+    if kind == "delivery_assessed":
+        # The preview keeps at most 30 entries. Preserve the original counts
+        # even when the live event is redacted again for the progress journal.
+        for key in ("blocking", "unresolved"):
+            if isinstance(payload.get(key), list):
+                result[key + "_count"] = max(len(payload[key]), payload.get(key + "_count", 0))
     if kind == "delivery_assessed" and isinstance(payload.get("review"), dict):
         coverage = payload["review"].get("review_coverage")
         if isinstance(coverage, dict):

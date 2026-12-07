@@ -1,5 +1,8 @@
 import json
+import threading
 from types import SimpleNamespace
+
+import pytest
 
 from src.agents.protocol import AgentTask, ContextPack, UsageRecord
 from src.agents.review import ReviewAgent
@@ -88,6 +91,25 @@ def test_history_batches_do_not_drop_issues_and_global_pairs_cover_all_groups():
                for a in digests for b in digests)
 
 
+def test_incremental_history_waits_for_all_target_windows_and_preserves_page_identity():
+    from src.publication.review_batches import followup_batches
+
+    history = [{"issue_id": f"h{i}", "detail": "须复核。" * 800,
+                "affected_refs": [{"id": target}]} for i, target in enumerate(("B", "C", "unmapped"))]
+    digests = [{"block_id": block, "segment_id": f"s{i}"} for i, block in enumerate(("A", "B", "C", "C"))]
+    ready = followup_batches(history, digests[:3], pending_blocks={"C"}, prefix_length=2)
+    assert [(b.kind, b.history[0]["issue_id"]) for b in ready] == [("history", "h0")]
+    final = followup_batches(history, digests)
+    assert ready[0].key == final[0].key
+    assert final[1].digests == digests[2:]
+    assert final[2].digests == digests
+    mixed = [{"issue_id": "anchored", "affected_refs": [{"id": "B"}]},
+             {"issue_id": "general", "affected_refs": [{"id": "claim-without-block"}]}]
+    interim = followup_batches(mixed, digests[:3], pending_blocks={"C"}, prefix_length=2)
+    assert all(page.kind != "history" for page in interim)
+    assert followup_batches(mixed, digests)[0].digests == digests
+
+
 def test_digest_cannot_certify_unseen_or_omitted_windows():
     from src.publication.review_batches import digest_errors
     batch = plan_content_batches(context(["第一段", "第二段"]).objects["manuscript"][0])[0]
@@ -161,7 +183,7 @@ def test_missing_history_check_blocks_completion_then_resumes(tmp_path, monkeypa
     task = AgentTask(agent="review", objective="审阅")
     first = agent._run(task, ctx, runtime, UsageRecord(), [])
     assert not first.payload["semantic_reviewed"] and not first.proposed_changes
-    assert kinds[-2:] == ["history", "global"]
+    assert {"history", "global"} <= set(kinds)
     before = kinds.count("content")
     omit[0] = False
     second = agent._run(task, ctx, runtime, UsageRecord(), [])
@@ -169,6 +191,67 @@ def test_missing_history_check_blocks_completion_then_resumes(tmp_path, monkeypa
     assert kinds.count("content") == before
     assert kinds.count("global") == 1
     assert any(change.payload.get("status") == "resolved" for change in second.proposed_changes)
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_global_review_starts_before_all_content_and_material_and_resumes(tmp_path, monkeypatch, workers):
+    from itertools import combinations
+    from src.publication.review_batches import ReviewBatch
+
+    monkeypatch.setattr("src.config.REVIEW_PARALLELISM", workers)
+    monkeypatch.setattr("src.agents.review._global_digest_chars", lambda *_: 660)
+    ctx = context(["条件成立时，该模型仍需核验。" for _ in range(9)])
+    pages = []
+    for i, block in enumerate(ctx.objects["manuscript"][0]["sections"][0]["blocks"]):
+        segment = {**block, "offset": 0, "segment_id": f"segment-{i}"}
+        pages.append((ReviewBatch("content", segments=[segment]), str(i)))
+        pages.append((ReviewBatch("material", segments=[segment]), "material"))
+    monkeypatch.setattr("src.agents.review._content_review_pages", lambda *a, **kw: pages)
+    kinds, pairs = [], set()
+    global_started = threading.Event()
+    overlapping = threading.Event()
+    store = ResearchStore("early", str(tmp_path / "review.db"))
+    runtime = SimpleNamespace(llm_available=lambda *_: True, emit=lambda *_: None,
+        review_checkpoint_service=lambda **kw: ReviewCheckpointService(store=store, **kw))
+    agent = ReviewAgent()
+
+    def read(*args, **kwargs):
+        prompt = args[4][-1].content
+        digest = []
+        if prompt.isdigit():
+            kind = "content"
+            segment = pages[int(prompt) * 2][0].segments[0]
+            digest = [{"segment_id": segment["segment_id"], "block_id": segment["block_id"],
+                       "quoted_text": segment["text"], "statement": "模型适用条件有待检验。"}]
+        elif prompt == "material":
+            kind = "material"
+        else:
+            scope = json.loads(prompt.split("# 本批范围 JSON\n", 1)[1].split("\n#", 1)[0])
+            kind = scope["kind"]
+            pairs.update(combinations(sorted(d["segment_id"] for d in scope["consistency_digest"]), 2))
+        kinds.append(kind)
+        if workers > 1 and kind == "global":
+            if global_started.is_set():
+                overlapping.set()
+            else:
+                global_started.set()
+                assert overlapping.wait(5), "a second ready global page must share the worker pool"
+        return json.dumps({"issues": [], "category_scores": dict.fromkeys(
+            ["science", "fidelity", "citation", "readability", "completeness"], 90),
+            "consistency_digest": digest}), []
+
+    monkeypatch.setattr(agent, "tool_loop", read)
+    task = AgentTask(agent="review", objective="审阅")
+    result = agent._run_batched(task, ctx, runtime, UsageRecord(), [], limit=4000)
+    assert result.payload["semantic_reviewed"]
+    first_global = kinds.index("global")
+    assert {"content", "material"} <= set(kinds[first_global + 1:])
+    assert pairs == set(combinations([f"segment-{i}" for i in range(9)], 2))
+    count = len(kinds)
+    resumed = agent._run_batched(task, ctx, runtime, UsageRecord(), [], limit=4000)
+    assert len(kinds) == count
+    assert set(resumed.payload["review_coverage"]["reused_batch_ids"]) == set(
+        result.payload["review_coverage"]["completed_batch_ids"])
 
 
 def test_frontmatter_and_table_data_are_covered_and_groundable():

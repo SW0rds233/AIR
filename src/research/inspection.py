@@ -343,10 +343,15 @@ class StoreInspection:
         from src.research.schemas import ClaimType
         models = self.models()
         out: dict[str, Any] = {"models": [], "claims": {}}
+        from src.research.modeling import conditional_frameworks_for
+        from src.research.questions import research_questions_from_brief
+        questions = research_questions_from_brief((self._latest_team_run() or {}).get("brief") or {})
+        frameworks = set(conditional_frameworks_for([m.model_dump(mode="json") for m in models], questions).values())
         for model in models:
             out["models"].append({
                 "id": model.id, "version": model.version, "name": model.name,
                 "selected": bool(model.selected),
+                "conditional_framework": model.id in frameworks,
                 "sources": len(model.source_refs),
                 "fidelity": model.fidelity,
                 "verified_scope": model.verified_scope,

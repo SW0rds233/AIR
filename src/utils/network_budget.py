@@ -178,9 +178,18 @@ def check_review_model_slot():
     return meter
 
 
+def review_page_window(timing: dict, timeout: float, task_seconds: float) -> float:
+    """Reserve one measured page plus retry headroom. Cold starts respect short configured tasks."""
+    count = timing.get("count", 0)
+    elapsed = timing.get("elapsed_seconds", 0)
+    if count > 0 and elapsed > 0:
+        return max(min(timeout, 30., task_seconds * 0.25), 1.2 * elapsed / count)
+    return min(170., timeout, task_seconds * 0.25)
+
+
 def review_call_fits(budget, timeout):
-    """Allow short configured tasks to start, but yield the tail before a new read."""
-    return budget is None or budget.remaining() >= min(timeout, budget.seconds * 0.25)
+    """A page already admitted can finish a short field check within its hard deadline."""
+    return budget is None or budget.remaining() >= min(timeout, 30., budget.seconds * 0.25)
 
 
 def current_budget() -> NetworkBudget | None:
