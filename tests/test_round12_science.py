@@ -67,7 +67,7 @@ def test_zero_support_message_names_the_reason_instead_of_only_counts():
     gate = theory_validity_gate([claim], [], [], [],
                                 ResearchSnapshot(project_id="p", claims=[claim], evidence=[off_version]))
     text = " ".join(gate.unresolved)
-    assert "0/1" in text and "已登记 1 条待判读命题" in text
+    assert "整条支持为 0 条" in text and "全库记录 1" in text and "已登记 1 条待判读命题" in text
     assert "没有材料绑定到这些版本" in text
     bound_unjudged = SourceEvidence(claim_id="c", claim_version=claim.version, location="p. 4",
                                     excerpt="现有装置可接收报文。")

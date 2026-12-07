@@ -105,6 +105,7 @@ def test_table_of_contents_does_not_displace_the_same_documents_body():
     service = SimpleNamespace(available=True,topic='library',
         search=lambda request:SearchOutcome(refs=[toc,body]),
         resolve=lambda ref:{'has_fulltext':True,'file_hash':'same-file'},
+        document_ref=lambda doc_id, query='':None,
         read=lambda ref:{'text':ref.excerpt,'locator':ref.locator,'page':ref.page})
     items, _ = gather_sources(service,None,topic='library',extra_queries=['相关资料'],max_queries=1)
     assert len(items) == 1 and items[0].location == 'p9'
