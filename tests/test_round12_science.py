@@ -55,7 +55,7 @@ def test_zero_support_diagnostics_distinguish_unjudged_subtargets_and_poor_quote
     gate = theory_validity_gate([claim], [], [], [], snapshot)
     assert items[0].reviewer == "unknown"
     text = " ".join(gate.unresolved)
-    assert "0/3" in text and "局部支持 1" in text and "语义判读 2" in text
+    assert "整条支持为 0 条" in text and "全库记录 3" in text and "局部支持 1" in text and "语义判读 2" in text
 
 
 def test_zero_support_message_names_the_reason_instead_of_only_counts():

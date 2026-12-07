@@ -182,14 +182,26 @@ def _read_source_material(source_id: str, topic: str = "", context_chars: int = 
     try:
         if not service.usable:
             raise LookupError(f"资料库 {topic!r} 不可用，无法回原文")
-        ref = service.document_ref(source_id)
-        if query:
+        from src.kb.passages import passage_rank, passage_terms
+        context_chars = max(200, min(int(context_chars), 12000))
+        ref = service.document_ref(source_id, query=query)
+        resolved = None
+        if query and ref and ref.kind != "chunk" and not passage_rank(
+                ref.excerpt, passage_terms(query), ref.locator)[1]:
+            # Preserve semantic recall for paraphrases across languages. A
+            # library-wide title hit alone cannot locate a passage in this source.
             outcome = service.search(RetrievalRequest(query=query, max_results=20))
-            ref = next((item for item in outcome.refs if item.source_id == source_id), ref)
+            for item in outcome.refs:
+                if item.source_id != source_id or item.kind not in {"chunk", "card"}:
+                    continue
+                candidate = service.read(item, context_chars=context_chars)
+                if passage_rank(candidate.get("text", ""), set(), candidate.get("locator", ""))[0] > 0:
+                    ref, resolved = item, candidate
+                    break
         if ref is None:
             raise LookupError(f"来源 {source_id} 未登记，无法读取")
-        context_chars = max(200, min(int(context_chars), 12000))
-        resolved = service.read(ref, context_chars=context_chars)
+        if resolved is None:
+            resolved = service.read(ref, context_chars=context_chars)
         locator = resolved.get("locator", "")
         text = str(resolved.get("text") or "")
         if not text.strip():

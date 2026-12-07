@@ -320,8 +320,9 @@ class KBStore:
         return dict(row) if row else None
 
     def get_chunks(self, doc_id: str, limit: int = 0) -> list[dict]:
-        sql = ("SELECT idx,section_index,page,text,page_end,char_start,char_end,"
-               "page_estimated FROM chunks WHERE doc_id=? ORDER BY idx")
+        sql = ("SELECT c.idx,c.section_index,c.page,c.text,c.page_end,c.char_start,c.char_end,"
+               "c.page_estimated,s.heading FROM chunks c LEFT JOIN sections s "
+               "ON s.doc_id=c.doc_id AND s.idx=c.section_index WHERE c.doc_id=? ORDER BY c.idx")
         params: list = [doc_id]
         if limit:
             sql += " LIMIT ?"

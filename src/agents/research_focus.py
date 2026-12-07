@@ -71,11 +71,11 @@ def evidence_focus_targets(task, context, claims):
                     groups[kind].append({**shared, "kind": kind, "statement": text})
     if not any(groups.values()):
         for question in focused_questions(task, context):
-            texts = question.get("needs") or [question["statement"]]
-            for text in texts:
-                if empirical_target(text):
-                    groups["question"].append({"kind": "question", "statement": text,
-                                              "question_id": question["question_id"]})
+            # A need can name a deliverable ("文献与案例证据清单"). The question
+            # identifies the topic; needs guide the planner's choice of measures.
+            if empirical_target(question["statement"]):
+                groups["question"].append({"kind": "question", "statement": question["statement"],
+                                          "question_id": question["question_id"]})
     # Round-robin protects parameter/boundary work from a long mechanism list.
     result, seen = [], set()
     for index in range(max((len(values) for values in groups.values()), default=0)):

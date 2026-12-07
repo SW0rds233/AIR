@@ -317,12 +317,18 @@ def build_support_judge(llm, *, target_statement: str = "") -> Callable[[Claim, 
         excerpt = (item.excerpt or "")[:2000]
         if not excerpt.strip():
             return assess_support(claim, item)
+        # Number real source spans, preserving offsets into the original passage.
+        # This avoids asking the model to reproduce OCR whitespace, a combined
+        # quotation with an ellipsis, or a long registered target name.
+        spans = [m for m in re.finditer(r".{1,240}?(?:[。！？；!?]|\.(?=\s)|$)|.{1,240}", excerpt, re.S)
+                 if m.group().strip()]
+        numbered = "\n".join(f"[{n}] {span.group().strip()}" for n, span in enumerate(spans, 1))
         # 原文是**外部资料**: 定界为数据区并扫描注入企图 (只记录, 不执行)
         from src.utils.external_data import wrap_external_with_scan
 
         guarded, scan = wrap_external_with_scan(
-            excerpt, source=f"{item.title or item.literature_id} @ {item.location or '无定位'}",
-            max_chars=2000)
+            numbered, source=f"{item.title or item.literature_id} @ {item.location or '无定位'}",
+            max_chars=len(numbered))
         prompt = (
             "判断下面这段外部资料与命题的关系。只能从以下关系中选一个:\n"
             "supports (原文确实表达并支持该命题)\n"
@@ -333,19 +339,22 @@ def build_support_judge(llm, *, target_statement: str = "") -> Callable[[Claim, 
             f"命题: {claim.statement}\n"
             + (f"本次定向核查的具体前提或链环: {target_statement}。只判该目标，其他相关内容只作背景。\n"
                if target_statement else "")
-            + f"待核查的候选机制链环: {json.dumps(links, ensure_ascii=False)}\n"
-            + f"参数/假设依据需求: {json.dumps(targets['parameter_assumption'], ensure_ascii=False)}\n"
+            + f"待核查的候选机制链环: {json.dumps(dict(enumerate(links, 1)), ensure_ascii=False)}\n"
+            + f"参数/假设依据需求: {json.dumps(dict(enumerate(targets['parameter_assumption'], 1)), ensure_ascii=False)}\n"
             + "模型公式的参数取值或经验前提应单独核查；文献不必复述自定义公式。"
-              "若仅支持上述参数/假设，选 parameter_assumption 并原样填写 supported_target，"
+              "若仅支持上述参数/假设，选 parameter_assumption 和该表内编号，"
               "写出样本与外推限制；它不证明公式或真实总效应，纯代数仍交数学核验。\n"
             + "原文可只支持其中一环，无须提及最终系统名称；这种支持仅限该环，不能证明整链。"
-              "机制类比须标 support_scope=mechanism_link、原样选择 supported_link，列出外推条件与不适用范围。\n"
+              "机制类比须选 mechanism_link 和该表内编号，列出外推条件与不适用范围。\n"
             + (f"处理变量: {claim.study.treatment}; 结果变量: {claim.study.outcome}\n"
                if claim.study.treatment else "")
             + f"\n{guarded}\n\n"
-            '只输出 JSON: {"relation":str,"reason":str,"quote":str,'
-            '"support_scope":"claim|mechanism_link|parameter_assumption","supported_link":str,'
-            '"supported_target":str,"condition_notes":[str]}'
+            '引用可填写一个连续的原文编号区间 quote_span（首尾均包含），原文跨度不超过 300 字符。'
+            '长句可改用 quote 填连续原句，保留限定、否定与数字。支持或反驳必须定位。'
+            '局部判断的 scope_target_index 填所选范围对应表内的编号。只输出 JSON: '
+            '{"relation":str,"reason":str,"quote_span":[首编号,尾编号],'
+            '"support_scope":"claim|mechanism_link|parameter_assumption","scope_target_index":编号,'
+            '"condition_notes":[str]}'
         )
         try:
             from langchain_core.messages import HumanMessage, SystemMessage
@@ -375,6 +384,14 @@ def build_support_judge(llm, *, target_statement: str = "") -> Callable[[Claim, 
             return assess_support(claim, item)
         proposed_quote = str(data.get("quote", "") or "").strip()
         quote = _verbatim_quote(excerpt, proposed_quote) if item.location or item.page else ""
+        if "quote_span" in data and (item.location or item.page):
+            positions = data["quote_span"]
+            if (isinstance(positions, list) and len(positions) == 2
+                    and all(type(i) is int for i in positions) and 1 <= positions[0] <= positions[1] <= len(spans)):
+                literal = excerpt[spans[positions[0] - 1].start():spans[positions[1] - 1].end()].strip()
+                quote = literal if len(literal) <= 300 and (not proposed_quote or quote == literal) else ""
+            else:
+                quote = ""
         # 支持/部分支持/反对都必须给出**可在原文中定位**的引文与页节,
         # 否则降为待审 —— 只有摘要开头或空引文的判定不足以支撑强结论。
         if mapping[relation] in (SupportKindOfEvidence.supports,
@@ -387,27 +404,43 @@ def build_support_judge(llm, *, target_statement: str = "") -> Callable[[Claim, 
                 return mark_pending(pending, reason, original=relation)
         item.support = mapping[relation]
         scope = str(data.get("support_scope") or "claim")
-        if (target_statement and relation in {"supports", "partially_supports", "contradicts"}
-                and not ((scope == "mechanism_link" and data.get("supported_link") == target_statement)
-                         or (scope == "parameter_assumption" and data.get("supported_target") == target_statement))):
+        link = str(data.get("supported_link" if scope == "mechanism_link" else "supported_target") or "")
+        directional = relation in {"supports", "partially_supports", "contradicts"}
+        reason = str(data.get("reason", "") or "模型语义判定")
+        if scope in targets and "scope_target_index" in data:
+            index = data["scope_target_index"]
+            if type(index) is not int or not 1 <= index <= len(targets[scope]) or (
+                    link and link != targets[scope][index - 1]):
+                if directional:
+                    return mark_pending(item, "判读未对应已登记的范围编号", original=relation)
+                link = ""
+            else:
+                link = targets[scope][index - 1]
+        if target_statement and directional and (scope not in targets or link != target_statement):
             return mark_pending(item, "本次为定向核查，判读未对应指定前提或链环", original=relation)
+        if not directional and scope != "claim" and (scope not in targets or link not in targets[scope]):
+            # The reviewer actually read this source. Preserve why no support
+            # was established, without attaching it to an invented mechanism.
+            item.support = SupportKindOfEvidence.insufficient
+            reason = f"原判读范围未能对应已登记目标（{relation}）：{reason}"
+            scope = "claim"
         if scope in {"mechanism_link", "parameter_assumption"}:
-            link = str(data.get("supported_link" if scope == "mechanism_link" else "supported_target") or "")
-            conditions = data.get("condition_notes")
-            if link not in targets[scope] or not isinstance(conditions, list) or not any(
-                    isinstance(note, str) and note.strip() for note in conditions):
+            notes = data.get("condition_notes")
+            conditions = [n.strip() for n in notes if isinstance(n, str) and n.strip()] if isinstance(notes, list) else []
+            if link not in targets[scope] or (directional and not conditions):
                 return mark_pending(item, "链环支持缺少有效定位或外推条件", original=relation)
             item.support_scope = scope
+            item.scope_relation = mapping[relation]
             if scope == "mechanism_link":
                 item.supported_link = link
             else:
                 item.supported_target = link
-            item.condition_notes = [note.strip() for note in conditions if isinstance(note, str) and note.strip()][:8]
+            item.condition_notes = conditions[:8]
             if relation == "supports":
                 item.support = SupportKindOfEvidence.partially_supports
         elif scope != "claim":
             return mark_pending(item, "支持范围无效", original=relation)
-        item.support_reason = str(data.get("reason", "") or "模型语义判定")
+        item.support_reason = reason
         item.support_evidence = quote
         item.reviewer = "llm"
         if proposed_quote and not quote:

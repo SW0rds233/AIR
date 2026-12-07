@@ -93,8 +93,9 @@ def evidence_support_gap(claim: Claim, materials: list, *, label: str) -> str:
         return ""
     quoted = sum(quote_is_locatable(row, row.support_evidence) for row in reviewed)
     partial = sum(judged_support(row) for row in reviewed)
-    return (f"{label} {claim.id} v{claim.version} 的整条支持为 0/{len(materials)} 条材料；"
-            f"绑定当前版本 {len(bound)}，语义判读 {len(reviewed)}，判读引文可定位 {quoted}，局部支持 {partial}。"
+    return (f"{label} {claim.id} v{claim.version} 的整条支持为 0 条。"
+            f"全库记录 {len(materials)}，绑定当前版本 {len(bound)}，语义判读 {len(reviewed)}，"
+            f"判读引文可定位 {quoted}，局部支持 {partial}。"
             + _judgement_gap_hint(bound, reviewed, 1))
 
 

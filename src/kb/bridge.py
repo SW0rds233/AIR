@@ -145,11 +145,6 @@ def _record_key(ref: SourceRef, resolved: dict) -> str:
     return f"title:{(ref.title or '').strip().lower()}"
 
 
-def _navigation_excerpt(text: str) -> bool:
-    """Dot-leader TOCs are navigation, not the cited substantive passage."""
-    return len(re.findall(r'(?:\.{4,}|…{2,}|·{4,})\s*\d+', text or '')) >= 2
-
-
 def build_retrieval_request(claim: Claim, gap_type: str = "",
                             category: str = "", max_results: int = 5) -> RetrievalRequest:
     """按命题构造定向检索请求: 检索请求绑定缺口而不是裸字符串。"""
@@ -389,7 +384,7 @@ def _harvest_external(queries: list[str], policy: SourcePolicy, coverage: Retrie
         items = []
         for paper in papers:
             doc_id = store.find_by_identity(candidate_keys(build_identity(paper)))
-            ref = service.document_ref(doc_id) if doc_id else None
+            ref = service.document_ref(doc_id, query="\n".join(paper.get("_retrieval_queries") or [])) if doc_id else None
             item = ref_to_evidence(service, ref) if ref else _paper_evidence(paper)
             item.retrieval_queries = list(paper.get("_retrieval_queries") or [])
             items.append(item)
@@ -515,6 +510,7 @@ def gather_sources(
     per_query: int = 4,
     terminology: dict[str, list[str]] | None = None,
     extra_queries: list[str] | None = None,
+    final_queries: list[str] | None = None,
     additional_topics: list[str] | None = None,
     search_fn: Callable[[str, int], list[dict]] | None = None,
     ingest: bool = True,
@@ -530,13 +526,16 @@ def gather_sources(
     coverage = RetrievalCoverage(policy=policy, started_at=utcnow())
     query_limit = max(int(max_queries), 1)
     # 检索式只规划一次: 外部检索与资料库检索用同一组式子, 覆盖记录才能对上
-    planned = plan_queries(contract, goal=_claim_goal(claim), terminology=terminology,
-                           limit=query_limit)
     # 检索智能体通过工具循环提出的查询优先进入同一条入库/覆盖路径；
     # 不另起一套"模型搜到了但结果没登记"的隐形检索。
     from src.research.query_planner import research_question_text
-    selected = [research_question_text(str(q))[:300] for q in (extra_queries or []) if str(q).strip()]
-    queries = choose_queries(planned, selected, query_limit)
+    if final_queries is not None:
+        queries = list(dict.fromkeys(text for q in final_queries
+                                     if (text := research_question_text(q)[:300])))[:query_limit]
+    else:
+        planned = plan_queries(contract, goal=_claim_goal(claim), terminology=terminology, limit=query_limit)
+        selected = [research_question_text(str(q))[:300] for q in (extra_queries or []) if str(q).strip()]
+        queries = choose_queries(planned, selected, query_limit)
     coverage.queries = list(queries)
     if any(re.search(r"[\u4e00-\u9fff]", query) for query in queries) and not any(
             re.search(r"[A-Za-z]{3}", query)
@@ -565,8 +564,12 @@ def gather_sources(
     if service is not None and not topic and policy is not SourcePolicy.autonomous:
         topics.insert(0, service.topic)
 
+    from src.kb.passages import passage_rank, passage_terms
+
+    terms = set().union(*(passage_terms(query) for query in queries))
+
     def reading_quality(item):
-        return (bool(item.excerpt) and not _navigation_excerpt(item.excerpt),
+        return (*passage_rank(item.excerpt, terms, item.location),
                 {"fulltext": 2, "abstract": 1}.get(item.content_level, 0))
 
     def collect_library(library):
@@ -588,6 +591,11 @@ def gather_sources(
                 provenance.setdefault(doc_id, []).append(query)
         best = {}
         seen = set()
+        recall_count = len(refs)
+        for doc_id, doc_queries in provenance.items():
+            ref = library.document_ref(doc_id, query="\n".join(doc_queries))
+            if ref:
+                refs.append(ref)
         for ref in refs:
             key = (ref.source_id, ref.chunk_id, ref.locator, ref.excerpt)
             if key in seen:
@@ -598,7 +606,7 @@ def gather_sources(
             if previous is None or reading_quality(item) > reading_quality(previous):
                 item.retrieval_queries = provenance[ref.source_id]
                 best[ref.source_id] = item
-        coverage.duplicates += len(refs) - len(best)
+        coverage.duplicates += recall_count - len(best)
         return list(best.values())
 
     items = []

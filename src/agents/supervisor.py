@@ -960,7 +960,7 @@ class SupervisorAgent:
         # The first evidence pass can precede all claim registrations. Give the
         # bounded reassessment a turn before writing; an independent review
         # already ready to run still takes precedence.
-        if closing and not evidence_exhausted and not any(
+        if (first_draft or closing) and not evidence_exhausted and not any(
             row["agent"] == "review" and row["task_id"] in closing for row in plan.tasks
         ):
             checks = [need for need in open_needs if need.owner == "evidence" and (
@@ -968,9 +968,15 @@ class SupervisorAgent:
                                                        and need.hints.get("evidence_pass") == 1))]
             checks = [task for task in needs_to_tasks(checks, brief=brief, plan_version=plan.version, limit=len(checks))
                       if task.idempotency_key not in known_keys and task.hints.get("need_assignment") not in known_keys]
-            if checks:
+            # Use the bounded evidence slots on distinct registered claims.
+            # A concrete gap from a prior reading takes precedence over another broad pass.
+            checks.sort(key=lambda task: not task.hints.get("evidence_followup"))
+            distinct = {}
+            for check in checks:
+                distinct.setdefault(check.hints.get("claim_id") or check.task_id, check)
+            if distinct:
                 return SupervisorDecision(decision=DecisionKind.dispatch,
-                    tasks=checks[:min(self.max_tasks_per_round, evidence_slots)],
+                    tasks=list(distinct.values())[:min(self.max_tasks_per_round, evidence_slots)],
                     reason="成稿前完成已登记命题的证据复核与有界目标补检索")
 
         if closing and not (first_draft and pending_science) and not any((need.owner == 'evidence' and metadata_repair(need.hints)
