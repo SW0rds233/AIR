@@ -59,7 +59,9 @@ def test_certified_issues_survive_commit_restart_and_do_not_invalidate_their_own
     cov = first.payload["review_coverage"]
     assert first.outcome.value == "partial" and not first.payload["semantic_reviewed"] and not first.payload["accepted"]
     assert cov["completed"] == 2 and cov["total"] == 3 and len(repairs) == 1
-    assert [blocks for _, blocks in calls] == [["blk-0"], ["blk-1"], ["blk-2"]]
+    # Pages run concurrently, so the read that enters the model first is not the
+    # first page of the plan. What matters is that every page was read once.
+    assert sorted(blocks for _, blocks in calls) == [["blk-0"], ["blk-1"], ["blk-2"]]
     rows = store.list_latest("review_issue", run_id="r")
     assert len(rows) == 1 and rows[0]["review_scope"] == "partial" and rows[0]["severity"] == "blocking"
     assert rows[0]["review_signature"] == cov["signature"]
