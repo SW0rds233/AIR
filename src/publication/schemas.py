@@ -65,6 +65,7 @@ class Block(BaseModel):
     input_versions: dict[str, int] = Field(default_factory=dict)
     #: 待核查标记 (审阅问题定位到这里)。
     needs_check: bool = False
+    pending_disclosure: str = ""  # 由当前命题义务派生，随段落单独排印。
     review_issue_ids: list[str] = Field(default_factory=list)
     #: 公式 (LaTeX 片段; 渲染时才决定编号)。
     math: str = ""
@@ -84,6 +85,7 @@ class Block(BaseModel):
             "ref_kinds": list(self.ref_kinds),
             "input_versions": dict(self.input_versions),
             "needs_check": self.needs_check,
+            **({"pending_disclosure": self.pending_disclosure} if self.pending_disclosure else {}),
             "review_issue_ids": list(self.review_issue_ids),
             "math": self.math, "data": dict(self.data), "ordinal": self.ordinal,
         }

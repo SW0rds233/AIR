@@ -64,6 +64,8 @@ class ModelingAgent(AgentBase):
 - 不得为了适配某个求解器而偷换题意; 量词与域必须与原题一致;
 - 变不出来就如实列为未知, 不要编造;
 - 只提交**候选模型**, 不声明结论成立。
+- 若只提出一个用于建模子问题的条件分析框架，写明适用范围、选择理由、
+  一个实际考虑过的替代方案与舍弃原因，并列出尚待观测的条件；没有比较依据可保留待选。
 - 每个模型用 question_ids 关联实际回答的已登记研究问题。应用研究应说明活动、
   信息或作用机制、可观测结果、反事实与适用边界；技术条件应落到可测指标及阈值来源。
   净收益定义和代数移项只是分析工具，不能代替机制、差异化预测或可检验的结果。
@@ -252,19 +254,26 @@ class ModelingAgent(AgentBase):
                 rejected_models += 1
                 unknowns.append(f"候选模型 {index + 1} 未提交：" + '; '.join(problems))
                 continue
+            model["validation_problems"] = problems
             accepted_candidates.append(model)
             changes.append(build_proposal(
                 "model",
-                payload={**model, "index": index, "validation_problems": problems,
-                         "subquestion": task.subquestion},
+                payload={**model, "index": index, "subquestion": task.subquestion},
                 rationale=clip(str(model.get("why_chosen", "") or ""), 300)
                           or "候选模型 (忠实度由规则检查)",
                 input_versions=input_versions,
             ))
+        from src.research.modeling import conditional_frameworks_for
+        current_models = {row.get("id"): row for row in [*(context.objects.get("model") or []),
+                                                          *accepted_candidates] if row.get("id")}
+        frameworks = conditional_frameworks_for(list(current_models.values()), focused_questions(task, context))
         payload_out = {"schema": "ModelProposal/v1", "models": accepted_candidates,
+                       "conditional_frameworks": frameworks,
                        "unknowns": unknowns, "fidelity_checks": checks,
                        "schema_errors": schema_errors, "candidate_problems": binding_problems}
         summary = f"提出 {len(changes)} 个候选模型"
+        if any(model["id"] in frameworks.values() for model in accepted_candidates):
+            summary += "；已按适用范围选用条件分析框架，经验结论仍待核验"
         if checks:
             summary += f"; 忠实度检查发现 {len(checks)} 处需核查"
         if rejected_models:

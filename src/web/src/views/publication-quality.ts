@@ -54,7 +54,7 @@ export function renderPublicationQuality(data: {
   const reviewLabel = review.state === 'incomplete' ? '审阅未完成'
     : stale ? '当前稿未复审' : review.state === 'not_started' ? '尚未送审' : unreviewed ? '待语义审阅'
     : !reviewComplete ? '审阅未覆盖全文' : review.current === true ? '已审阅当前稿' : '版本匹配待确认';
-  const score = count(review.score) ? review.score : null;
+  const score = reviewComplete && review.state !== 'incomplete' && count(review.score) ? review.score : null;
   const scoreText = stale && score !== null ? `历史稿评分 ${score}${count(review.threshold) ? ` / 门槛 ${review.threshold}` : ''}`
     : !unreviewed && score !== null ? `评分 ${score}${count(review.threshold) ? ` / 门槛 ${review.threshold}` : ''}`
     : '完成语义审阅后显示评分';

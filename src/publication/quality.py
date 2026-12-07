@@ -4,7 +4,7 @@ from __future__ import annotations
 from src.publication.manuscript_state import manuscript_identity
 from src.publication.research_coverage import assess_research_coverage
 from src.research.questions import research_questions_from_brief
-from src.publication.review_status import review_state
+from src.publication.review_status import incomplete_coverage, review_state, scope_partial_scores
 from src.utils.event_redaction import redact_event_value
 
 
@@ -14,15 +14,15 @@ def latest_review_attempt(run: dict) -> dict:
     frozen = run.get("status") == "stopped" or str(run.get("stop_reason") or "").startswith("运行总预算已耗尽")
     if frozen and stored.get("reviewed_manuscript") and stored.get("review_coverage"):
         # The export reconciles successful in-flight pages after a cancellation.
-        return stored
+        return scope_partial_scores(stored)
     for tid in reversed(run.get("task_order") or []):
         result = results.get(tid) or {}
         if result.get("agent") == "review":
             payload = result.get("payload") or {}
             measured = payload if payload.get("reviewed_manuscript") else payload.get("last_measured_review")
             if measured:
-                return measured
-    return stored.get("latest_attempt") or stored
+                return scope_partial_scores(measured)
+    return scope_partial_scores(stored.get("latest_attempt") or stored)
 
 
 def publication_quality(manuscript: dict, run: dict) -> dict:
@@ -53,7 +53,7 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
     questions = assess_research_coverage(draft, expected_questions=declared or None)
     if questions["scope_changed"] or questions["scope_untracked"]:
         current = False
-    if attempt_current and coverage.get("status") == "incomplete":
+    if attempt_current and incomplete_coverage(coverage):
         current = False
     state = "completed" if current else review_state(
         {**attempt, "semantic_reviewed": False}, attempted=attempt_current)
@@ -84,7 +84,7 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
                     "metadata_completed": writing_progress.get("metadata_completed"),
                     "checkpoint_available": bool(writing_progress)},
         "delivery": {"level": level, "accepted": accepted, "blocking": list(dict.fromkeys(blocking))},
-        "review": {"state": state, "score": None if attempt_current and coverage.get("status") == "incomplete" else semantic.get("score"),
+        "review": {"state": state, "score": None if attempt_current and incomplete_coverage(coverage) else semantic.get("score"),
                    "threshold": run.get("review_threshold", stored_review.get("threshold")),
                    "current": current if semantic else None, "semantic_reviewed": bool(current and semantic),
                    "decision": semantic.get("decision") if current else "unreviewed",

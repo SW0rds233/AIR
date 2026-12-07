@@ -7,6 +7,37 @@ from dataclasses import dataclass, field
 
 from src.research.schemas import Claim, SourceEvidence, stable_id
 
+
+def conditional_frameworks_for(models: list[dict], questions: list[dict]) -> dict[str, str]:
+    """Select a framework for construction only. This grants no evidence to any claim."""
+    choices = {}
+    for question in questions:
+        qid = question.get("question_id") or question.get("id")
+        if not qid or question.get("kind") != "model_construction":
+            continue
+        candidates = [m for m in models if qid in (m.get("question_ids") or []) and not m.get("stale")]
+        if len(candidates) != 1:
+            continue
+        model = candidates[0]
+        if model.get("selected") or model.get("validation_problems"):
+            continue
+        if not all(isinstance(model.get(k), str) and model[k].strip()
+                   for k in ("id", "name", "mechanism", "formal_encoding", "applicability", "why_chosen")):
+            continue
+        variables = model.get("variables") or []
+        assumptions = model.get("assumptions") or []
+        if not variables or not all(isinstance(v, dict) and all(v.get(k) for k in
+                                    ("symbol", "meaning", "unit", "domain")) for v in variables):
+            continue
+        if not assumptions or not all(isinstance(a, dict) and a.get("statement") and
+                  a.get("origin") in {"user_assumption", "proposed"} for a in assumptions):
+            continue
+        if any(isinstance(item, str) and item.strip() for item in model.get("open_conditions") or []) and any(
+                isinstance(alt, dict) and alt.get("name") and alt["name"] != model["name"] and alt.get("reason")
+                for alt in model.get("rejected") or []):
+            choices[qid] = model["id"]
+    return choices
+
 # 单位识别 (与只读数据适配器同一份关键词表)
 _UNIT_HINTS = {
     "亿元": "亿元", "万元": "万元", "元": "元", "美元": "美元", "%": "%",

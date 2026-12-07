@@ -445,6 +445,26 @@ class TeamRun:
             reasons.append("max_seconds")
         return "运行总预算已耗尽: " + ", ".join(reasons) if reasons else ""
 
+    def _review_window_stop(self, task: AgentTask, previous: AgentResult | None) -> str:
+        if task.agent != "review" or previous is None:
+            return ""
+        measured = previous.payload.get("last_measured_review") or previous.payload
+        coverage = measured.get("review_coverage") or {}
+        if coverage.get("status") != "incomplete":
+            return ""
+        from src.config import LLM_TIMEOUT
+        from src.utils.network_budget import review_page_window
+        window = task.hints.get("review_task_window_seconds") or task.budget.max_wall_seconds
+        window = min(window, task.budget.max_seconds or window)
+        timing = coverage.get("page_timing") or {}
+        required = review_page_window(timing, LLM_TIMEOUT, window)
+        limit = self.runtime.run_budget.total.max_seconds if self.runtime.run_budget else 0
+        remaining = min(window, max(0., limit - self._elapsed_seconds())) if limit else window
+        if remaining >= required:
+            return ""
+        return (f"剩余预算不足以完成审阅：可用 {remaining:.0f} 秒，启动一批预计需 {required:.0f} 秒；"
+                f"已核准 {coverage.get('completed', 0)}/{coverage.get('total', 0)} 批，封存当前稿件和审阅检查点")
+
     def close(self) -> None:
         if self._owns_task_store:
             self.task_store.close()
@@ -745,6 +765,9 @@ class TeamRun:
                     })
                     continue
                 resuming = task.task_id in state.results and state.results[task.task_id].pending_resume
+                if resuming and (reason := self._review_window_stop(task, state.results[task.task_id])):
+                    self._finish(state, reason, status=TaskStatus.partial.value)
+                    return False
                 if _is_review_revision(task) and not resuming and state.review_revisions >= self.max_review_revisions:
                     self._finish(
                         state,
@@ -786,6 +809,9 @@ class TeamRun:
                     self.runtime.emit("run_stopped", {"reason": state.stop_reason})
                     return False
                 if result.pending_resume:
+                    if reason := self._review_window_stop(task, result):
+                        self._finish(state, reason, status=TaskStatus.partial.value)
+                        return False
                     if self._recover_checkpoint_task(task, result, state) or self._recover_network_task(task,result,state):
                         return True
                     if self.cancel.cancelled:
@@ -1023,6 +1049,16 @@ class TeamRun:
             task.hints["evidence_slots_remaining"] = max(1, EVIDENCE_TASK_LIMIT - used_slots)
         if "max_wall_seconds" not in task.budget.model_fields_set:
             task.budget.max_wall_seconds = task_budget_for(task.agent).max_wall_seconds
+        if task.agent == "review":
+            task.hints["review_task_window_seconds"] = min(
+                task.budget.max_wall_seconds, task.budget.max_seconds or task.budget.max_wall_seconds)
+            previous = results.get(task.task_id)
+            if previous:
+                measured = previous.payload.get("last_measured_review") or previous.payload
+                coverage = measured.get("review_coverage") or {}
+                if coverage.get("page_timing"):
+                    task.hints["review_page_timing"] = {
+                        "signature": coverage.get("signature"), "page_timing": coverage["page_timing"]}
         run_budget = getattr(getattr(self, "runtime", None), "run_budget", None)
         if run_budget and run_budget.total.max_seconds:
             remaining_seconds = run_budget.total.max_seconds - self._elapsed_seconds()

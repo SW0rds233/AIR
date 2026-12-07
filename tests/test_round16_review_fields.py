@@ -90,9 +90,16 @@ def test_disputed_nonuse_needs_a_reviewers_disposition_and_a_real_citation():
     fixed = apply_repair(draft, {"citation_decisions":[action]}, prepared)
     assert fixed["issues"] == [] and fixed["unresolved"] == [] and fixed["category_scores"] == draft["category_scores"]
     assert fixed["unresolved_decisions"][0]["original"] == disputed
+    for row in ({"source_id": "src-1", "block_id": "blk-a"}, {"source_id": "src-1", "block_ids": ["blk-a"]}):
+        action["cited_at"] = [row]
+        assert apply_repair(draft, {"citation_decisions": [action]}, prepared) == fixed
+    for places in ([{"source_id": "src-1", "block_ids": ["blk-a", "unknown"]}],
+                   [{"source_id": "src-1", "block_id": "blk-a"}] * 2):
+        action["cited_at"] = places
+        assert apply_repair(draft, {"citation_decisions": [action]}, prepared)["issues"] == [disputed]
 
 
-def test_material_page_resumes_a_disputed_citation_without_repeating_the_full_review(tmp_path, monkeypatch):
+def test_grounded_citation_dispute_finishes_material_page_and_prevents_acceptance(tmp_path, monkeypatch):
     import json
     from types import SimpleNamespace
     from src.agents import review
@@ -105,35 +112,33 @@ def test_material_page_resumes_a_disputed_citation_without_repeating_the_full_re
         "ref_kinds": ["source"], "refs": [{"id": "doc-cited"}]}]}]}]})
     original = {"category": "citation", "severity": "major", "summary": "来源 doc-cited 在正文未引用。",
                 "block_id": "blk-cited", "affected_ids": ["doc-cited"], "quoted_text": text, "issue_id": "CIT-1"}
-    calls, corrections = [], []
+    calls = []
     scores = dict.fromkeys(("science", "fidelity", "citation", "readability", "completeness"), 85)
     content = ReviewBatch("content", segments=page.segments)
     monkeypatch.setattr(review, "_content_review_pages", lambda *args, **opts: [(content, "正文"), (page, "首次完整核读资料")])
     def read(*args, **kwargs):
         prompt = args[4][-1].content
         calls.append(prompt)
-        issues = [original] if prompt == "首次完整核读资料" else []
+        issues = [original, {"issue_id": "ISS-003", "category": "readability", "severity": "minor",
+                  "summary": "需交代沿岸观测的日期", "block_id": "blk-cited", "quoted_text": "沿岸泊位通信状态"}] if prompt == "首次完整核读资料" else []
         return json.dumps({"issues": issues, "category_scores": scores,
                            "consistency_digest": [{"window": 1, "passage": 1, "statement": "只观测沿岸。"}] if prompt == "正文" else [],
                            "unresolved": ["CIT-1"] if issues else []}), []
-
-    def correct(messages):
-        facts = json.loads(messages[-1].content.split("\n", 1)[1])
-        corrections.append(facts)
-        assert "首次完整核读资料" not in messages[-1].content and len(facts["citation_disputes"]) == 1
-        action = {"index": 0, "decision": "withdraw_unused", "reason": "正文结构化引文确实出现于对应段落。",
-                  "cited_at": {"doc-cited": "wrong-block" if len(corrections) == 1 else "blk-cited"}}
-        return SimpleNamespace(content=json.dumps({"citation_decisions": [action]}))
 
     task = AgentTask(agent="review", objective="审阅")
     agent = review.ReviewAgent()
     monkeypatch.setattr(agent, "tool_loop", read)
     with ResearchStore("p", tmp_path/"review.sqlite") as store:
         runtime = SimpleNamespace(llm_available=lambda *_: True, emit=lambda *_: None,
-            llm=lambda *a, **kw: SimpleNamespace(invoke=correct),
+            llm=lambda *a, **kw: SimpleNamespace(invoke=lambda *_: SimpleNamespace(content='{}')),
             review_checkpoint_service=lambda **kw: ReviewCheckpointService(store=store, **kw))
-        first = agent._run_batched(task, ctx, runtime, UsageRecord(), [], limit=6000)
-        assert not first.payload["semantic_reviewed"]
         done = agent._run_batched(task, ctx, runtime, UsageRecord(), [], limit=6000)
-        assert done.payload["semantic_reviewed"] and len(corrections) == 2
+        assert done.payload["semantic_reviewed"] and not done.payload["accepted"]
+        issue = next(issue for issue in done.issues if issue.category == "citation")
+        assert any(item.summary == "需交代沿岸观测的日期" for item in done.issues)
+        assert issue.issue_id in done.payload["fatal_issue_ids"]
+        assert issue.quoted_text == review._review_block_texts(ctx)["blk-cited"] and issue.suggested_owner == "evidence"
+        decision = next(item for item in done.payload["unresolved_decisions"] if item["decision"] == "needs_verification")
+        assert decision["original"]["summary"] == original["summary"]
+        assert decision["cited_by_blocks"] == {"doc-cited": ["blk-cited"]}
         assert calls.count("首次完整核读资料") == 1

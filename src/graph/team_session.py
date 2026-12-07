@@ -676,6 +676,8 @@ def _stopped_review(team: TeamRun, manuscript) -> dict:
         break
     if not partial:
         partial = read_record("review-attempt.json")
+    from src.publication.review_status import scope_partial_scores
+    partial = scope_partial_scores(partial)
     coverage = partial.get("review_coverage") or {}
     if (partial.get("reviewed_manuscript") != identity or coverage.get("status") != "incomplete"
             or plan and plan.get("signature") != coverage.get("signature")):
