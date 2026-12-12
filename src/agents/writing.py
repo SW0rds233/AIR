@@ -2081,6 +2081,8 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
         return (row.get('claim_id') not in versions
                 or int(row.get('claim_version') or 1)==versions[row['claim_id']])
     verification = [row for row in verification if current_record(row)]
+    validations = [row for row in validations if current_record(row)]
+    models = [row for row in models if not row.get("stale") and current_record(row)]
     obligations = [row for row in context.objects.get('obligation') or [] if current_record(row)]
     unknown_descriptions = {
         "quantifiers": "题目中的量词或适用范围尚需确认。",

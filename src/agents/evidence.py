@@ -209,7 +209,10 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             if not targets or targets[0].version != task.hints.get("claim_version"):
                 return self.blocked(task, "证据目标的命题版本已变更，不能把旧需求关联到新论断", usage=usage)
         if task.hints.get("assess_registered"):
-            return self._assess_registered(task, context, runtime, usage)
+            result = self._assess_registered(task, context, runtime, usage)
+            if task.hints.get("reassess_revision"):
+                result.payload["reassess_revision"] = True
+            return result
         report = self._repair_report_metadata(task, context, usage)
         if report is not None:
             return report
@@ -243,6 +246,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         focus_targets = evidence_focus_targets(task, context, [claim])
         query = " ".join(row["statement"] for row in focus_targets) or claim.statement
         pool = {}
+        prior_directional = set()
         for row in context.objects.get("evidence") or []:
             if source_text_issues(row):
                 continue
@@ -250,18 +254,28 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             location = row.get("locator") or row.get("location")
             if sid and location and row.get("excerpt"):
                 material = {**row, "source_id": sid, "locator": location, "abstract": row["excerpt"]}
-                pool[(sid, material_fingerprint(material))] = material
+                key = (sid, material_fingerprint(material))
+                pool[key] = material
+                if (row.get("claim_id") == claim.id and row.get("claim_version", 1) < claim.version
+                        and row.get("reviewer") in {"llm", "human"} and row.get("support_evidence")
+                        and (row.get("relation") or row.get("support")) in {"supports", "partially_supports", "contradicts"}):
+                    prior_directional.add(key)
         already_assessed = {(row.get("source_id"), row.get("source_material_fingerprint") or material_fingerprint(row))
                             for row in context.objects.get("evidence") or []
                             if row.get("claim_id") == claim.id and row.get("claim_version") == claim.version
                             and row.get("reviewer") in {"llm", "human"}
                             and (row.get("assessment_target") or "") == (task.hints.get("target_statement") or "")}
-        candidates = sorted((row for key, row in pool.items() if key not in already_assessed),
+        # Re-read the actual passages behind older decisions against the new
+        # statement first. The old verdict is never a current-version cache hit.
+        reread = sorted((row for key, row in pool.items() if key in prior_directional - already_assessed),
+                        key=lambda row: -relevance_score(row, query))
+        candidates = sorted((row for key, row in pool.items() if key not in already_assessed | prior_directional),
                             key=lambda row: -relevance_score(row, query))
-        if len(candidates) > 4 and _remaining_assessment_calls(task, usage) > 1:
+        if len(candidates) > 4 and _remaining_assessment_calls(task, usage) > len(reread) + 1:
             candidates = self.select_related(candidates, query, task, context, runtime, usage, limit=64)
         available = _remaining_assessment_calls(task, usage)
-        selected = select_sources_for_targets(candidates, focus_targets, query=query, limit=available)
+        selected = reread[:available]
+        selected += select_sources_for_targets(candidates, focus_targets, query=query, limit=available - len(selected))
         # Prefer independent documents, then spend spare calls on different
         # passages of a document when they contain different observations.
         selected_keys = {material_fingerprint(row) for row in selected}
@@ -290,8 +304,43 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         if not assessed and not prior:
             pending.append("未形成当前版本的可定位语义判定")
         coverage = target_coverage(claim, [*(context.objects.get("evidence") or []), *assessed])
+        interpreted = assessed
+        citation_updates = []
+        if task.hints.get("reassess_revision"):
+            # A narrowed statement has already incorporated these earlier
+            # findings. Reopen interpretation only for new or changed verdicts.
+            def finding(row):
+                return (material_fingerprint(row), row.get("relation") or row.get("support"), row.get("support_scope"),
+                        row.get("supported_link") or row.get("supported_target"), row.get("scope_relation"))
+            def citation(row):
+                quote = " ".join(str(row.get("support_evidence") or "").split())
+                conditions = tuple(sorted(" ".join(s.split()) for s in (row.get("condition_notes") or [])))
+                return quote, conditions
+            previous = {}
+            for row in context.objects.get("evidence") or []:
+                if (row.get("claim_id") == claim.id and row.get("claim_version") == claim.version - 1
+                        and row.get("reviewer") in {"llm", "human"}):
+                    previous.setdefault(finding(row), set()).add(citation(row))
+            interpreted = [row for row in assessed if finding(row) not in previous]
+            if any((row.get("source_id"), material_fingerprint(row)) in prior_directional
+                   and row.get("relation") in {"background", "insufficient"} for row in interpreted):
+                citation_updates.append(ResearchNeed(kind=NeedKind.derivation, owner="reasoning",
+                    statement=f"核对 {claim.id} v{claim.version} 中已失去原文支持的论证",
+                    why="对当前表述重新判读后，旧版本的方向性依据降为背景或不足",
+                    acceptance=["核对哪些推论必须收窄或保留为假设"],
+                    hints={"claim_id": claim.id, "claim_version": claim.version, "repair_claim": True,
+                           "evidence_update": True, "trigger_id": f"reassessed-withdrawal:{claim.id}:v{claim.version}"}))
+            if any(finding(row) in previous and citation(row) not in previous[finding(row)]
+                   and row.get("relation") in {"supports", "partially_supports", "contradicts"} for row in assessed):
+                citation_updates.append(ResearchNeed(kind=NeedKind.manuscript_revision, owner="writing",
+                    statement=f"按 {claim.id} v{claim.version} 复判后的原文和适用条件核对论文表述",
+                    why="同一目标的判读方向延续，但本版的引文或条件有更新",
+                    acceptance=["使用当前版本的引文、来源和适用边界"],
+                    hints={"claim_id": claim.id, "claim_version": claim.version,
+                           "trigger_id": f"reassessed-citation:{claim.id}:v{claim.version}"}))
         needs = [*reader_needs, *self._target_followups(task, claim, [*pool.values(), *assessed], coverage),
-                 *_evidence_interpretation_needs(claim, assessed), *_model_reassessment_needs(context, assessed)]
+                 *_evidence_interpretation_needs(claim, interpreted), *_model_reassessment_needs(context, assessed),
+                 *citation_updates]
         outcome = self.partial if pending or coverage["missing"] or coverage["contradicted"] else self.completed
         return outcome(task, summary, changes=changes, needs=needs, usage=usage,
                        unresolved=pending,
@@ -559,7 +608,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     statement="依据新获得的局部证据修订机制与适用边界",
                     why="机制或参数依据发生变化，不能由证据数量直接推出整条结论成立",
                     acceptance=["引用已评判的目标和原文，保留反证、迁移条件与未闭合环节；只修订该命题"],
-                    hints={"claim_id": target.id, "repair_claim": True,
+                    hints={"claim_id": target.id, "claim_version": target.version, "repair_claim": True,
                            "evidence_update": True, "trigger_id": "evidence-interpret:" + str(task.hints.get("target_key"))
                            + ":" + str(task.hints.get("source_material_fingerprint"))}, blocking=False))
             if not useful:
@@ -744,7 +793,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     # spend another slot comparing the same text to a new claim.
                     priority = (has_prior, -score, not row.get("_read_passage"),
                                 not citation_eligible(row), row.get("content_level") != "fulltext")
-                    fresh_jobs.append((priority, job))
+                    fresh_jobs.append(((index, *priority) if task.hints.get("reassess_revision") else priority, job))
                     has_prior += 1
         fresh_jobs.sort(key=lambda entry: entry[0])
         calls = 0

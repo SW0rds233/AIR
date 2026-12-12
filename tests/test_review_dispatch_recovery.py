@@ -9,7 +9,7 @@ from src.graph.research_graph import TeamRun, TeamLoopState, TeamRunOutcome, _re
 from src.publication.manuscript_state import manuscript_identity
 
 
-@pytest.mark.parametrize("failure", ["recoverable", "permanent", "quota"])
+@pytest.mark.parametrize("failure", ["recoverable", "permanent", "quota", "account"])
 def test_review_failure_reaches_bounded_retry_instead_of_finishing_first(failure):
     draft = {"manuscript_id": "ms", "version": 1, "sections": [{"blocks": [{"text": "当前正文"}]}]}
     task = AgentTask(agent="review", objective="独立审阅")
@@ -27,12 +27,20 @@ def test_review_failure_reaches_bounded_retry_instead_of_finishing_first(failure
     run._enqueue_unverified_formal_claims = lambda: None
     run._refresh_retry_allowance = lambda *args: None
     run._latest_manuscript = lambda: draft
-    run._finish = lambda state, reason, **kwargs: setattr(state, "finished", True)
+    def finish(state, reason, **kwargs):
+        state.stop_reason = reason
+        state.finished = True
+    run._finish = finish
     calls = []
 
     def execute(task, _):
         calls.append(task.agent)
-        good = len(calls) > 1 and failure == "recoverable"
+        good = len(calls) > 1 and failure in {"recoverable", "account"}
+        if failure == "account" and not good:
+            return AgentResult(task_id=task.task_id, agent="review", outcome="blocked",
+                failure_reason="HTTP 402", payload={"pending_resume": True, "deferred_kind": "review_account",
+                    "recovery_required": "审阅服务商返回 HTTP 402（余额不足），已核准 32/62 批",
+                    "review_coverage": {"signature": "same", "completed": 32, "total": 62}})
         return AgentResult(task_id=task.task_id, agent="review", outcome="completed" if good else "partial",
             payload={"semantic_reviewed": good, "accepted": good,
                      "reviewed_manuscript": manuscript_identity(draft),
@@ -40,6 +48,15 @@ def test_review_failure_reaches_bounded_retry_instead_of_finishing_first(failure
                                           "recovery_blocked": failure == "quota"})})
 
     run._execute_one = execute
+    if failure == "account":
+        assert not run.step() and run.loop.finished and not run.loop.pending_retries
+        assert "HTTP 402" in run.loop.stop_reason and "32/62" in run.loop.stop_reason
+        assert "checkpoint_resume" not in run.loop.plan.tasks[0]["hints"]
+        run.run_id = "run"
+        assert run.reopen_deferred()
+        assert run.step()
+        assert calls == ["review", "review"] and list(run.loop.results) == [task.task_id]
+        return
     if failure == "quota":
         assert not run.step() and run.loop.finished
         assert calls == ["review"]
@@ -86,4 +103,63 @@ def test_review_quota_never_becomes_checkpoint_retry(monkeypatch, batched):
         {"heading": "结果", "blocks": [{"block_id": "b", "text": text}]}]}]})
     result = agent._run(AgentTask(agent="review", objective="独立审阅"), context, runtime, UsageRecord(), [])
     assert result.payload["recovery_blocked"]
-    assert not result.pending_resume and not result.followup_needs
+    assert result.pending_resume and result.payload["deferred_kind"] == "review_account"
+    assert not result.followup_needs
+
+
+def test_balance_failure_preserves_certified_pages_and_blocks_delivery(monkeypatch, tmp_path):
+    from src import config
+    from src.research.delivery import apply_review_gate
+    from src.research.store import ResearchStore
+    from src.utils.network_budget import NetworkBudget
+    from test_round16_review_dispatch import setup_review
+
+    monkeypatch.setattr(config, "REVIEW_PARALLELISM", 1)
+    with ResearchStore("p", tmp_path / "review.db") as store:
+        run, state, pages = setup_review(monkeypatch, store, NetworkBudget(seconds=600), n=4)
+        def fail(prompt):
+            if prompt == "b1":
+                raise RuntimeError("Error code: 402 - {'code': 30001, 'message': "
+                                   "'Sorry, your account balance is insufficient'}")
+        state["before_read"] = fail
+        failed = run()
+        assert state["calls"] == ["b0", "b1"]
+        assert failed.payload["deferred_kind"] == "review_account"
+        reason = failed.payload["recovery_required"]
+        assert "402" in reason and "余额" in reason and "1/4" in reason
+        delivery = apply_review_gate({"accepted": False, "level": "研究备忘录"}, failed.payload)
+        assert reason in delivery["blocking"]
+        assert failed.payload["review_coverage"]["completed_batch_ids"] == [pages[0][0].key]
+        del state["before_read"]
+        resumed = run()
+        assert resumed.payload["review_coverage"]["status"] == "complete"
+        assert resumed.payload["review_coverage"]["reused_batch_ids"] == [pages[0][0].key]
+
+
+@pytest.mark.parametrize("status,blocked", [(401, True), (402, True), (403, True), (429, False), (503, False)])
+def test_provider_http_status_applies_across_review_pages(status, blocked):
+    import httpx
+    from src.utils.network_budget import (NetworkBudget, ReviewAccountState, ReviewAccountError,
+        model_call, page_model_meter, review_account_reason, task_network_budget)
+
+    req = httpx.Request("POST", "https://example.test/review")
+    response = httpx.Response(status, request=req)
+    error = httpx.HTTPStatusError("Request rejected", request=req, response=response)
+    wrapped = RuntimeError("SDK request failed")
+    wrapped.__cause__ = error
+    account = ReviewAccountState()
+    budget = NetworkBudget(seconds=120)
+    def fail():
+        raise wrapped
+    with task_network_budget(budget), page_model_meter("first", account=account):
+        with pytest.raises((RuntimeError, ReviewAccountError)):
+            model_call(fail, timeout=10, phase="llm")
+    assert bool(account.reason) is blocked
+    assert (str(status) in review_account_reason(wrapped)) is blocked
+    with task_network_budget(budget), page_model_meter("second", account=account):
+        if blocked:
+            with pytest.raises(ReviewAccountError):
+                model_call(lambda: pytest.fail("unexpected upstream call"), timeout=10, phase="llm")
+            assert budget.model_attempts == 1
+        else:
+            assert model_call(lambda: "retry allowed", timeout=10, phase="llm") == "retry allowed"

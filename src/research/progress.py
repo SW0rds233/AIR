@@ -169,13 +169,17 @@ def write_run_progress(store: Any, *, project_id: str, problem_id: str,
     elif task.agent == "writing" and result.payload.get("manuscript"):
         from src.publication.manuscript_state import manuscript_identity
         draft = result.payload["manuscript"]
-        sections = [s for s in draft.get("sections") or [] if s.get("role") != "references"]
+        assembled = draft.get("sections") or []
+        sections = [s for s in assembled if s.get("role") != "references"]
+        identity = manuscript_identity(draft)
         publish(root / "writing-progress.json", json.dumps({
             "state": "completed", "completed": len(sections), "total": len(sections),
             "metadata_completed": True, "document_kind": draft.get("document_kind", "paper"),
-            "manuscript": manuscript_identity(draft), "semantic_reviewed": False}, ensure_ascii=False, indent=2))
+            "manuscript": identity, "semantic_reviewed": False}, ensure_ascii=False, indent=2))
         publish(root / "writing-sections.json", json.dumps({
-            "note": "稿件已组装，权威正文见 manuscript.json；尚需独立审阅", "sections": sections}, ensure_ascii=False, indent=2))
+            "note": "sections 统计正文章节。完整稿件和参考文献见 manuscript.json。",
+            "manuscript": identity, "body_section_count": len(sections), "assembled_section_count": len(assembled),
+            "sections": sections}, ensure_ascii=False, indent=2))
     if (root / "review-report.json").is_file():
         try:
             report["last_completed_review"] = json.loads((root / "review-report.json").read_text("utf-8"))

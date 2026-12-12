@@ -91,7 +91,8 @@ class ValidationPlanningAgent(AgentBase):
                              "subquestion": task.subquestion, "executed": False,
                              "kernel": True},
                     rationale="按竞争预测/未闭义务给出实验实施建议 (**未执行**)",
-                    input_versions={})],
+                    input_versions={kernel_outcome.payload["spec"]["claim_id"]:
+                                    kernel_outcome.payload["spec"]["claim_version"]})],
                 unresolved=list(kernel_outcome.notes), usage=usage,
                 payload={"schema": "ValidationPlan/v1", "kernel": True,
                          "spec": kernel_outcome.payload["spec"],
@@ -205,6 +206,9 @@ class ValidationPlanningAgent(AgentBase):
                 return None
             return ReasoningOutcome(ok=False, summary="没有找到本次验证所针对的已登记命题版本",
                                     payload={"refused": True, "reason": "missing_validation_target"})
+        from src.research.classification import is_applied_assertion
+        if task.hints.get("question_kind") == "validation_plan":
+            claims.sort(key=lambda c: not (is_applied_assertion(c) and c.evidence_requirements))
         for claim in claims:
             models = [m for m in _rows(context, "model") if m.get("claim_id") == claim.id
                       and (m.get("claim_version") or 1) == claim.version]
@@ -217,7 +221,7 @@ class ValidationPlanningAgent(AgentBase):
                                   row.get("claim_version", 1) == claim.version and
                                   row.get("status", "open") in {"open", "blocked"} and row.get("required", True)
                                   for row in _rows(context, "obligation"))
-            empirical = bool(claim.claim_type.value in {"causal", "associational", "predictive", "descriptive"}
+            empirical = bool(is_applied_assertion(claim)
                              and claim.evidence_requirements and (claim.mechanism_links or
                              (claim.study.treatment and claim.study.outcome)))
             if distinguishing or open_obligation or empirical:

@@ -725,8 +725,14 @@ class SupervisorAgent:
             int(r.payload.get("model_calls", r.payload.get("model_attempts", r.usage.llm_calls)))
             for r in results.values() if r.agent == "evidence"))
         from src.utils.network_budget import evidence_model_limit
-        from src.agents.research_focus import EVIDENCE_TASK_LIMIT
-        evidence_exhausted = evidence_count >= EVIDENCE_TASK_LIMIT or calls_used >= evidence_model_limit()
+        from src.agents.research_focus import EVIDENCE_TASK_LIMIT, revision_read_calls, revision_slots_left
+        call_limit = evidence_model_limit()
+        revisits_done = sum(bool(r.payload.get("reassess_revision")) for r in results.values() if r.agent == "evidence")
+        revision_slots = revision_slots_left(results.values())
+        calls_reserved = revision_slots * revision_read_calls(call_limit)
+        revision_slots = max(0, min(revision_slots, call_limit - calls_used))
+        evidence_count -= revisits_done  # Re-reading after revision cannot launch external retrieval.
+        evidence_exhausted = evidence_count >= EVIDENCE_TASK_LIMIT or calls_used >= call_limit - calls_reserved
         evidence_slots = 0 if evidence_exhausted else EVIDENCE_TASK_LIMIT - evidence_count
         from src.agents.citation_repair import metadata_repair
         # This lane has no LLM calls and a separate small run cap. It never
@@ -879,6 +885,29 @@ class SupervisorAgent:
         def claim_repair(hints):
             return bool(hints.get("repair_claim") or hints.get("rejected_candidate") or hints.get("repair_encoding"))
 
+        if first_draft or not any(row["agent"] == "review" and row["task_id"] in ready_ids - settled for row in plan.tasks):
+            # Reconcile existing sources with the registered assertion before
+            # another planned search or a retry of a source-dependent model.
+            for hint, role, slots in (("reassess_revision", "evidence", revision_slots),
+                                      ("register_from_passages", "reasoning", reasoning_slots),
+                                      ("awaiting_first_read", "evidence", evidence_slots),
+                                      ("evidence_update", "reasoning", reasoning_slots)):
+                if slots <= 0:
+                    continue
+                batch = [need for need in open_needs if need.owner == role and need.hints.get(hint)
+                         and (role != "evidence" or need.hints.get("assess_registered"))
+                         and (role != "reasoning" or reasoning_allowed(need.hints))
+                         and (hint != "evidence_update" or need.hints.get("repair_claim"))]
+                tasks = [task for task in needs_to_tasks(batch, brief=brief, plan_version=plan.version, limit=len(batch))
+                         if task.idempotency_key not in known_keys and task.hints.get("need_assignment") not in known_keys]
+                if tasks:
+                    by_claim = {}
+                    for task in tasks:
+                        task.hints["planned_science"] = True
+                        by_claim.setdefault(task.hints.get("claim_id") or task.task_id, task)
+                    return SupervisorDecision(decision=DecisionKind.dispatch,
+                        tasks=list(by_claim.values())[:min(self.max_tasks_per_round, slots)],
+                        reason="先用已有原文登记或修订命题，并复核对应版本")
         if first_draft:
             retry = self._recover_science_task(plan, planned_science, results)
             if retry and not (remaining_budget and remaining_budget.exhausted_reasons()):
@@ -915,6 +944,10 @@ class SupervisorAgent:
                 task.hints["planned_science"] = True
                 admitted.append(task)
             if admitted:
+                if not results and planned_science and all(task.agent == "evidence" for task in admitted):
+                    # Let the first successful retrieval supply a falsifiable
+                    # target before launching the other discovery questions.
+                    admitted = admitted[:1]
                 return SupervisorDecision(decision=DecisionKind.dispatch, tasks=admitted,
                                           reason="先完成依赖已满足的计划内研究子问题")
             pending_sources = [row["task_id"] for row in plan.tasks
@@ -953,6 +986,15 @@ class SupervisorAgent:
                 return SupervisorDecision(decision=DecisionKind.dispatch,
                     tasks=checks_to_run,
                     reason="核验尚未执行的已编码命题版本，保留真实证书或反例")
+        if first_draft:
+            renewals = [need for need in open_needs if need.owner == "validation" and need.hints.get("refresh_validation")]
+            tasks = needs_to_tasks(renewals, brief=brief, plan_version=plan.version, limit=len(renewals))
+            pending = [task for task in tasks if task.hints["need_assignment"] not in known_keys
+                       and task.idempotency_key not in known_keys]
+            if pending:
+                return SupervisorDecision(decision=DecisionKind.dispatch, tasks=pending[:self.max_tasks_per_round],
+                                          reason="在写稿前按新命题版本更新旧验证方案")
+
         def model_repair(need):
             return (need.owner == 'modeling' and need.hints.get('review_issue_ids')
                     and need.hints.get('repair_action') == 'research')
@@ -964,7 +1006,7 @@ class SupervisorAgent:
             row["agent"] == "review" and row["task_id"] in closing for row in plan.tasks
         ):
             checks = [need for need in open_needs if need.owner == "evidence" and (
-                need.hints.get("assess_registered") or (need.hints.get("evidence_followup")
+                (need.hints.get("assess_registered") and not need.hints.get("reassess_revision")) or (need.hints.get("evidence_followup")
                                                        and need.hints.get("evidence_pass") == 1))]
             checks = [task for task in needs_to_tasks(checks, brief=brief, plan_version=plan.version, limit=len(checks))
                       if task.idempotency_key not in known_keys and task.hints.get("need_assignment") not in known_keys]
@@ -1007,7 +1049,7 @@ class SupervisorAgent:
             key = (row.get("hints") or {}).get("repair_key")
             if key and row.get("task_id") in results:
                 repair_attempts[key] = repair_attempts.get(key, 0) + 1
-        needs = [need for need in needs if not (need.owner == "evidence" and evidence_exhausted
+        needs = [need for need in needs if not need.hints.get("reassess_revision") and not (need.owner == "evidence" and evidence_exhausted
                  and not (metadata_repair(need.hints) and metadata_slots > 0))
                  and (need.owner != "figures" or self.enable_figures)
                  and (need.owner != "reasoning" or reasoning_allowed(need.hints))
@@ -1133,7 +1175,7 @@ class SupervisorAgent:
             partial = self._partial_roles(brief, results, completed_ids=completed)
             note = (f"以下角色只交回部分成果: {', '.join(partial)}" if partial else "")
             if evidence_exhausted:
-                note += "; 证据预算达到上限（8 个任务/150 次模型调用），剩余缺口保留，停止重复检索"
+                note += f"; 常规证据额度已用尽（最多 {EVIDENCE_TASK_LIMIT} 个任务，总模型额度 {call_limit}），保留尚未核清的缺口"
             if reasoning_count >= 12:
                 note += "; 推理达到 12 个任务上限，未证明命题保留为未决，不再派生引理"
             return SupervisorDecision(decision=DecisionKind.deliver,

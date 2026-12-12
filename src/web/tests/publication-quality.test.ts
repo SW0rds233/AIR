@@ -56,6 +56,14 @@ describe('publication quality is anchored to the current manuscript', () => {
     expect(node.textContent).not.toContain('评分 0');
   });
 
+  test('shows section scores only for the matching completed batch count', () => {
+    const review = { state: 'incomplete' as const, coverage: { completed: 32, total: 62 },
+      provisional_scores: { completed: 32, total: 62, category_scores: { science: 65, citation: 45 } } };
+    expect(view({ publication_quality: { review } }).textContent).toContain('已核准 32/62 批的分项最低分　科学性 65 · 引用 45');
+    review.coverage.completed = 34;
+    expect(view({ publication_quality: { review } }).textContent).not.toContain('科学性 65');
+  });
+
   test('no historical review stays unreviewed, not waiting for re-review', () => {
     const node = view({ publication_quality: { manuscript: { version: null },
       review: { current: false, semantic_reviewed: false, score: null, reviewed_version: null } } });

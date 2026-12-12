@@ -352,6 +352,13 @@ def _route_of(row: dict[str, Any]):
     return ResearchRoute.model_validate(_row_payload(row))
 
 
+def stale_validation_targets(plans: list[dict], versions: dict[str, int]) -> list[str]:
+    """Return claims whose previous validation design lacks a current replacement."""
+    covered = {(row.get("claim_id"), row.get("claim_version") or 1) for row in plans}
+    previously_planned = {cid for cid, _ in covered}
+    return [cid for cid, version in versions.items() if cid in previously_planned and (cid, version) not in covered]
+
+
 def _validation_plan_of(row: dict[str, Any]) -> dict[str, Any]:
     """验证方案以 dict 形式进入 `experiment_specs` (schema 未定义专门类型)。
 

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from src.agents.protocol import UsageRecord
 from src.agents.runtime import TaskCancelled
-from src.utils.network_budget import current_budget, page_model_meter
+from src.utils.network_budget import ReviewAccountState, current_budget, page_model_meter
 
 
 @dataclass
@@ -22,6 +22,7 @@ class PageReview:
     halt: bool = False
     recovery_reason: str = ""
     recovery_blocked: bool = False
+    account_reason: str = ""
     metrics: dict = field(default_factory=dict)
     spent_calls: int = 0
 
@@ -58,10 +59,11 @@ def dispatch_pages(entries, *, task, usage, workers, review, on_complete, stop_c
     enqueue(entries)
     active = {}
     reserved = 0
+    account = ReviewAccountState()
 
     def execute(batch, prompt, page_task, local, cached_only, allowance):
         before = local.llm_calls
-        with page_model_meter(batch.key, attempt_limit=allowance) as meter:
+        with page_model_meter(batch.key, attempt_limit=allowance, account=account) as meter:
             try:
                 outcome = review(batch, prompt, page_task, local, cached_only, meter)
             except TaskCancelled as error:
@@ -79,7 +81,7 @@ def dispatch_pages(entries, *, task, usage, workers, review, on_complete, stop_c
                     room = budget.max_llm_calls - spent - reserved
                     if budget.max_llm_calls and room <= 0 and active and not stop_calls:
                         break
-                    cached_only = (stop_calls or bool(budget.max_llm_calls and room <= 0)
+                    cached_only = (stop_calls or bool(account.reason) or bool(budget.max_llm_calls and room <= 0)
                                    or bool(budget.exceeded_by(usage, include_tools=False)))
                     # In serial mode existing usage is available to every guard.
                     page_task, local, allowance = task, usage, 0

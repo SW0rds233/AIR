@@ -31,3 +31,17 @@ def test_legacy_partial_scores_stay_with_their_reading_scope_on_export():
     assert provisional["category_scores"] == {"science": 55} and provisional["reported_category_scores"] == {"science": 58}
     assert provisional["category_notes"] == {"science": "针对已审页"}
     assert apply_review_gate(result, verdict)["review"]["provisional_scores"] == provisional
+
+
+def test_workbench_presents_only_scores_for_the_current_manuscript_and_receipts():
+    from src.publication.manuscript_state import manuscript_identity
+    from src.publication.quality import publication_quality
+    draft = {"manuscript_id": "draft", "title": "Current", "version": 1}
+    review = {"reviewed_manuscript": manuscript_identity(draft),
+              "review_coverage": {"status": "incomplete", "completed": 32, "total": 62},
+              "category_scores": {"science": 65, "citation": 45}}
+    run = {"delivery": {"review": review}}
+    result = publication_quality(draft, run)["review"]
+    assert result["score"] is None
+    assert result["provisional_scores"] == {"completed": 32, "total": 62, "category_scores": review["category_scores"]}
+    assert not publication_quality({**draft, "title": "Revised"}, run)["review"]["provisional_scores"]
