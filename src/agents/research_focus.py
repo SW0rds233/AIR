@@ -70,9 +70,56 @@ def question_ids_for(candidate, task, context):
             if task.subquestion in {row["statement"], row["question_id"]}]
 
 
+def whole_claim_followup(claim, materials):
+    """Use the delivery gate's exact-version, locatable evidence standard."""
+    from pydantic import ValidationError
+    from src.agents.protocol import ResearchNeed
+    from src.research.classification import is_applied_assertion
+    from src.research.evidence import judged_support, quote_is_locatable
+    from src.research.query_planner import search_terms_for_target
+    from src.research.snapshot import _evidence_of
+
+    if not is_applied_assertion(claim) or claim.get("status") in {"supported", "refuted"}:
+        return None
+    cid, version = claim["id"], int(claim.get("version") or 1)
+    partial = []
+    for row in materials:
+        if (row.get("claim_id") != cid or row.get("claim_version", 1) != version
+                or row.get("reviewer") not in {"llm", "human"}):
+            continue
+        try:
+            item = _evidence_of(row)
+        except ValidationError:
+            continue
+        if item.content_supports or (item.support_scope == "claim" and item.support == "contradicts"
+                                    and quote_is_locatable(item, item.support_evidence)):
+            return None  # A direct counterexample goes to the reasoner, not a search for confirmation.
+        if judged_support(item):
+            partial.append(item)
+    if not partial:
+        return None
+    limits = list(dict.fromkeys(note for item in partial for note in item.condition_notes if note))
+    return ResearchNeed(kind="more_sources", owner="evidence",
+        statement=f"核查 {cid} v{version} 的整条命题，检索直接原文与反例",
+        why="现有可定位证据仅为局部支持，须同时核对对象、关系、结果和适用条件。",
+        acceptance=["逐段判读整条命题；仅支持某一环节时保留其局部范围和缺口，不能累加为整条支持"],
+        hints={"claim_id": cid, "claim_version": version, "target_scope": "claim",
+               "evidence_followup": True, "evidence_pass": 1,
+               "query": search_terms_for_target(claim["statement"]),
+               "scope_limits": [note[:240] for note in limits[:4]],
+               "partial_sources": len({item.source_id for item in partial}),
+               # The run has one attempt per assertion, even if interpretation
+               # subsequently changes its version. Judgements never carry over.
+               "trigger_id": f"evidence-whole:{cid}"})
+
+
 def evidence_focus_targets(task, context, claims):
     from src.research.mechanisms import empirical_target, evidence_targets
 
+    if task.hints.get("target_scope") == "claim" and task.hints.get("evidence_followup"):
+        return [{"claim_id": claim.id, "claim_version": claim.version, "kind": "claim",
+                 "statement": claim.statement} for claim in claims
+                if (claim.id, claim.version) == (task.hints.get("claim_id"), task.hints.get("claim_version"))]
     groups = {"mechanism": [], "parameter": [], "boundary": [], "question": []}
     for claim in claims:
         targets = evidence_targets(claim)

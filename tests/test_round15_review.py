@@ -9,7 +9,9 @@ from src.graph.research_graph import TeamRun
 from src.publication.manuscript_state import manuscript_identity
 
 
-@pytest.mark.parametrize("label", ["IS-001", "SCI-001", "ISS-2026-1203-001"])
+@pytest.mark.parametrize("label", ["IS-001", "SCI-001", "ISS-2026-1203-001",
+                                   "R1-sci-definitional-as-finding", "R4-CIT-01", "p2-cit-1",
+                                   "iss-te-decomp", "fid-object-indeterminate"])
 def test_grounded_page_finding_referenced_in_unresolved_is_still_an_open_finding(label):
     quote = "这一结果尚未通过独立样本验证。"
     ctx = ContextPack(objects={"manuscript": [{"sections": [{"blocks": [{"block_id": "blk", "text": quote}]}]}]})
@@ -29,6 +31,9 @@ def test_grounded_page_finding_referenced_in_unresolved_is_still_an_open_finding
     assert verdict.payload["semantic_reviewed"] and not verdict.payload["accepted"]
     assert examine({**data, "issues": [item, item]})[1] == [label]
     assert examine({**data, "issues": [{**item, "quoted_text": "不存在的原句"}]})[1] == [label]
+    assert examine({**data, "issues": [{**item, "block_id": "", "quoted_text": ""}]})[1] == [label]
+    assert examine({**data, "unresolved": [label, label.swapcase(), f"仍待核实 {label}"]})[1] == [
+        label.swapcase(), f"仍待核实 {label}"]
     assert examine({**data, "unresolved": ["缺少观测数据"]})[1] == ["缺少观测数据"]
     another = _issue_from({**item, "summary": "成本计算没有考虑设备安装"})
     assert len(_merge_issues([_issue_from(item), another], [])) == 2

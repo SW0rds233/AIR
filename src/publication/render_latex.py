@@ -480,7 +480,14 @@ def _protect_bare_commands(text: str, protect) -> str:
     return ''.join(out)
 
 
-def escape_latex(text: str) -> str:
+_TABLE_SYMBOLS = re.compile(
+    r'(?:^|(?<=[\s\u4e00-\u9fff，；：（、(]))'
+    r'[A-Za-z]+(?:[,/][A-Za-z]+){2,}'
+    r'(?=$|[\s\u4e00-\u9fff，；：）。、).])'
+)
+
+
+def escape_latex(text: str, *, table_cell: bool = False) -> str:
     """转义普通文本里的 LaTeX 特殊字符 (**保持**数学公式与已有命令)。
 
     只转义 `_ & % #`: `\\` 与 `{}` 是命令结构, 转义它们会破坏 `\\textbf{}`;
@@ -614,6 +621,11 @@ def escape_latex(text: str) -> str:
     for char, latex in _UNICODE_TO_LATEX.items():
         if char in text:
             text = text.replace(char, latex)
+    if table_cell:
+        # A p-column cannot hyphenate symbol lists such as C/L/B/A/K/P/m/q.
+        # Only break standalone text lists while math is still protected.
+        text = _TABLE_SYMBOLS.sub(
+            lambda m: re.sub(r'[,/]', lambda sep: sep[0] + r'\allowbreak{}', m[0]), text)
     for index, snippet in enumerate(inline):
         text = text.replace(f"\x00POW{index}\x00", snippet)
     for index, block in enumerate(math_blocks):
@@ -1007,7 +1019,7 @@ def _render_table(data: dict[str, Any], heading: str = '', block_id: str = '', *
     columns = ' '.join(r'>{\raggedright\arraybackslash}p{' + width + '}' for _ in header)
     from src.publication.tables import table_title
     from src.publication.math_content import math_parts
-    header_row = " & ".join(escape_latex(h) for h in header) + r" \\"
+    header_row = " & ".join(escape_latex(h, table_cell=True) for h in header) + r" \\"
     out = [r"\begingroup", r"\small",
            r"\renewcommand{\arraystretch}{1.2}",
            f"\\begin{{longtable}}{{{columns}}}",
@@ -1029,7 +1041,7 @@ def _render_table(data: dict[str, Any], heading: str = '', block_id: str = '', *
                 cells.append(escape_latex(f'见下行{label}'))
                 wide.append((label, formula))
             else:
-                rendered = escape_latex(value)
+                rendered = escape_latex(value, table_cell=True)
                 # Mixed prose/set descriptions stay text. Standalone operator
                 # fragments still need legal breaks between long identifiers.
                 rendered = re.sub(r'(\$\\(?:times|to|leftrightarrow)\$)',

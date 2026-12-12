@@ -5,6 +5,7 @@ from __future__ import annotations
 Review may challenge or downgrade conclusions, never establish their truth.
 """
 
+from collections import Counter
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -272,6 +273,10 @@ class ReviewAgent(AgentBase):
             if prior:
                 history.append({k: v for k, v in prior.items() if not k.startswith("_")
                                 and k not in {"history_before_partial", "partial_generation", "review_scope", "review_signature"}})
+        # A partial upsert moves that ledger row to the end of storage order.
+        # Keep the same scientific history in the same order for both the
+        # signature and the actual history pages on resume.
+        history.sort(key=lambda row: str(row.get("dedupe_key") or row.get("issue_id") or ""))
         context = with_history(history)
         signature = review_signature(context, policy=policy)
         service_factory = getattr(runtime, "review_checkpoint_service", None)
@@ -388,6 +393,18 @@ class ReviewAgent(AgentBase):
                     prompt = prompt.replace(_CONTENT_DIGEST_INSTRUCTION,
                         "\n上次调用超时。本次完整核读所给正文和关联材料，只提交可定位的语义问题、分项评分及说明。"
                         "consistency_digest 返回空数组，随后独立逐窗口核查。")
+                elif prior and draft is None:
+                    # Retry the same review contract without changing the input
+                    # signature of the already certified sibling pages.
+                    retry = ("\n上次回执未通过校验。仅输出一个完整的 JSON 对象，不加代码围栏。"
+                             "issues 列出已定位的作者待改问题，逐字引用本页原句。unresolved 只列仍无法核实的事项，"
+                             "不要重复意见编号。各适用项都给数值评分和扣分说明。consistency_digest 必须为数组，"
+                             + ("每个正文窗口恰好一项。" if batch.kind == "content" else "本页填 []。"))
+                    if any(item.startswith("citation:") for item in prior.get("remaining", [])):
+                        retry += ("上次书目质疑未能核实。请逐项核对来源，元数据异议须给出 metadata_checks "
+                                  "和原始出版字段依据，引用适用性另按原文判断。")
+                    if len(system) + len(prompt) + len(retry) <= REVIEW_PROMPT_CHARS:
+                        prompt += retry
                 if hasattr(runtime, "emit"):
                     runtime.emit("review_batch_started", {"task_id": task.task_id, "batch_id": batch.key,
                         "kind": batch.kind, "resuming_draft": draft is not None, "findings_only": findings_only,
@@ -543,6 +560,11 @@ class ReviewAgent(AgentBase):
                             if unfinished:
                                 remaining.extend("digest:" + segment["segment_id"] for segment in unfinished[1]["windows"])
                         remaining.extend("citation:" + str(i) for i in remaining_details.get("source_conflicts") or {})
+                        remaining.extend("score:" + key for key in remaining_details.get("invalid_score_categories") or [])
+                        remaining.extend("note:" + key for key in remaining_details.get("missing_score_explanations") or [])
+                        for field in ("unresolved", "review_blockers"):
+                            if response.get(field):
+                                remaining.append(field)
                         failure = service.record_failure(cache_sig, batch, epoch, reasons, remaining)
                         if failure["count"] >= 2:
                             page.repeated = failure["reasons"]
@@ -732,7 +754,7 @@ class ReviewAgent(AgentBase):
                     text, observations = self.tool_loop(task, runtime, tools, usage,
                         [SystemMessage(content=system), HumanMessage(content=prompt)],
                         grant=context.grant, **options)
-                    payload, parse_note = parse_review_output(text)
+                    payload, parse_note = parse_review_output(text, batch=_page)
                     payload = bind_digest_anchors(payload, _page)
                     used_tools = bool(observations)
                     response_chars = len(text or "")
@@ -765,7 +787,7 @@ class ReviewAgent(AgentBase):
                         parse_note = account_reason or f"精简材料复审未完成: {type(retry_error).__name__}: {retry_error}"
                         timeout_exhausted = True
             if isinstance(payload, dict):
-                payload = _normalize_review_anchors(payload, context)
+                payload = _normalize_review_anchors(payload, context, page=_page)
                 date_conflicts = _review_date_conflicts(payload)
                 anchor_conflicts = _review_grounding_conflicts(payload, context)
                 unused_citations = {}
@@ -789,10 +811,10 @@ class ReviewAgent(AgentBase):
                             response = runtime.llm(task, usage, stage="review").invoke([
                                 SystemMessage(content=system), HumanMessage(content=correction)])
                             from src.publication.review_repair import bind_digest_anchors, parse_review_output
-                            repaired, _ = parse_review_output(getattr(response, "content", ""))
+                            repaired, _ = parse_review_output(getattr(response, "content", ""), batch=_page)
                             repaired = bind_digest_anchors(repaired, _page)
                             if isinstance(repaired, dict):
-                                payload = _normalize_review_anchors(repaired, context)
+                                payload = _normalize_review_anchors(repaired, context, page=_page)
                     except TaskCancelled:
                         raise
                     except Exception as error:
@@ -825,18 +847,14 @@ class ReviewAgent(AgentBase):
                     category_notes = {str(key): clip(str(value), 500)
                                       for key, value in raw_notes.items()
                                       if key in _CATEGORY_WEIGHTS and value}
-                notes = as_list_of_str(payload.get("unresolved"))
-                local_refs = {note for note in notes if is_page_issue_label(note)}
-                if local_refs:
-                    # A local reference is redundant only if it names one validated
-                    # finding. A dangling label still needs the reviewer's diagnosis.
-                    by_label = [item.get("issue_id") for item in payload.get("issues") or [] if isinstance(item, dict)]
-                    grounded = {issue.issue_id for issue in issues if by_label.count(issue.issue_id) == 1}
-                    # Keep unmatched references in the repair draft so they can be
-                    # resolved if the corresponding finding later passes grounding.
-                    notes = [note for note in notes if note not in local_refs.intersection(grounded)]
-                    payload = {**payload, "unresolved": notes}
-                    notes = [f"审阅编号 {note} 缺少可核准的问题描述" if note in local_refs else note for note in notes]
+                raw_notes = payload.get("unresolved")
+                if _coverage is None and isinstance(raw_notes, list) and raw_notes:
+                    # Reviewer IDs are local to this reply. Never match a failed
+                    # page's notes against another page's findings at aggregation.
+                    raw_notes = _pending_review_notes(raw_notes, payload.get("issues"), issues, context)
+                    payload = {**payload, "unresolved": raw_notes}
+                notes = [f"审阅编号 {note} 缺少可核准的问题描述" if is_page_issue_label(note)
+                         else note for note in as_list_of_str(raw_notes)]
                 unresolved.extend(notes)
                 complete_scores = all(
                     isinstance(llm_scores.get(category), (int, float))
@@ -1202,7 +1220,7 @@ def _recover_category_note_keys(notes, scores):
     return {**notes, **{key: notes[name] for name, key in fixed.items()}}, fixed
 
 
-def _normalize_review_anchors(payload: dict, context: ContextPack) -> dict:
+def _normalize_review_anchors(payload: dict, context: ContextPack, *, page=None) -> dict:
     """Recover legacy anchors only when their quoted words occur in this version."""
     if not isinstance(payload.get('issues'), list):
         return payload
@@ -1232,6 +1250,17 @@ def _normalize_review_anchors(payload: dict, context: ContextPack) -> dict:
         location = str(item.get('locator') or '') + ' ' + str(item.get('detail') or '')
         ids.extend(re.findall(r'\bblk-[A-Za-z0-9-]+', location))
         item['affected_ids'] = list(dict.fromkeys(str(value) for value in ids if value))
+        # A reviewer may copy a block ID incorrectly. Recover only a unique
+        # literal quote from the windows actually supplied on this page.
+        key, literal = item.get("block_id"), item.get("quoted_text")
+        if (page and page.kind in {"content", "material"} and isinstance(key, str) and key not in blocks
+                and isinstance(literal, str) and len(normalize(literal)) >= 8
+                and not any(ref in blocks for ref in item["affected_ids"])):
+            matches = {row["block_id"] for row in page.segments if literal in row["text"]}
+            if len(matches) == 1:
+                item["block_id"] = matches.pop()
+                item["affected_ids"] = [ref for ref in item["affected_ids"] if ref != key]
+                item["anchor_recovered"] = True
         targets = ([item['block_id']] if item.get('block_id') else
                    [value for value in item['affected_ids'] if value in blocks])
         if item.get('quoted_text') and len(targets) == 1 and targets[0] in blocks:
@@ -1413,6 +1442,22 @@ def _review_grounding_conflicts(payload: dict, context: ContextPack) -> dict[int
                    for expr in claimed):
                 conflicts[index] = f'审阅意见 {index + 1} 所称公式原句不在当前目标块；须以当前 math 字段重新核查'
     return conflicts
+
+
+def _pending_review_notes(notes, reported, validated, context):
+    """Remove only exact references to a unique, located finding. It stays open in issues."""
+    counts = Counter(row["issue_id"] for row in reported or [] if isinstance(row, dict)
+                     and isinstance(row.get("issue_id"), str))
+    if not counts:
+        return notes
+    material_ids = {row[key] for kind in ("claim", "model", "obligation", "verification", "evidence", "figure")
+                    for row in context.objects.get(kind) or [] for key in ("id", "source_id")
+                    if isinstance(row.get(key), str)}
+    explained = {issue.issue_id for issue in validated if counts[issue.issue_id] == 1
+                 and (issue.quoted_text.strip() and issue.affected_refs
+                      or any(ref.id in material_ids for ref in issue.affected_refs))}
+    # Structured notes still need independent adjudication on global pages.
+    return [note for note in notes if not isinstance(note, str) or note.strip() not in explained]
 
 
 def _issues_from_payload(value: Any) -> list[ReviewIssueRef]:
@@ -1629,10 +1674,10 @@ def _merge_issues(primary: list[ReviewIssueRef],
         quote = "".join(issue.quoted_text.split())
         summary = " ".join(issue.summary.split())
         criteria = tuple(sorted({" ".join(s.split()) for s in issue.acceptance if s.strip()}))
-        # Numbered labels restart on each reviewer page, even on two material
-        # pages discussing different defects in the same manuscript block.
+        # Even descriptive IDs can restart on each material page. They do
+        # not establish that two different diagnoses are the same finding.
         local_label = is_page_issue_label(issue.issue_id)
-        keys = [] if local_label else [(scope, "id", issue.issue_id)]
+        keys = [] if local_label else [(scope, "id", issue.issue_id, summary)]
         if summary and (anchors or local_label):
             keys.append((scope, "summary", summary, quote))
         if anchors and quote and criteria:

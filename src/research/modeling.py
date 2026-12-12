@@ -8,35 +8,54 @@ from dataclasses import dataclass, field
 from src.research.schemas import Claim, SourceEvidence, stable_id
 
 
-def conditional_frameworks_for(models: list[dict], questions: list[dict]) -> dict[str, str]:
-    """Select a framework for construction only. This grants no evidence to any claim."""
-    choices = {}
+def framework_decisions(models: list[dict], questions: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
+    """Keep the reason for abstention alongside each construction-only choice."""
+    choices, pending = {}, {}
     for question in questions:
         qid = question.get("question_id") or question.get("id")
-        if not qid or question.get("kind") != "model_construction":
+        if question.get("kind") != "model_construction":
+            continue
+        if not qid:
+            pending["未登记"] = "缺少建模问题标识，无法核对模型归属"
             continue
         candidates = [m for m in models if qid in (m.get("question_ids") or []) and not m.get("stale")]
+        if any(m.get("selected") for m in candidates):
+            continue
         if len(candidates) != 1:
+            pending[qid] = "没有对应候选模型" if not candidates else "多个候选模型尚无唯一比较结论"
             continue
         model = candidates[0]
-        if model.get("selected") or model.get("validation_problems"):
+        if model.get("validation_problems"):
+            pending[qid] = "模型字段或来源校验未通过"
             continue
         if not all(isinstance(model.get(k), str) and model[k].strip()
                    for k in ("id", "name", "mechanism", "formal_encoding", "applicability", "why_chosen")):
+            pending[qid] = "缺少模型标识、机制、表达式、适用域或比较理由"
             continue
         variables = model.get("variables") or []
         assumptions = model.get("assumptions") or []
         if not variables or not all(isinstance(v, dict) and all(v.get(k) for k in
                                     ("symbol", "meaning", "unit", "domain")) for v in variables):
+            pending[qid] = "变量、单位或取值域不完整"
             continue
         if not assumptions or not all(isinstance(a, dict) and a.get("statement") and
                   a.get("origin") in {"user_assumption", "proposed"} for a in assumptions):
+            pending[qid] = ("存在外部事实前提，需独立判读或另提不依赖该事实的条件模型"
+                            if any(isinstance(a, dict) and a.get("origin") == "external" for a in assumptions)
+                            else "缺少明确的题设或研究假设")
             continue
         if any(isinstance(item, str) and item.strip() for item in model.get("open_conditions") or []) and any(
                 isinstance(alt, dict) and alt.get("name") and alt["name"] != model["name"] and alt.get("reason")
                 for alt in model.get("rejected") or []):
             choices[qid] = model["id"]
-    return choices
+        else:
+            pending[qid] = "缺少待观测条件或替代模型及舍弃原因"
+    return choices, pending
+
+
+def conditional_frameworks_for(models: list[dict], questions: list[dict]) -> dict[str, str]:
+    """A conditional choice grants no evidence to any claim."""
+    return framework_decisions(models, questions)[0]
 
 # 单位识别 (与只读数据适配器同一份关键词表)
 _UNIT_HINTS = {

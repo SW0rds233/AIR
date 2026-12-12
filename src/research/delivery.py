@@ -153,18 +153,15 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
     models = getattr(snapshot, "models", ())
     versions = {c.id: c.version for c in snapshot.claims}
     models = [m for m in models if not m.claim_id or (m.claim_version or 1) == versions.get(m.claim_id)]
-    from src.research.modeling import conditional_frameworks_for
-    frameworks = conditional_frameworks_for([m.model_dump(mode="json") for m in models], questions)
+    from src.research.modeling import framework_decisions
+    frameworks, missing_construction = framework_decisions([m.model_dump(mode="json") for m in models], questions)
     for model in models:
         if model.id in frameworks.values():
             theory.unresolved.append(f"模型「{model.name}」选用于条件分析，适用域为{model.applicability}。"
                                      "尚待检验：" + "；".join(model.open_conditions))
     selected_refs = {(m.id, m.version) for m in models if m.selected}
-    selected_questions = {qid for m in models if m.selected for qid in m.question_ids}
-    missing_construction = any((q.get("question_id") or q.get("id")) not in selected_questions | frameworks.keys()
-                               for q in questions if q.get("kind") == "model_construction")
-    missing_claim_model = any((ref.id, ref.version) not in selected_refs
-                              for claim in snapshot.claims if (ref := claim.model_ref))
+    missing_claim_models = [f"{claim.id} v{claim.version}" for claim in snapshot.claims
+                            if (ref := claim.model_ref) and (ref.id, ref.version) not in selected_refs]
     scenarios = [claim for claim in snapshot.claims if claim.claim_type.value == "scenario" and claim.mechanism_links]
     question_inputs = {q["subquestion_id"]: q.get("depends_on") or [] for q in
                        (run.get("brief") or {}).get("subquestions") or [] if q.get("subquestion_id")}
@@ -183,10 +180,13 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
         if claim.model_ref and (claim.model_ref.id, claim.model_ref.version) in model_refs:
             continue
         missing_scenarios.append(f"{claim.id} v{claim.version}")
-    if missing_construction or missing_claim_model or missing_scenarios:
+    if missing_construction or missing_claim_models or missing_scenarios:
+        construction_detail = "".join(f"建模问题 {qid}：{reason}。" for qid, reason in missing_construction.items())
+        claim_detail = ("以下命题引用的模型版本尚未选定：" + "、".join(missing_claim_models) + "。"
+                        if missing_claim_models else "")
         scenario_detail = "以下场景缺少对应模型：" + "、".join(missing_scenarios) + "。" if missing_scenarios else ""
         theory.reasons.append(f"建模任务共登记 {len(models)} 个候选模型，尚未选定可用于结论的模型；"
-                              f"{scenario_detail}需给出适用条件、比较依据或可区分候选的观测。")
+                              f"{construction_detail}{claim_detail}{scenario_detail}需给出适用条件、比较依据或可区分候选的观测。")
         theory.passed = False
     from src.research.snapshot import stale_validation_targets
     specs = getattr(snapshot, "experiment_specs", None) or ()
