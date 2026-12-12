@@ -19,7 +19,16 @@ def empirical_target(text: str) -> bool:
 def mechanism_links(statement: str) -> list[str]:
     links = []
     for sentence in re.split(r"[；;。\n]", statement or ""):
-        parts = [part.strip() for part in re.split(r"→|⇒|->", sentence)]
+        # A numeric series such as 13→18→33 describes measurements. Splitting
+        # it creates truncated targets and can displace every real mechanism.
+        start, parts = 0, []
+        for arrow in re.finditer(r"→|⇒|->", sentence):
+            if (re.search(r"\d\s*[%％‰°]?\s*$", sentence[:arrow.start()])
+                    and re.match(r"\s*[+−-]?\d", sentence[arrow.end():])):
+                continue
+            parts.append(sentence[start:arrow.start()].strip())
+            start = arrow.end()
+        parts.append(sentence[start:].strip())
         for left, right in zip(parts, parts[1:]):
             if left and right:
                 links.append(f"{left[-160:]} → {right[:160]}")

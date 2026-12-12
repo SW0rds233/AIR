@@ -305,7 +305,8 @@ def collect_evidence(
 gather_evidence = collect_evidence
 
 
-def build_support_judge(llm, *, target_statement: str = "") -> Callable[[Claim, SourceEvidence], SourceEvidence] | None:
+def build_support_judge(llm, *, target_statement: str = "",
+                        whole_claim: bool = False) -> Callable[[Claim, SourceEvidence], SourceEvidence] | None:
     """构造带条件的语义支持判定器。"""
     if llm is None:
         return None
@@ -339,6 +340,9 @@ def build_support_judge(llm, *, target_statement: str = "") -> Callable[[Claim, 
             f"命题: {claim.statement}\n"
             + (f"本次定向核查的具体前提或链环: {target_statement}。只判该目标，其他相关内容只作背景。\n"
                if target_statement else "")
+            + ("本次核查整条命题。必须明确填写 support_scope；仅当本段原文直接覆盖全部关键对象、"
+               "关系、结果与适用条件时，才可判 claim 范围的 supports。不能拼接其他资料或把规划当成实测。"
+               "有局部依据须按实际范围判读，反证也须如实记录。\n" if whole_claim else "")
             + f"待核查的候选机制链环: {json.dumps(dict(enumerate(links, 1)), ensure_ascii=False)}\n"
             + f"参数/假设依据需求: {json.dumps(dict(enumerate(targets['parameter_assumption'], 1)), ensure_ascii=False)}\n"
             + "模型公式的参数取值或经验前提应单独核查；文献不必复述自定义公式。"
@@ -406,6 +410,8 @@ def build_support_judge(llm, *, target_statement: str = "") -> Callable[[Claim, 
         scope = str(data.get("support_scope") or "claim")
         link = str(data.get("supported_link" if scope == "mechanism_link" else "supported_target") or "")
         directional = relation in {"supports", "partially_supports", "contradicts"}
+        if whole_claim and directional and not data.get("support_scope"):
+            return mark_pending(item, "整条命题补核未明确判读范围", original=relation)
         reason = str(data.get("reason", "") or "模型语义判定")
         if scope in targets and "scope_target_index" in data:
             index = data["scope_target_index"]

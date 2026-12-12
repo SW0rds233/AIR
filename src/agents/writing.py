@@ -66,7 +66,7 @@ class WritingAgent(AgentBase):
     """写作角色。"""
 
     role = "writing"
-    prompt_version = "writing/v2"
+    prompt_version = "writing/v3"
     kinds = ("manuscript", "block")
 
     SYSTEM = """你是"写作"智能体。
@@ -96,6 +96,9 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
    一个块承担一个主要断言，最多关联两条命题；长段按论证步骤拆块，限定语紧邻其断言。
 3. 引用只使用**给定的来源清单**; 清单里没有的来源一律不得出现。
    只有摘要时只能报告摘要实际表达的内容；只有书目时不能宣称核读了结果。
+   区分研究对象、类比对象和既有替代方案。逐条核对主体、时期和指标，不把一种系统的
+   计划或试验写成另一种系统的能力。摘录没有展示某项数据，不能推出原文或所有公开材料
+   都没有，缺少可比观测时只说明本研究无法判断的具体关系。
    应用文献定理必须核查原文条件；缺全文时提出补读需求，不以引用替代证明。
    正文里不要手写 `[1]` 或来源内部 id; 用 `ref_ids` 关联来源, 编号由渲染器分配;
    来源清单为空时, 正文一个引用标记都不要写 (没有来源就不可能有引用);
@@ -624,7 +627,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             f"全部子问题及回答要求: {json.dumps(packet.research_questions, ensure_ascii=False)}\n"
             f"交付形态: {packet.deliverables}\n"
             f"当前陈述、核验的具体算式及仍缺的前提: {basis}\n"
-            f"模型: {[m.get('name') for m in packet.models[:8]]}\n"
+            f"{_model_comparison(packet)}\n"
             f"文献主题: {[s.get('title') for s in sources[:12]]}\n"
             f"当前问题: {[i.get('summary') for i in packet.review_issues[:16]]}\n"
             f"可用章节功能: {json.dumps(baseline, ensure_ascii=False)}")
@@ -658,7 +661,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
             if task.budget.exceeded_by(usage):
                 raise DraftInterrupted("本次写作任务预算用尽，完成章节已保存", checkpoint_progress(signature, draft))
             prior, issues = revision_section(packet, plan)
-            material = _section_material(packet, str(plan["role"]), sources)
+            material = _section_material(packet, str(plan["role"]), sources, question_ids=plan.get("question_ids"))
             previous = "已写内容（复用此前的符号与定义表）: " + json.dumps(
                 [_section_overview(section) for section in sections], ensure_ascii=False)
             prompt = (
@@ -677,6 +680,9 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 "涉及作用机制时交代活动、信息变化、行为响应、可观测结果及反事实；技术要求须由具体业务约束推导，未知参数保留为假设。"
                 "本节只展开大纲分配的论点。已在前节定义的符号、整组方程、成本边界例和口径区分，"
                 "沿用原符号并按章名指向首次推导；后文只补本节新增的推论、证据或不同前提。"
+                "方法给出判据与变量定义，按对象逐行比较的表留给结果。"
+                "如果已有表格比较了同组对象，直接援引前表并补充新增预测或反例，不换列名重制近似表。"
+                "表中每行与正文采用相同的分析单位、因果方向和限定，不能从结构变化推出总量增长。"
                 "结论给出这个问题的有限答案与最能区分解释的一项观测，不复述各章或逐条再列公式。"
                 "避免把多个模型、假设和结论塞进一个长段；每块最多关联两条命题，便于独立核查与修订。"
                 "核对每条机制所用命题版本及实际链环数。一个可证伪条件只展开一次，后文解释其新含义。"
@@ -723,9 +729,11 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                     f"研究问题: {packet.main_question or packet.original_request}\n"
                     "已写正文概览:\n" + "\n".join(synopsis) + "\n"
                     f"陈述与实际核验目标、未闭合环节：{basis}\n"
+                    f"{_model_comparison(packet)}\n"
                     "据实际正文生成准确的学术标题、150–350 字摘要和 3–6 个关键词。"
                     "优先解释最能回答开篇疑问的一个机制及其边界，以文字传达结果，不罗列各条算式。"
                     "没有已核验命题时，直接写模型提出了什么可检验关系以及什么观测可以区分候选解释。"
+                    "不把定义直接蕴含的关系或恒等式作为研究发现。"
                     "不写修订过程，不把待核验候选称为实证结果。"
                     "只返回 JSON: {\"title\":\"\",\"abstract\":\"\","
                     "\"keywords\":[\"\"]}。")),
@@ -1283,7 +1291,8 @@ def _section_overview(section: dict) -> dict:
             definition_tables.append(data)
         else:
             tables.append({"title": block.get("heading"), "columns": data["header"],
-                           "row_labels": [clip(str(row[0]), 80) for row in data["rows"][:30]]})
+                           "row_labels": [clip(str(row[0]), 80) for row in data["rows"][:30]],
+                           "comparisons": [clip(" | ".join(map(str, row)), 220) for row in data["rows"][:10]]})
     # Preserve definitions and actual table entries across section calls. Row
     # labels alone lose units, cost baselines and symbol meanings.
     definitions = [str(block.get("text") or "") for block in blocks
@@ -1361,12 +1370,50 @@ def _pending_checks_prompt(packet: WritingPacket) -> str:
                           for row in pending], ensure_ascii=False))
 
 
+def _model_comparison(packet: WritingPacket) -> str:
+    """Give the outline, body and abstract the same question-level decision."""
+    import json
+    from src.research.modeling import framework_decisions
+
+    choices, pending = framework_decisions(packet.models, packet.research_questions)
+    if not packet.models and not pending:
+        return ""
+    selection = []
+    for model in packet.models[:10]:
+        scoped = [qid for qid, mid in choices.items() if mid == model.get("id")]
+        selection.append({
+            "id": model.get("id"), "name": model.get("name"), "question_ids": model.get("question_ids", []),
+            "claim_id": model.get("claim_id"), "claim_version": model.get("claim_version"),
+            "selected": model.get("selected") is True, "conditional_framework": bool(scoped),
+            "conditional_for": scoped, "source_refs": model.get("source_refs") or [],
+            "why_chosen": model.get("why_chosen"), "rejected": model.get("rejected") or [],
+            "applicability": model.get("applicability"), "validation_problems": model.get("validation_problems") or [],
+        })
+    return ("模型比较记录。conditional_framework=true 仅对 conditional_for 中的问题选作条件分析框架，"
+            "写明适用域、比较理由与待测条件，不提供经验支持。其他未选模型仅讨论候选解释，"
+            "有 validation_problems 的模型不可用于推论。来源编号不能替代原文判读。\n"
+            + json.dumps({"models": selection, "pending": pending}, ensure_ascii=False))
+
+
 def _section_material(packet: WritingPacket, role: str,
-                      sources: list[dict[str, Any]]) -> str:
+                      sources: list[dict[str, Any]], *, question_ids=None) -> str:
     """Give each section only the registered evidence it can actually use."""
     import json
 
     take = 20 if role == "literature" else 12 if role in {"method", "result", "revision"} else 6
+    focus = set(question_ids or [])
+    models = [m for m in packet.models if not m.get("validation_problems")]
+    if focus:
+        models.sort(key=lambda m: not focus.intersection(m.get("question_ids") or []))
+        targets = {(c.get("id"), c.get("version", 1)) for c in packet.claims
+                   if focus.intersection(c.get("question_ids") or [])}
+
+        def has_target(source):
+            return any((r.get("claim_id"), r.get("claim_version", 1)) in targets
+                       for r in [source, *source.get("_support_assessments", [])]
+                       if (r.get("relation") or r.get("support")) in {"supports", "partially_supports", "contradicts"})
+
+        sources = sorted(sources, key=lambda row: not has_target(row))
     source_rows = []
     for row in sources[:take]:
         source_id = str(row.get("source_id") or row.get("id") or "")
@@ -1374,7 +1421,7 @@ def _section_material(packet: WritingPacket, role: str,
         source_rows.append({
             "ref_id": source_id, "title": row.get("title"),
             "authors": row.get("authors"), "year": row.get("year"),
-            "content_level": row.get("content_level"), "relation": row.get("relation"),
+            "content_level": row.get("content_level"), "relation": row.get("relation") or row.get("support"),
             "support_scope": row.get("support_scope", "claim"),
             "supported_link": row.get("supported_link"), "condition_notes": row.get("condition_notes"),
             "supported_target": row.get("supported_target"),
@@ -1392,17 +1439,8 @@ def _section_material(packet: WritingPacket, role: str,
     pieces = []
     if pending := _pending_checks_prompt(packet):
         pieces.append(pending)
-    if packet.models:
-        from src.research.modeling import conditional_frameworks_for
-        frameworks = set(conditional_frameworks_for(packet.models, packet.research_questions).values())
-        selection = [{"id": model.get("id"), "name": model.get("name"),
-                      "selected": model.get("selected") is True, "claim_id": model.get("claim_id"),
-                      "conditional_framework": model.get("id") in frameworks,
-                      "claim_version": model.get("claim_version"), "source_refs": model.get("source_refs") or []}
-                     for model in packet.models[:10]]
-        pieces.append("模型比较记录。conditional_framework=true 表示按列明的假设选作条件分析框架，"
-                      "请写明适用域、选择理由与待检验条件。该选择不提供经验支持；其他未选模型仅作候选讨论。"
-                      + json.dumps(selection, ensure_ascii=False))
+    if comparison := _model_comparison(packet):
+        pieces.append(comparison)
     if role in {"result", "conclusion", "revision"}:
         pieces.append("命题陈述与实际检验的目标逐项对应（只有 checked 中的算式可归于核验）。"
                       "其余推论须给出推导；从模型变量推广到行为或经验结果须给出桥接假设。\n"
@@ -1419,7 +1457,7 @@ def _section_material(packet: WritingPacket, role: str,
         pieces.append("模型及适用条件: " + json.dumps([
             {key: row.get(key) for key in ("id", "version", "claim_id", "name", "mechanism", "formal_encoding",
                 "variables", "variable_domains", "units", "assumptions", "approximations", "boundaries", "applicability", "open_conditions")}
-            for row in packet.models[:10]], ensure_ascii=False)[:14000])
+            for row in models[:10]], ensure_ascii=False)[:14000])
         pieces.append("验证与数据计划: " + json.dumps(packet.validations[:5], ensure_ascii=False)[:4500])
     if role in {"result", "discussion", "conclusion", "revision"}:
         pieces.append("已通过的核验记录（scope=step 仅覆盖局部）: " + json.dumps([
@@ -2071,7 +2109,6 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
     """
     brief = (context.objects.get("brief") or [{}])[0]
     from src.kb.text_quality import quarantine_source_text
-    evidence = [quarantine_source_text(row) for row in context.objects.get("evidence") or []]
     claims = context.objects.get("claim") or []
     models = context.objects.get("model") or []
     validations = context.objects.get("validation_plan") or []
@@ -2080,9 +2117,18 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
     def current_record(row):
         return (row.get('claim_id') not in versions
                 or int(row.get('claim_version') or 1)==versions[row['claim_id']])
+
+    def active_input(row):
+        if row.get("stale"):
+            return False
+        return not row.get("claim_id") or (row["claim_id"] in versions and current_record(row))
+
+    # A previous version's judgement may share a document with current text.
+    # Drop it before rank_sources merges assessments by document.
+    evidence = [quarantine_source_text(row) for row in context.objects.get("evidence") or [] if active_input(row)]
     verification = [row for row in verification if current_record(row)]
     validations = [row for row in validations if current_record(row)]
-    models = [row for row in models if not row.get("stale") and current_record(row)]
+    models = [row for row in models if active_input(row)]
     obligations = [row for row in context.objects.get('obligation') or [] if current_record(row)]
     unknown_descriptions = {
         "quantifiers": "题目中的量词或适用范围尚需确认。",

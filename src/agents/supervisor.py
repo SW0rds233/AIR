@@ -885,12 +885,32 @@ class SupervisorAgent:
         def claim_repair(hints):
             return bool(hints.get("repair_claim") or hints.get("rejected_candidate") or hints.get("repair_encoding"))
 
+        def evidence_priority(item):
+            # Distinct sources rank competing searches, never strength of support.
+            return (item.hints.get("target_scope") != "claim", -item.hints.get("partial_sources", 0),
+                    not item.hints.get("evidence_followup"))
+
+        discovery_slots = evidence_slots
+        if first_draft and evidence_slots:
+            # One applied assertion with a live gap takes the final ordinary
+            # slot before another first read. Revision reserves stay untouched.
+            gaps = [n for n in open_needs if n.owner == "evidence" and n.hints.get("evidence_followup")
+                    and n.hints.get("target_scope") == "claim" and n.hints.get("evidence_pass") == 1]
+            for task in needs_to_tasks(sorted(gaps, key=evidence_priority), brief=brief,
+                                       plan_version=plan.version, limit=len(gaps)):
+                if task.idempotency_key not in known_keys and task.hints["need_assignment"] not in known_keys:
+                    if evidence_slots == 1:
+                        return SupervisorDecision(decision=DecisionKind.dispatch, tasks=[task],
+                                                  reason="用最后一个常规证据任务核查尚无直接依据的应用命题")
+                    discovery_slots -= 1
+                    break
+
         if first_draft or not any(row["agent"] == "review" and row["task_id"] in ready_ids - settled for row in plan.tasks):
             # Reconcile existing sources with the registered assertion before
             # another planned search or a retry of a source-dependent model.
             for hint, role, slots in (("reassess_revision", "evidence", revision_slots),
                                       ("register_from_passages", "reasoning", reasoning_slots),
-                                      ("awaiting_first_read", "evidence", evidence_slots),
+                                      ("awaiting_first_read", "evidence", discovery_slots),
                                       ("evidence_update", "reasoning", reasoning_slots)):
                 if slots <= 0:
                     continue
@@ -934,9 +954,9 @@ class SupervisorAgent:
             admitted = []
             for task in science_tasks:
                 if task.agent == "evidence":
-                    if evidence_slots <= 0:
+                    if discovery_slots <= 0:
                         continue
-                    evidence_slots -= 1
+                    discovery_slots -= 1
                 if task.agent == "reasoning":
                     if not reasoning_allowed(task.hints):
                         continue
@@ -954,7 +974,7 @@ class SupervisorAgent:
                                if row["task_id"] in ready_ids and row["agent"] == "evidence"
                                and (row.get("hints") or {}).get("question_purpose") == "research"
                                and plan_keys[row["task_id"]] not in dispatched_keys]
-            source_tasks, _ = self._tasks_for(plan, pending_sources[:evidence_slots], remaining_budget)
+            source_tasks, _ = self._tasks_for(plan, pending_sources[:discovery_slots], remaining_budget)
             if source_tasks:
                 for task in source_tasks:
                     task.hints["planned_science"] = True
@@ -1012,7 +1032,7 @@ class SupervisorAgent:
                       if task.idempotency_key not in known_keys and task.hints.get("need_assignment") not in known_keys]
             # Use the bounded evidence slots on distinct registered claims.
             # A concrete gap from a prior reading takes precedence over another broad pass.
-            checks.sort(key=lambda task: not task.hints.get("evidence_followup"))
+            checks.sort(key=evidence_priority)
             distinct = {}
             for check in checks:
                 distinct.setdefault(check.hints.get("claim_id") or check.task_id, check)

@@ -41,6 +41,21 @@ def test_table_can_break_pages_and_repeats_header_without_losing_rows():
     assert r'\begin{table}' not in tex and 'x23' in tex
 
 
+def test_table_variable_lists_wrap_without_changing_math_or_links():
+    from src.publication.render_latex import escape_latex, render_latex
+    symbols = 'C/L/B/A/K/P/m/q'
+    protected = r'$\text{指标 C/L/B/A/K/P/m/q 阈值}$、\url{https://example.org/C/L/B}、1,000,000'
+    block = Block(role='table', data={
+        'header': ['C,L,B,R,E,K', '说明'],
+        'rows': [[f'关键海区达到 {symbols} 阈值', protected]],
+    })
+    tex = render_latex(Manuscript(sections=[Section(blocks=[block])]))
+    assert tex.count(r',\allowbreak{}'.join('CLBREK')) == 2
+    assert r'/\allowbreak{}'.join('CLBAKPmq') in tex
+    assert escape_latex(protected) in tex
+    assert escape_latex(symbols) == symbols
+
+
 def publication(**kwargs):
     return {'title':'Study', 'authors':'SHI Weigang', 'year':'2009', 'venue':'Journal',
             'publication_type':'journal-article', 'publication_status':'published',

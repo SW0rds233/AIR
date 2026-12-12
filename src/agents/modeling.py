@@ -24,7 +24,7 @@ from src.agents.protocol import (
     ResearchNeed,
     UsageRecord,
 )
-from src.agents.runtime import AgentRuntime, ToolSpec
+from src.agents.runtime import AgentRuntime, TaskCancelled, ToolSpec
 from src.agents.tools import readonly_data_tools
 from src.research.schemas import ResearchModel, stable_id
 from src.agents.research_focus import focused_questions, question_ids_for
@@ -46,7 +46,7 @@ class ModelingAgent(AgentBase):
     """问题建模角色。"""
 
     role = "modeling"
-    prompt_version = "modeling/v1"
+    prompt_version = "modeling/v2"
     kinds = ("model", "assumption", "definition")
 
     SYSTEM = """你是"问题建模"智能体。
@@ -69,6 +69,11 @@ class ModelingAgent(AgentBase):
 - 每个模型用 question_ids 关联实际回答的已登记研究问题。应用研究应说明活动、
   信息或作用机制、可观测结果、反事实与适用边界；技术条件应落到可测指标及阈值来源。
   净收益定义和代数移项只是分析工具，不能代替机制、差异化预测或可检验的结果。
+- claim_id 只填写本次可绑定且模型直接解释的命题。材料所属的命题不是默认建模对象。
+  若任务是构建条件框架，优先把文献背景与模型前提分开。仅将题目明确给定的条件标作
+  user_assumption，作者引入的可检验假设标作 proposed。资料中的个案、类比、未观测
+  参数放在适用性讨论或 open_conditions 中，不能假定主体、技术或时期可以互换。
+  使用 external 时，statement 必须逐字采用本次可用的外部前提，每条来源均须支持该项。
 - background 关系只说明选题或机制背景，不支持外部假设。只有背景材料时仍可提出
   条件模型：将本研究引入的假设明确标为 proposed，逐条列出可证伪的 open_conditions。
   不得把未知外部事实改名为假设以冒充事实；写清它是假设且尚待检验。
@@ -125,6 +130,9 @@ class ModelingAgent(AgentBase):
         if kernel_result is not None:
             return kernel_result
 
+        construction = _construction_requested(task, context)
+        claim_rows = _modeling_claim_rows(task, context)
+        premises = _checked_premises(grounded_evidence, claim_rows)
         if runtime.llm_available() and not task.budget.exceeded_by(usage):
             from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -134,7 +142,8 @@ class ModelingAgent(AgentBase):
                 f"{clip(str(row.get('title', '')), 140)} | "
                 f"{clip(str(row.get('excerpt', '')), 350)} | "
                 f"定位 {row.get('locator') or '无'} | relation={row.get('relation') or row.get('support')} "
-                f"claim_id={row.get('claim_id', '')} scope={row.get('support_scope', '')}"
+                f"scope={row.get('support_scope', '')} "
+                f"局部判读={row.get('scope_relation', '')} 适用限制={clip(str(row.get('condition_notes') or ''), 220)}"
                 for row in grounded_evidence[:20])
             if no_empirical_basis:
                 source_lines = ("当前无已判定来源。仅据题设构造条件模型，保留符号参数、量纲、"
@@ -149,7 +158,11 @@ class ModelingAgent(AgentBase):
                 f"# 建模目标\n{task_intent(task)}\n"
                 f"# 应回答的研究问题\n{json.dumps(focused_questions(task, context), ensure_ascii=False)}\n"
                 f"# 验收标准\n" + "\n".join(f"- {c}" for c in task.acceptance_criteria) + "\n"
-                f"# 已检索资料 (只可据此标记文献支持的假设)\n"
+                f"# 本次可绑定命题（没有对应命题则留空）\n"
+                f"{json.dumps({r['id']: r.get('statement') for r in claim_rows}, ensure_ascii=False)}\n"
+                f"# 本次可用的外部前提（按来源编号，空集时不得引入 external 前提）\n"
+                f"{json.dumps(premises, ensure_ascii=False)}\n"
+                f"# 已检索资料（背景参考，不扩大前提范围）\n"
                 f"{source_lines or '(当前没有可定位资料)'}"
             )
             llm = runtime.llm(task, usage, stage="modeling")
@@ -157,6 +170,13 @@ class ModelingAgent(AgentBase):
                 result = llm.invoke([SystemMessage(content=self.SYSTEM),
                                      HumanMessage(content=prompt)])
                 payload, parse_note = extract_json(getattr(result, "content", ""))
+                if (construction and not (isinstance(payload, dict) and payload.get("models"))
+                        and parse_note and not task.budget.exceeded_by(usage)):
+                    result = llm.invoke([SystemMessage(content=self.SYSTEM), HumanMessage(content=prompt +
+                        "\n前次响应无法解析。仅输出紧凑 JSON，公式中反斜杠须转义，缺失的观测放入 open_conditions。")])
+                    payload, parse_note = extract_json(getattr(result, "content", ""))
+            except TaskCancelled:
+                raise
             except Exception as e:  # noqa: BLE001 - 调用失败退到确定性路径
                 payload, parse_note = None, f"建模调用失败: {e}"
             if isinstance(payload, dict):
@@ -164,7 +184,7 @@ class ModelingAgent(AgentBase):
                               if isinstance(c, dict)]
                 unknowns = as_list_of_str(payload.get("unknowns"))
 
-        if not candidates:
+        if not candidates and not construction:
             candidates = self.fallback_models(task, context)
             if parse_note:
                 unknowns.append(f"模型输出解析失败, 已用规则建模: {parse_note}")
@@ -172,7 +192,7 @@ class ModelingAgent(AgentBase):
         if not candidates:
             return self.blocked(
                 task,
-                "无法从当前契约与资料形成候选模型",
+                "无法从当前契约与资料形成候选模型" + (f"：{parse_note}" if parse_note else ""),
                 needs=[ResearchNeed(
                     kind=NeedKind.model_condition,
                     statement="缺少可用于建模的变量/条件说明",
@@ -186,8 +206,6 @@ class ModelingAgent(AgentBase):
         accepted_candidates: list[dict[str, Any]] = []
         rejected_models = 0
         schema_errors: list[dict[str, Any]] = []
-        claim_rows = [row for row in (context.objects.get("claim") or [])
-                      if row.get("id")]
         known_source_ids = {
             str(row.get("source_id") or row.get("id") or "")
             for row in grounded_evidence
@@ -195,11 +213,6 @@ class ModelingAgent(AgentBase):
         }
         known_source_ids.update(str(row.get("id")) for row in grounded_evidence
                                 if row.get("id"))
-        supporting_source_ids = {
-            str(row.get(key)) for row in grounded_evidence
-            if _has_checked_support(row)
-            for key in ("source_id", "id") if row.get(key)
-        }
         from pathlib import PureWindowsPath
         known_input_ids = {str(value) for item in context.attachments if isinstance(item, dict)
                            for key in ("id", "attachment_id", "name", "filename", "path", "uri")
@@ -213,7 +226,7 @@ class ModelingAgent(AgentBase):
         }
         candidates = self.repair_schema_once(
             candidates, task, runtime, usage, known_source_ids,
-            supporting_sources=supporting_source_ids, known_inputs=known_input_ids)
+            premises=premises, known_inputs=known_input_ids)
         binding_problems = []
         known_claim_ids = {str(row["id"]) for row in claim_rows}
         for index, model in enumerate(candidates):
@@ -224,13 +237,13 @@ class ModelingAgent(AgentBase):
             model["id"] = stable_id("mdl", task.project_id, task.problem_id, task.run_id,
                                     task.task_id, model.get("name") or index, index)
             claim_id = str(model.get('claim_id') or '')
+            binding_error = ""
             if claim_id and claim_id not in known_claim_ids:
-                problem = f'候选模型 {index+1} 的 claim_id={claim_id} 未登记；保留未绑定模型，待明确关联'
-                binding_problems.append(problem)
-                unknowns.append(problem)
+                binding_error = f'候选模型 {index+1} 的 claim_id={claim_id} 未登记或不属于本问题；保留未绑定模型，待明确关联'
+                binding_problems.append(binding_error)
+                unknowns.append(binding_error)
                 model['claim_id'] = ''
-                model['open_conditions'] = as_list_of_str(model.get('open_conditions')) + ['需明确关联的已登记命题']
-            elif not claim_id and len(claim_rows) == 1:
+            elif not claim_id and len(claim_rows) == 1 and (target_id or not construction):
                 model["claim_id"] = str(claim_rows[0]["id"])
             model["claim_version"] = next((row.get("version", 1) for row in claim_rows
                                            if row["id"] == model.get("claim_id")), None)
@@ -249,11 +262,13 @@ class ModelingAgent(AgentBase):
                         f"{item['field']}: {item['message']}" for item in details))
                 continue
             problems = validate_model_payload(model, known_source_ids=known_source_ids,
-                                              supporting_source_ids=supporting_source_ids,
+                                              premises=premises,
                                               known_input_ids=known_input_ids)
-            if no_empirical_basis and (not model.get("open_conditions") or
+            if binding_error:
+                problems.append(binding_error)
+            if (no_empirical_basis or construction) and (not model.get("open_conditions") or
                     not model.get("formal_encoding") or not model.get("variables") or not model.get("assumptions")):
-                unknowns.append(f"候选模型 {index + 1} 未提交：无实证依据的模型须写明假设、变量、表达式和待测条件")
+                unknowns.append(f"候选模型 {index + 1} 未提交：条件模型须写明假设、变量、表达式和待测条件")
                 rejected_models += 1
                 continue
             checks.extend(problems)
@@ -272,12 +287,13 @@ class ModelingAgent(AgentBase):
                           or "候选模型 (忠实度由规则检查)",
                 input_versions=input_versions,
             ))
-        from src.research.modeling import conditional_frameworks_for
+        from src.research.modeling import framework_decisions
         current_models = {row.get("id"): row for row in [*(context.objects.get("model") or []),
                                                           *accepted_candidates] if row.get("id")}
-        frameworks = conditional_frameworks_for(list(current_models.values()), focused_questions(task, context))
+        frameworks, pending = framework_decisions(list(current_models.values()), focused_questions(task, context))
+        unknowns.extend(f"建模问题 {qid} 仍待选择：{reason}" for qid, reason in pending.items())
         payload_out = {"schema": "ModelProposal/v1", "models": accepted_candidates,
-                       "conditional_frameworks": frameworks,
+                       "conditional_frameworks": frameworks, "pending_frameworks": pending,
                        "unknowns": unknowns, "fidelity_checks": checks,
                        "schema_errors": schema_errors, "candidate_problems": binding_problems}
         summary = f"提出 {len(changes)} 个候选模型"
@@ -305,13 +321,13 @@ class ModelingAgent(AgentBase):
                               usage=usage, payload=payload_out)
 
     def repair_schema_once(self, candidates, task, runtime, usage, known_sources,
-                           *, supporting_sources=None, known_inputs=None):
+                           *, premises=None, known_inputs=None):
         invalid = []
         for index, candidate in enumerate(candidates):
             try:
                 model = ResearchModel.model_validate(normalise_model_candidate(candidate))
                 problems = validate_model_payload(model.model_dump(mode='json'),
-                    known_source_ids=known_sources, supporting_source_ids=supporting_sources,
+                    known_source_ids=known_sources, premises=premises,
                     known_input_ids=known_inputs)
                 source_errors = [p for p in problems if any(term in p for term in
                     ('未登记来源', '未关联来源', '缺少支持关系'))]
@@ -329,7 +345,7 @@ class ModelingAgent(AgentBase):
                 SystemMessage(content=self.SYSTEM + "\n修复列出的字段与来源关系错误，不增造来源。"
                     "无证据的外部事实保持未决；允许明确提出条件模型，但不得宣称假设已被资料支持。"),
                 HumanMessage(content=json.dumps({"invalid": invalid, "known_source_ids": sorted(known_sources),
-                    "supporting_source_ids": sorted(supporting_sources or [])},
+                    "allowed_external_premises": premises or {}, "objective": task.objective},
                                                ensure_ascii=False)
                     + '\n只返回 {"repairs":[{"index":0,"model":{}}]}，保留原序号。来源不足须保留为未决。')])
             payload, _ = extract_json(getattr(response, "content", ""))
@@ -340,6 +356,8 @@ class ModelingAgent(AgentBase):
                     repaired[row["index"]] = row["model"]
             runtime.emit("model_schema_repair", {"task_id": task.task_id, "candidates": len(invalid), "attempt": 1})
             return repaired
+        except TaskCancelled:
+            raise
         except Exception as error:
             runtime.emit("model_schema_repair_failed", {"task_id": task.task_id, "error_type": type(error).__name__})
             return candidates
@@ -461,6 +479,7 @@ class ModelingAgent(AgentBase):
 def validate_model_payload(model: dict[str, Any], *,
                            known_source_ids: set[str] | None = None,
                            supporting_source_ids: set[str] | None = None,
+                           premises: dict[str, list[str]] | None = None,
                            known_input_ids: set[str] | None = None) -> list[str]:
     """忠实度与结构检查 (零 LLM)。
 
@@ -501,12 +520,13 @@ def validate_model_payload(model: dict[str, Any], *,
                 problems.append(
                     f"模型 {name} 的第 {index} 条假设没有来源 (题目/资料/本研究)")
             source_ids = as_list_of_str(assumption.get("source_ids"))
-            if assumption.get("origin") == "external" and not source_ids:
-                problems.append(f"模型 {name} 的外部假设 {index} 未关联来源")
-            if (supporting_source_ids is not None
-                    and assumption.get("origin") == "external"
-                    and not set(source_ids) & supporting_source_ids):
-                problems.append(f"模型 {name} 的外部假设 {index} 缺少支持关系")
+            if assumption.get("origin") == "external":
+                statement = str(assumption.get("statement") or "").strip()
+                if not source_ids:
+                    problems.append(f"模型 {name} 的外部假设 {index} 未关联来源")
+                elif ((supporting_source_ids is not None and not set(source_ids) <= supporting_source_ids)
+                      or (premises is not None and any(statement not in premises.get(sid, []) for sid in source_ids))):
+                    problems.append(f"模型 {name} 的外部假设 {index} 缺少支持关系：每条引文须支持这项具体前提")
             if known_source_ids is not None:
                 permitted = set(known_source_ids)
                 if assumption.get("origin") == "user_assumption":
@@ -525,6 +545,45 @@ def _has_checked_support(row, *, whole_claim=False):
         return item.content_supports if whole_claim else judged_support(item)
     except (ValueError, TypeError):
         return False
+
+
+def _modeling_claim_rows(task: AgentTask, context: ContextPack) -> list[dict]:
+    """A citation to a neighbouring question does not bind this model to that claim."""
+    rows = [r for r in context.objects.get("claim") or [] if r.get("id") and not r.get("stale")]
+    if target := task.hints.get("claim_id"):
+        return [r for r in rows if r["id"] == target]
+    questions = set(question_ids_for({}, task, context))
+    if questions:
+        rows = [r for r in rows if questions.intersection(r.get("question_ids") or [])]
+    return rows
+
+
+def _checked_premises(evidence: list[dict], claims: list[dict]) -> dict[str, list[str]]:
+    """Bind permission to a checked statement, never to a whole document."""
+    from src.research.mechanisms import evidence_targets
+    current = {(c["id"], c.get("version", 1)): c for c in claims}
+    premises: dict[str, list[str]] = {}
+    for row in evidence:
+        key = (row.get("claim_id"), row.get("claim_version", 1))
+        if key not in current or row.get("stale"):
+            continue
+        if row.get("support_scope", "claim") == "claim" and _has_checked_support(row, whole_claim=True):
+            statement = current[key].get("statement")
+        elif (row.get("support_scope") in {"parameter_assumption", "mechanism_link"}
+              and row.get("scope_relation") == "supports" and _has_checked_support(row)):
+            scope = row["support_scope"]
+            statement = row.get("supported_link" if scope == "mechanism_link" else "supported_target")
+            if statement not in evidence_targets(current[key])[scope]:
+                continue
+        else:
+            continue
+        if not isinstance(statement, str) or not statement.strip():
+            continue
+        for sid in {row.get("id"), row.get("source_id")} - {None, ""}:
+            targets = premises.setdefault(sid, [])
+            if statement.strip() not in targets:
+                targets.append(statement.strip())
+    return premises
 
 
 def _construction_requested(task: AgentTask, context: ContextPack) -> bool:
@@ -560,16 +619,13 @@ def _modelling_subject(context: ContextPack, task: AgentTask | None = None):
     from src.research.snapshot import _evidence_of
 
     claim: Claim | None = None
-    rows = list(context.objects.get("claim") or [])
+    rows = _modeling_claim_rows(task, context) if task else list(context.objects.get("claim") or [])
     requested = str((task.hints or {}).get("claim_id") or "") if task else ""
     requested_ids = [requested] if requested else [ref.id for ref in (task.input_refs if task else [])
                                                 if any(row.get("id") == ref.id for row in rows)]
     if requested_ids:
         rows = [row for row in rows if row.get("id") in requested_ids]
     else:
-        question_ids = set(question_ids_for({}, task, context)) if task else set()
-        if question_ids:
-            rows = [row for row in rows if question_ids.intersection(row.get("question_ids") or [])]
         supported = {(row.get("claim_id"), row.get("claim_version", 1))
                      for row in _model_grounding_evidence(context)
                      if _has_checked_support(row, whole_claim=True)}

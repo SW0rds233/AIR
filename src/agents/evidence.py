@@ -100,6 +100,12 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                    for kind in ("claim", "model") for row in context.objects.get(kind) or []]
         links = [row["statement"] for row in focus_targets]
         requirements = [need for q in focused_questions(task, context) for need in q.get("needs") or []]
+        focus_label = "候选链环或参数/假设依据（分别检索，不检索整条自拟公式；不强制带最终系统专名）"
+        if task.hints.get("evidence_followup") and task.hints.get("target_scope") == "claim":
+            related = links
+            requirements = task.hints.get("scope_limits", [])
+            focus_label = ("整条命题（针对下列已有证据的局限，检索同时覆盖对象、关系、结果和适用条件的"
+                           "直接观测、原始文本与反例；不要重复局部检索）")
         if runtime.llm_available("evidence") and not task.budget.exceeded_by(usage, include_tools=False):
             from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -108,7 +114,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     SystemMessage(content=self.QUERY_SYSTEM),
                     HumanMessage(content=f"研究问题:\n{question[:4500]}\n检索需求:\n{task_intent(task)}\n"
                                  + "已提出的模型/结论:\n" + "\n".join(related)[:3000]
-                                 + "\n候选链环或参数/假设依据（分别检索，不检索整条自拟公式；不强制带最终系统专名）:\n"
+                                 + f"\n{focus_label}:\n"
                                  + "\n".join(f"{i}. {link}" for i, link in enumerate(links, 1))
                                  + "\n所需材料与验收要求（仅供设计检索式）：" + "；".join(requirements)[:1200])])
                 candidate, _ = extract_json(getattr(response, "content", ""))
@@ -429,9 +435,11 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         if len(query) > 48 and any(q != query for q in alternatives):
             alternatives = [q for q in alternatives if q != query]
             planned_queries = [row for row in planned_queries if row.text != query]
-        explicit = [targeted] if targeted and targeted != task.hints.get("target_statement") else []
+        whole = task.hints.get("evidence_followup") and task.hints.get("target_scope") == "claim"
+        explicit = [targeted] if targeted and not whole and targeted != task.hints.get("target_statement") else []
+        theorem_queries = [] if whole else _theorem_search_queries(context)
         selected_queries = choose_queries(planned_queries, [
-            *explicit, *_theorem_search_queries(context), *by_target.values(), *alternatives], self.max_queries)
+            *explicit, *theorem_queries, *by_target.values(), *alternatives], self.max_queries)
         if targeted and task.hints.get("root_cause_kind") == "citation":
             selected_queries = [targeted]
         collected = self.retrieve(task, context, runtime, topic=topic, query=query,
@@ -445,7 +453,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             return self.blocked(
                 task,
                 "没有可用的资料源: 未绑定资料库且未授权自主检索",
-                needs=[ResearchNeed(
+                needs=[] if whole else [ResearchNeed(
                     kind=NeedKind.more_sources,
                     statement="需要可检索的资料范围 (绑定资料库或授权自主检索)",
                     why="检索不到任何来源就无法支撑后续推理",
@@ -469,7 +477,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         if not evidence_items and not coverage.executed:
             return self.blocked(
                 task, next(iter([*coverage.failures, *coverage.uncovered]), "检索未执行"),
-                needs=[ResearchNeed(
+                needs=[] if whole else [ResearchNeed(
                     kind=NeedKind.more_sources,
                     statement="检索未执行 (资料库不可用或为空)",
                     why="需要真实检索结果才能给出依据",
@@ -518,7 +526,8 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         # "没有新颖性问题"。判定由 `research/novelty.py` 做 (零 LLM), 这里只提供
         # 对照来源 (本地库优先, 否则外部检索)。
         changes.extend(self._novelty_records(task, context, evidence_items))
-        needs = [*reader_needs, *self._needs_from(evidence_items, locatable, coverage),
+        source_needs = [] if whole and not evidence_items else self._needs_from(evidence_items, locatable, coverage)
+        needs = [*reader_needs, *source_needs,
                  *_model_reassessment_needs(context, evidence_items)]
         if not task.hints.get("evidence_followup"):
             from src.research.evidence_targets import target_coverage
@@ -570,7 +579,8 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                      else "可定位的反证材料使既有结论不能继续视为已支持"),
                 blocked_refs=[claim_ref],
                 acceptance=["解释冲突的适用条件，重新核验或明确保留未决状态"],
-                hints={"claim_id": claim_id, "repair_claim": True,
+                hints={"claim_id": claim_id, "claim_version": claim_ref.get("version"),
+                       "repair_claim": True, "evidence_update": True,
                        "target_scope": payload.get("support_scope", "claim"),
                        "trigger_id": f"contradiction:{claim_id}:{claim_ref.get('version')}:{source_id}"},
                 blocking=True,
@@ -599,6 +609,21 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             target = _support_targets(task, context)[0]
             target_state = target_coverage(target, [*(context.objects.get("evidence") or []), *evidence_items])
             payload["target_coverage"] = target_state
+            if whole:
+                direct = {link.payload["relation"] for link in links if link.payload["support_scope"] == "claim"}
+                supported, opposed = "supports" in direct, "contradicts" in direct
+                payload["whole_claim_check"] = {"claim_id": target.id, "claim_version": target.version,
+                                                "supported": supported, "contradicted": opposed}
+                # Counterexamples are routed above. The graph independently
+                # rechecks evidence obligations after commit, without a rewrite.
+                if not supported or opposed:
+                    gap = f"{target.id} v{target.version} " + (
+                        "整条命题存在反证，须核对适用条件" if opposed else "补检仍缺少整条命题的直接支持，保留局部边界")
+                    return self.partial(task, summary + "；" + gap, changes=changes, needs=needs,
+                                        unresolved=[*unresolved, gap], usage=usage, payload=payload)
+                outcome = self.partial if pending_assessment else self.completed
+                return outcome(task, summary + "；已获得整条命题的直接引文，待复核义务",
+                               changes=changes, needs=needs, unresolved=unresolved, usage=usage, payload=payload)
             useful = [row for row in evidence_items if row.get("claim_id") == target.id
                       and row.get("claim_version") == target.version and row.get("reviewer") in {"llm", "human"}
                       and (row.get("supported_link") or row.get("supported_target")) == task.hints.get("target_statement")
@@ -765,10 +790,12 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         from src.research.mechanisms import evidence_targets
 
         queries = {}
+        whole = bool(task.hints.get("evidence_followup") and task.hints.get("target_scope") == "claim")
         for claim in targets:
             parts = evidence_targets(claim)
-            queries[claim.id] = [requested] if requested else [
-                claim.statement, *parts["mechanism_link"], *parts["parameter_assumption"]]
+            queries[claim.id] = [requested or claim.statement]
+            if not whole and not requested:
+                queries[claim.id].extend([*parts["mechanism_link"], *parts["parameter_assumption"]])
         readings = {}
         cached_jobs, fresh_jobs = [], []
         seen = set()
@@ -817,7 +844,8 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                     break
                 if judge is None:
                     try:
-                        judge = build_support_judge(runtime.llm(task, usage, stage=stage), target_statement=requested)
+                        judge = build_support_judge(runtime.llm(task, usage, stage=stage),
+                                                    target_statement=requested, whole_claim=whole)
                     except RuntimeError:
                         break
                     if judge is None:

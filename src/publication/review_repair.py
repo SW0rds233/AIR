@@ -11,7 +11,7 @@ def is_page_issue_label(value):
         r"(?:[A-Za-z]{1,16}|(?:issue|iss)-[A-Za-z]{1,16})(?:-[0-9]+)+", value, re.I))
 
 
-def parse_review_output(text):
+def parse_review_output(text, *, batch=None):
     """Recover explicitly named JSON sections, as emitted by some tool-capable models."""
     from src.agents.base import extract_json
     from src.agents.runtime import model_answer_text
@@ -30,6 +30,11 @@ def parse_review_output(text):
     def checked(value, error):
         value = normalize_notes(value)
         if isinstance(value, dict):
+            # Non-content pages have no digest duty. On content pages an
+            # empty placeholder still requires repair of EVERY missing window.
+            if (batch is not None and "consistency_digest" in value
+                    and value["consistency_digest"] in (None, "", {})):
+                value = {**value, "consistency_digest": []}
             invalid = sorted(key for key, kind in fields.items() if key in value and not isinstance(value[key], kind))
             if invalid:
                 return None, "审阅输出含类型错误的 JSON 字段：" + "、".join(invalid)

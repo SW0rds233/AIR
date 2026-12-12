@@ -1286,6 +1286,13 @@ class TeamRun:
                 cited.update(gap.get('source_id') for manuscript in manuscripts[-1:]
                              for gap in manuscript.get('gaps') or [] if gap.get('kind')=='ineligible_reference')
                 versions = {c["id"]: c.get("version", 1) for c in projected("claim") if c.get("id")}
+                if task and (task.hints.get("evidence_support_only") or task.hints.get("applied_obligations")):
+                    # Deterministic verification must see every current judgement
+                    # on this claim, even past the general context's 64-row cut.
+                    cid = task.hints.get("claim_id")
+                    bound = [row for row in rows if row.get("claim_id") == cid
+                             and row.get("claim_version", 1) == versions.get(cid)]
+                    return slim_object_rows(bound, limit=len(bound), text_limit=6000)
                 if task is not None and task.agent == "review" and manuscripts and any(
                     block.get("refs") for section in manuscripts[-1].get("sections") or []
                     for block in section.get("blocks") or []
@@ -1353,6 +1360,18 @@ class TeamRun:
         readable = any(row.get("excerpt") and (row.get("locator") or row.get("location")) for row in materials)
         judged = {(row.get("claim_id"), row.get("claim_version", 1)) for row in materials
                   if row.get("reviewer") in {"llm", "human"} and row.get("claim_id")}
+        # Reconcile from committed records, including local follow-ups and
+        # resumed runs. A newly supported or superseded target leaves the queue.
+        from src.agents.research_focus import whole_claim_followup
+        self.loop.open_needs = [n for n in self.loop.open_needs if not (
+            n.hints.get("evidence_followup") and n.hints.get("target_scope") == "claim")]
+        if not any(r.agent == "writing" for r in self.loop.results.values()):
+            searched = {h.get("claim_id") for row in self.loop.plan.tasks
+                        if (h := row.get("hints") or {}).get("evidence_followup")
+                        and h.get("target_scope") == "claim" and row.get("task_id") in self.loop.results}
+            for claim in claims:
+                if claim["id"] not in searched and (gap := whole_claim_followup(claim, materials)):
+                    self.loop.open_needs.append(gap)
         if not claims and readable and any(row.get("agent") in {"modeling", "reasoning"}
                                            and (row.get("hints") or {}).get("question_purpose") == "research"
                                            for row in self.loop.plan.tasks):
