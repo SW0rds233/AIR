@@ -208,6 +208,26 @@ def digest_errors(batch: ReviewBatch, payload: dict) -> list[str]:
     return errors
 
 
+def review_evidence_rows(rows, versions, cited, scientific_rows):
+    """Include every current reading and preserve records needed to resolve explicit references."""
+    referenced = {key for key in cited if key}
+    ids = {str(row[key]) for row in rows for key in ("id", "source_id") if row.get(key)}
+    if ids:
+        # Earlier claims cite source IDs inside a premise or an argument, not
+        # always in a source_refs field. Operational read sets do not qualify.
+        pattern = re.compile(r"(?<![a-zA-Z0-9_-])(?:" + "|".join(map(re.escape, sorted(ids))) + r")(?![a-zA-Z0-9_-])")
+        for row in scientific_rows:
+            referenced.update(pattern.findall(_json({k: v for k, v in row.items() if not k.startswith("_")})))
+    selected = []
+    for row in rows:
+        claim = row.get("claim_id")
+        old_binding = bool(claim) and row.get("claim_version", 1) != versions.get(claim)
+        named = row.get("id") in referenced or row.get("source_id") in referenced
+        if named or (claim in versions and not old_binding and not row.get("stale")):
+            selected.append({**row, "stale": True} if old_binding else row)
+    return selected
+
+
 def review_signature(context, *, policy=None) -> str:
     from src.agents.review_state import latest_review_issues
     from src.publication.manuscript_state import manuscript_identity

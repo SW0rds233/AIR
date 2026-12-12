@@ -757,13 +757,16 @@ class TeamRun:
                 # An earlier task in this batch may have consumed the last call.
                 network = self._network_state()
                 if (task.agent == "evidence" and task.task_id not in state.results
-                        and not metadata_repair(task.hints)
-                        and network is not None
-                        and network.evidence_model_attempts >= evidence_model_limit()):
-                    self.runtime.emit("evidence_task_skipped", {
-                        "task_id": task.task_id, "reason": "证据层模型调用额度已用尽",
-                    })
-                    continue
+                        and not metadata_repair(task.hints) and network is not None):
+                    from src.agents.research_focus import revision_read_calls, revision_slots_left
+                    limit = evidence_model_limit()
+                    if not task.hints.get("reassess_revision"):
+                        limit -= revision_slots_left(state.results.values()) * revision_read_calls(limit)
+                    if network.evidence_model_attempts >= limit:
+                        self.runtime.emit("evidence_task_skipped", {
+                            "task_id": task.task_id, "reason": "本次证据任务可用的模型调用额度已用尽",
+                        })
+                        continue
                 resuming = task.task_id in state.results and state.results[task.task_id].pending_resume
                 if resuming and (reason := self._review_window_stop(task, state.results[task.task_id])):
                     self._finish(state, reason, status=TaskStatus.partial.value)
@@ -809,6 +812,9 @@ class TeamRun:
                     self.runtime.emit("run_stopped", {"reason": state.stop_reason})
                     return False
                 if result.pending_resume:
+                    if result.payload.get("deferred_kind") == "review_account":
+                        self._finish(state, result.payload["recovery_required"], status=TaskStatus.partial.value)
+                        return False
                     if reason := self._review_window_stop(task, result):
                         self._finish(state, reason, status=TaskStatus.partial.value)
                         return False
@@ -1043,10 +1049,13 @@ class TeamRun:
         if task.agent == "review":
             task.hints["review_threshold"] = self.review_threshold
         if task.agent == "evidence":
-            from src.agents.research_focus import EVIDENCE_TASK_LIMIT
+            from src.agents.research_focus import EVIDENCE_TASK_LIMIT, revision_read_calls, revision_slots_left
 
-            used_slots = sum(r.agent == "evidence" and tid != task.task_id for tid, r in results.items())
+            used_slots = sum(r.agent == "evidence" and tid != task.task_id and not r.payload.get("reassess_revision")
+                             for tid, r in results.items())
             task.hints["evidence_slots_remaining"] = max(1, EVIDENCE_TASK_LIMIT - used_slots)
+            previous = [r for tid, r in results.items() if tid != task.task_id]
+            task.hints["evidence_calls_reserved"] = revision_slots_left(previous) * revision_read_calls(evidence_model_limit())
         if "max_wall_seconds" not in task.budget.model_fields_set:
             task.budget.max_wall_seconds = task_budget_for(task.agent).max_wall_seconds
         if task.agent == "review":
@@ -1277,6 +1286,19 @@ class TeamRun:
                 cited.update(gap.get('source_id') for manuscript in manuscripts[-1:]
                              for gap in manuscript.get('gaps') or [] if gap.get('kind')=='ineligible_reference')
                 versions = {c["id"]: c.get("version", 1) for c in projected("claim") if c.get("id")}
+                if task is not None and task.agent == "review" and manuscripts and any(
+                    block.get("refs") for section in manuscripts[-1].get("sections") or []
+                    for block in section.get("blocks") or []
+                ):
+                    from src.publication.review_batches import review_evidence_rows
+                    # Some archived blocks name their input IDs without parallel ref_kinds.
+                    cited.update(ref["id"] for section in manuscripts[-1]["sections"]
+                                 for block in section.get("blocks") or [] for ref in block.get("refs") or []
+                                 if isinstance(ref, dict) and ref.get("id"))
+                    science = (row for kind in ("claim", "model", "obligation", "verification")
+                               for row in projected(kind))
+                    rows = review_evidence_rows(rows, versions, cited, science)
+                    return slim_object_rows(rows, limit=len(rows), text_limit=6000)
                 def priority(row):
                     cited_here = (row.get("source_id") or row.get("id")) in cited
                     assessed = bool(row.get("claim_id") and row.get("claim_version", 1) == versions.get(row["claim_id"]))
@@ -1309,9 +1331,60 @@ class TeamRun:
                      and (row.get("hints") or {}).get("verification_only")}
         claims = object_rows(store, "claim", run_id=self.run_id, limit=None)
         versions = {row["id"]: row.get("version", 1) for row in claims}
+        from src.research.snapshot import stale_validation_targets
+        obsolete = stale_validation_targets(object_rows(store, "validation_plan", run_id=self.run_id, limit=None), versions)
+        self.loop.open_needs = [need for need in self.loop.open_needs if not need.hints.get("refresh_validation")]
+        attempted_designs = {(hints.get("claim_id"), hints.get("claim_version")) for row in self.loop.plan.tasks
+                             if (hints := row.get("hints") or {}).get("refresh_validation")}
+        for cid in obsolete:
+            version = versions[cid]
+            if (cid, version) in attempted_designs:
+                continue
+            self.loop.open_needs.append(ResearchNeed(kind="empirical_support", owner="validation",
+                statement=f"按命题 {cid} v{version} 的现有义务和预测重新评估旧验证方案",
+                acceptance=["登记对应新版本的未执行方案；若当前已无待区分的预测或义务，说明原因"],
+                hints={"refresh_validation": True, "planned_science": True, "claim_id": cid, "claim_version": version,
+                       "trigger_id": f"validation-design:{cid}:v{version}"}))
         self.loop.open_needs = [need for need in self.loop.open_needs if not (
-            (need.hints.get("assess_registered") or need.hints.get("evidence_followup"))
+            (need.hints.get("assess_registered") or need.hints.get("evidence_followup") or need.hints.get("evidence_update"))
+            and need.hints.get("claim_version") is not None
             and need.hints.get("claim_version") != versions.get(need.hints.get("claim_id")))]
+        materials = object_rows(store, "evidence", run_id=self.run_id, limit=None)
+        readable = any(row.get("excerpt") and (row.get("locator") or row.get("location")) for row in materials)
+        judged = {(row.get("claim_id"), row.get("claim_version", 1)) for row in materials
+                  if row.get("reviewer") in {"llm", "human"} and row.get("claim_id")}
+        if not claims and readable and any(row.get("agent") in {"modeling", "reasoning"}
+                                           and (row.get("hints") or {}).get("question_purpose") == "research"
+                                           for row in self.loop.plan.tasks):
+            if not any(need.hints.get("register_from_passages") for need in self.loop.open_needs):
+                self.loop.open_needs.append(ResearchNeed(kind="derivation", owner="reasoning",
+                    statement="依据首批已入库原文提出可逐项核对的候选命题",
+                    why="先确定摘录所涉及的对象、可观测关系和适用条件，供后续检索与判读使用",
+                    acceptance=["登记可证伪的单一观察或机制假设，仅主张原文覆盖的范围；无法提取时保留缺口"],
+                    hints={"register_from_passages": True, "trigger_id": "register-from-passages"}))
+        if claims:
+            self.loop.open_needs = [need for need in self.loop.open_needs if not need.hints.get("register_from_passages")]
+        for claim in claims:
+            cid, version = claim["id"], int(claim.get("version") or 1)
+            previous = any(key == cid and earlier < version for key, earlier in judged)
+            if (not readable or (cid, version) in judged or claim.get("statement_role") == "definition"
+                    or not (previous or is_applied_assertion(claim) or claim.get("evidence_requirements")
+                            or claim.get("mechanism_links"))):
+                continue
+            need = next((item for item in self.loop.open_needs if item.hints.get("assess_registered")
+                         and item.hints.get("claim_id") == cid and item.hints.get("claim_version") == version), None)
+            if need is None:
+                need = ResearchNeed(kind="empirical_support", owner="evidence",
+                    statement=f"针对 {cid} v{version} 复核已登记来源摘录",
+                    why="当前命题版本尚无语义判读，优先核读已有原文",
+                    acceptance=["保存与当前版本对应的判读、定位和适用范围"],
+                    hints={"assess_registered": True, "claim_id": cid, "claim_version": version,
+                           "trigger_id": f"assess-registered:{cid}:v{version}"})
+                self.loop.open_needs.append(need)
+            if previous:
+                need.hints["reassess_revision"] = True
+            else:
+                need.hints["awaiting_first_read"] = True
         for claim in claims:
             applied = is_applied_assertion(claim)
             if not applied and (not claim.get("formal_spec") or claim.get("statement_role") != "assertion"):

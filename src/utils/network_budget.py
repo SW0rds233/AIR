@@ -10,6 +10,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Lock, Thread
+import re
 import sys
 import time
 from typing import Callable, Any
@@ -38,6 +39,34 @@ class SingleCallTimeout(TaskDeadlineExceeded):
 
 class ModelBudgetExceeded(RuntimeError):
     pass
+
+
+class ReviewAccountError(RuntimeError):
+    """Provider access must be restored before another review call can run."""
+
+
+def review_account_reason(error: BaseException) -> str:
+    """Read SDK/HTTP status first, including wrapped failures, then known quota codes."""
+    labels = {401: "认证失败", 402: "余额或支付额度不足", 403: "账户无权访问该审阅模型"}
+    seen, messages = set(), []
+    while error is not None and id(error) not in seen:
+        if isinstance(error, ReviewAccountError):
+            return str(error)
+        seen.add(id(error))
+        status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
+        if status in labels:
+            return f"审阅服务商返回 HTTP {status}（{labels[status]}）"
+        messages.append(str(error))
+        error = error.__cause__ or error.__context__
+    message = " ".join(messages)
+    code = re.search(r"(?:error code\s*:\s*|HTTP(?:/\d\.\d)?\s+)(401|402|403)\b", message, re.I)
+    if code:
+        status = int(code[1])
+        return f"审阅服务商返回 HTTP {status}（{labels[status]}）"
+    if re.search(r"insufficient[_ ]quota|exceeded.{0,30}quota|quota.{0,30}exhaust|"
+                 r"balance is insufficient|余额不足|配额耗尽", message, re.I):
+        return "审阅服务商报告账户余额或配额不足"
+    return ""
 
 
 # Use an elapsed clock that includes system sleep and ignores civil clock changes.
@@ -143,12 +172,20 @@ _in_model_call: ContextVar[bool] = ContextVar("inside_model_call", default=False
 
 
 @dataclass
+class ReviewAccountState:
+    reason: str = ""
+
+
+@dataclass
 class PageModelMeter:
     page_id: str
     attempts: int = 0
     attempt_limit: int = 0
+    account: ReviewAccountState | None = None
 
     def check_slot(self):
+        if self.account and self.account.reason:
+            raise ReviewAccountError(self.account.reason)
         if self.attempt_limit and self.attempts >= self.attempt_limit:
             raise ModelBudgetExceeded("本页预留的审阅模型调用额度已用完，保留当前进度")
 
@@ -157,8 +194,8 @@ _page_meter: ContextVar[PageModelMeter | None] = ContextVar("review_page_meter",
 
 
 @contextmanager
-def page_model_meter(page_id, *, attempt_limit=0):
-    meter = PageModelMeter(page_id, attempt_limit=attempt_limit)
+def page_model_meter(page_id, *, attempt_limit=0, account=None):
+    meter = PageModelMeter(page_id, attempt_limit=attempt_limit, account=account)
     token = _page_meter.set(meter)
     try:
         yield meter
@@ -255,6 +292,9 @@ def model_call(fn: Callable[[], Any], *, timeout: float, phase: str) -> Any:
             try:
                 return network_call(fn, timeout=timeout, phase=phase)
             except Exception as error:
+                if meter and meter.account and (reason := review_account_reason(error)):
+                    meter.account.reason = reason
+                    raise ReviewAccountError(reason) from error
                 if (isinstance(error,(NetworkUnavailable,TaskDeadlineExceeded,ModelBudgetExceeded))
                         or not network_error(error)):
                     raise

@@ -59,6 +59,14 @@ export function renderPublicationQuality(data: {
     : !unreviewed && score !== null ? `评分 ${score}${count(review.threshold) ? ` / 门槛 ${review.threshold}` : ''}`
     : '完成语义审阅后显示评分';
   const coverage = review.coverage;
+  const provisional = review.provisional_scores;
+  const criteria: Record<string, string> = { science: '科学性', fidelity: '论述准确性', citation: '引用',
+    readability: '可读性', completeness: '完整性', figure: '图表' };
+  const partialGrades = review.state === 'incomplete' && coverage && provisional?.completed
+    && provisional.completed === coverage.completed && provisional.total === coverage.total
+    ? Object.entries(provisional.category_scores || {})
+      .filter(([key, value]) => typeof criteria[key] === 'string' && count(value) && value <= 100)
+      .map(([key, value]) => `${criteria[key]} ${value}`).join(' · ') : '';
   const kinds: Record<string, string> = { content: '正文', material: '材料', references: '书目',
     history: '历史意见', global: '跨章节' };
   const kindCounts = Object.entries(coverage?.by_kind || {})
@@ -92,6 +100,7 @@ export function renderPublicationQuality(data: {
       <div><span class="quality-label">当前稿审阅</span><strong class="quality-word">${reviewLabel}</strong><small>${esc(scoreText)}<br>${esc(reviewProgress)}</small></div>
       <div><span class="quality-label">证据关系</span><strong>${supports}<span> 条支持 · ${partial} 条部分支持</span></strong><small>${scoped ? `其中 ${scoped} 条仅针对机制环节或参数；` : ''}另有 ${related} 条相关或背景材料；共 ${evidence.length} 条记录</small></div>
     </div>
+    ${partialGrades && provisional ? `<p class="quality-footnote">已核准 ${provisional.completed}/${provisional.total} 批的分项最低分　${esc(partialGrades)}</p>` : ''}
     <div class="quality-next"><span class="quality-label">${accepted ? '交付前确认' : '下一步'}</span><p>${esc(next)}</p>
       <a href="#wb-feedback">${accepted ? '提出补充要求' : '调整研究要求'}</a></div>
     ${blockers.length ? `<details class="quality-blockers" data-disclosure="delivery-blockers"><summary>交付阻碍 <span>${blockers.length} 项</span></summary><ul>${blockers.map(item => `<li>${esc(item)}</li>`).join('')}</ul></details>` : ''}

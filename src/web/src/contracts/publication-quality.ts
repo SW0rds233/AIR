@@ -8,6 +8,7 @@ export interface PublicationQuality {
     state?: 'not_started' | 'incomplete' | 'completed';
     score?: number | null; threshold?: number; current?: boolean | null;
     semantic_reviewed?: boolean; decision?: string; reviewed_version?: string | number | null;
+    provisional_scores?: { completed?: number; total?: number; category_scores?: Record<string, number> };
     partial_findings?: Array<{ issue_id?: string; severity?: string; summary: string; quoted_text?: string }>;
     coverage?: { completed?: number; total?: number; status?: string; followup_plan_pending?: boolean;
       errors?: string[]; by_kind?: Record<string, { completed: number; total: number }> };

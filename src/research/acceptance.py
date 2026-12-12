@@ -93,10 +93,17 @@ def evidence_support_gap(claim: Claim, materials: list, *, label: str) -> str:
         return ""
     quoted = sum(quote_is_locatable(row, row.support_evidence) for row in reviewed)
     partial = sum(judged_support(row) for row in reviewed)
+    historic = [row for row in materials if row.claim_id == claim.id and row.claim_version < claim.version
+                and row.reviewer in {"llm", "human"}]
+    if historic and not reviewed:
+        versions = "、".join(f"v{version}" for version in sorted({row.claim_version for row in historic}))
+        hint = f"（旧版本 {versions} 有 {len(historic)} 条语义判读，当前版本尚待逐段复判）"
+    else:
+        hint = _judgement_gap_hint(bound, reviewed, 1)
     return (f"{label} {claim.id} v{claim.version} 的整条支持为 0 条。"
             f"全库记录 {len(materials)}，绑定当前版本 {len(bound)}，语义判读 {len(reviewed)}，"
             f"判读引文可定位 {quoted}，局部支持 {partial}。"
-            + _judgement_gap_hint(bound, reviewed, 1))
+            + hint)
 
 
 def theory_validity_gate(

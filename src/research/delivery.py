@@ -65,6 +65,10 @@ def apply_review_gate(delivery: dict[str, Any], review: dict[str, Any]) -> dict[
         if partial_review:
             reason = f"独立审阅完成 {coverage['completed']}/{coverage.get('total', '?')} 批，全文结论待定"
         result["blocking"] = list(result.get("blocking") or [])
+        attempt = latest or review
+        if attempt.get("deferred_kind") == "review_account" and (cause := attempt.get("recovery_required")):
+            if cause not in result["blocking"]:
+                result["blocking"].insert(0, cause)
         if reason not in result["blocking"]:
             result["blocking"].append(reason)
     return result
@@ -147,6 +151,8 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
     draft_payload = row.get("manuscript", row)
     questions = research_questions or draft_payload.get("research_questions") or []
     models = getattr(snapshot, "models", ())
+    versions = {c.id: c.version for c in snapshot.claims}
+    models = [m for m in models if not m.claim_id or (m.claim_version or 1) == versions.get(m.claim_id)]
     from src.research.modeling import conditional_frameworks_for
     frameworks = conditional_frameworks_for([m.model_dump(mode="json") for m in models], questions)
     for model in models:
@@ -159,10 +165,32 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
                                for q in questions if q.get("kind") == "model_construction")
     missing_claim_model = any((ref.id, ref.version) not in selected_refs
                               for claim in snapshot.claims if (ref := claim.model_ref))
-    if models and (missing_construction or missing_claim_model):
+    scenarios = [claim for claim in snapshot.claims if claim.claim_type.value == "scenario" and claim.mechanism_links]
+    question_inputs = {q["subquestion_id"]: q.get("depends_on") or [] for q in
+                       (run.get("brief") or {}).get("subquestions") or [] if q.get("subquestion_id")}
+    modeled_claims = {model.claim_id for model in models if model.claim_id}
+    model_refs = {(model.id, model.version) for model in models}
+    unbound_questions = {qid for model in models if not model.claim_id for qid in model.question_ids}
+    single_unscoped_scenario = len(scenarios) == 1 and not scenarios[0].question_ids and any(
+        not model.claim_id and not model.question_ids for model in models)
+    missing_scenarios = []
+    for claim in scenarios:
+        question_ids = set(claim.question_ids)
+        for qid in claim.question_ids:
+            question_ids.update(question_inputs.get(qid, []))
+        if claim.id in modeled_claims or question_ids & unbound_questions or single_unscoped_scenario:
+            continue
+        if claim.model_ref and (claim.model_ref.id, claim.model_ref.version) in model_refs:
+            continue
+        missing_scenarios.append(f"{claim.id} v{claim.version}")
+    if missing_construction or missing_claim_model or missing_scenarios:
+        scenario_detail = "以下场景缺少对应模型：" + "、".join(missing_scenarios) + "。" if missing_scenarios else ""
         theory.reasons.append(f"建模任务共登记 {len(models)} 个候选模型，尚未选定可用于结论的模型；"
-                              "需给出适用条件、比较依据或可区分候选的观测。")
+                              f"{scenario_detail}需给出适用条件、比较依据或可区分候选的观测。")
         theory.passed = False
+    from src.research.snapshot import stale_validation_targets
+    for cid in stale_validation_targets(snapshot.experiment_specs, versions):
+        theory.unresolved.append(f"命题 {cid} v{versions[cid]} 的验证方案仍绑定旧版本，需按当前前提重新设计。")
     delivery = delivery_gate(manuscript_md, snapshot, theory_gate=theory, blocks=blocks)
     from src.publication.manuscript_state import manuscript_identity
     from src.publication.claims import anchored_citation_findings, anchored_science_findings

@@ -36,6 +36,7 @@ from src.agents.protocol import (
 from src.agents.runtime import AgentRuntime, TaskCancelled, ToolSpec
 from src.publication.review_batches import REVIEW_PROMPT_CHARS
 from src.publication.review_repair import is_page_issue_label
+from src.utils.network_budget import review_account_reason
 
 __all__ = ["REVIEW_CATEGORIES", "ReviewAgent", "deterministic_issues"]
 
@@ -398,6 +399,7 @@ class ReviewAgent(AgentBase):
                 result = self._run_single(task, context, runtime, usage, page_tools,
                     _prompt=prompt, _batch=True, _capture=capture, _prepared_payload=draft,
                     _tool_rounds=1 if batch.kind == "content" else 2, _system=system, _page=batch)
+                page.account_reason = result.payload.get("review_account_reason", "")
                 if usage.tool_calls > tools_before or result.payload.get("review_tools_used"):
                     cache_sig = tool_sig
                 response = normalize_batch_digests(batch, capture)
@@ -417,7 +419,7 @@ class ReviewAgent(AgentBase):
                 details = result.payload.get("validation_details") or {}
                 note_review = (global_note_review(batch, response, _review_block_texts(context), REVIEW_PROMPT_CHARS)
                                if batch.kind == "global" and response.get("unresolved") else None)
-                if note_review:
+                if note_review and not page.account_reason:
                     # Keep the paid first opinion if the task has no remaining call.
                     service.save(cache_sig, batch, response, draft=True)
                     if runtime.llm_available("review") and not task.budget.exceeded_by(usage, include_tools=False):
@@ -435,13 +437,11 @@ class ReviewAgent(AgentBase):
                         except TaskCancelled:
                             raise
                         except Exception as exc:
-                            errors.append(f"批次 {batch.key} 未决事项复核未完成：{type(exc).__name__}：{exc}")
-                            if _quota_exhausted(str(exc)):
-                                recovery_blocked = True
-                                recovery_reason = "审阅服务配额耗尽，请补充配额或切换审阅模型后继续"
+                            page.account_reason = review_account_reason(exc)
+                            errors.append(page.account_reason or f"批次 {batch.key} 未决事项复核未完成：{type(exc).__name__}：{exc}")
                 prepared = None
                 unused_citations = details.get("unused_citations") or {}
-                if (isinstance(response.get("issues"), list) and isinstance(response.get("category_scores"), dict)
+                if (not page.account_reason and isinstance(response.get("issues"), list) and isinstance(response.get("category_scores"), dict)
                         and not any(details.get(key) for key in (
                             "invalid_score_categories", "missing_score_explanations", "date_conflicts"))
                         and set(details.get("source_conflicts") or {}) <= set(unused_citations)):
@@ -468,11 +468,9 @@ class ReviewAgent(AgentBase):
                                 except TaskCancelled:
                                     raise
                                 except Exception as exc:
-                                    errors.append(f"批次 {batch.key} 定位补核未完成：{type(exc).__name__}：{exc}")
-                                    if _quota_exhausted(str(exc)):
-                                        recovery_blocked = True
-                                        recovery_reason = "审阅服务配额耗尽，请补充配额或切换审阅模型后继续"
-                        if isinstance(repair, dict):
+                                    page.account_reason = review_account_reason(exc)
+                                    errors.append(page.account_reason or f"批次 {batch.key} 定位补核未完成：{type(exc).__name__}：{exc}")
+                        if isinstance(repair, dict) and not page.account_reason:
                             response = apply_repair(response, repair, prepared)
                             service.save(cache_sig, batch, response, draft=True)
                             capture = {}
@@ -514,18 +512,18 @@ class ReviewAgent(AgentBase):
                                             for row in raw_checks) != 1}
                     if expected - checked or duplicate_ids:
                         problems.append("历史问题未逐条唯一定位复核：" + "、".join(sorted((expected - checked) | duplicate_ids)))
-                if (not result.payload.get("semantic_reviewed")
+                if (page.account_reason or not result.payload.get("semantic_reviewed")
                         or result.payload.get("grounding_conflicts") or problems):
                     # A completed anchor repair cannot supply an omitted historical
                     # decision or diagnose a dangling issue ID. Re-open this page
                     # for semantic review instead of reloading an unfixable draft.
-                    if response and not note_review and (draft is not None or prepared is not None) and (
+                    if not page.account_reason and response and not note_review and (draft is not None or prepared is not None) and (
                             prepared is None or not anchor_work_remains):
                         service.save(cache_sig, batch, {}, draft=True)
                     reasons = list(dict.fromkeys(list(result.unresolved) + problems or ["批次语义核查未完成"]))
                     errors.extend(reasons)
-                    recovery_reason = recovery_reason or str(result.payload.get("recovery_required") or "")
-                    recovery_blocked = recovery_blocked or bool(result.payload.get("recovery_blocked"))
+                    recovery_reason = page.account_reason or recovery_reason or str(result.payload.get("recovery_required") or "")
+                    recovery_blocked = bool(page.account_reason) or recovery_blocked or bool(result.payload.get("recovery_blocked"))
                     page.failed = True
                     page.recovery_reason = recovery_reason
                     page.recovery_blocked = recovery_blocked
@@ -550,7 +548,7 @@ class ReviewAgent(AgentBase):
                             page.repeated = failure["reasons"]
                     if hasattr(runtime, "emit"):
                         runtime.emit("review_batch_failed", {"task_id": task.task_id, "batch_id": batch.key,
-                            "error_code": output_error or (
+                            "error_code": "review_account" if page.account_reason else output_error or (
                                 "digest_missing" if batch.kind == "content" and "consistency_digest" not in response
                                 else "digest_invalid" if digest_problems else "validation_failed"),
                             "response_chars": result.payload.get("review_response_chars"),
@@ -682,6 +680,15 @@ class ReviewAgent(AgentBase):
                 if recovery_blocked:
                     result.payload.update(recovery_blocked=True, pending_resume=False)
                     result.followup_needs = []
+            account_reason = next((page.account_reason for page in pages if page.account_reason), "")
+            if account_reason:
+                reason = f"{account_reason}，已核准 {len(completed)}/{len(planned)} 批"
+                result.outcome = TaskOutcome.blocked
+                result.summary = result.failure_reason = reason
+                result.payload.update(review_account_reason=account_reason, recovery_required=reason,
+                                      recovery_blocked=True, pending_resume=True, deferred_kind="review_account",
+                                      deferred_reason=reason)
+                result.followup_needs = []
         return result
 
     def _run_single(self, task: AgentTask, context: ContextPack, runtime: AgentRuntime,
@@ -694,6 +701,7 @@ class ReviewAgent(AgentBase):
         categories = [category for category in REVIEW_CATEGORIES if category not in excluded]
         issues: list[ReviewIssueRef] = []
         parse_note = ""
+        account_reason = ""
         unresolved: list[str] = []
         semantic_reviewed = False
         llm_scores: dict[str, Any] = {}
@@ -735,13 +743,14 @@ class ReviewAgent(AgentBase):
             except TaskCancelled:
                 raise
             except Exception as e:  # noqa: BLE001
-                payload, parse_note = None, f"审阅调用失败: {e}"
+                account_reason = review_account_reason(e)
+                payload, parse_note = None, account_reason or f"审阅调用失败: {e}"
                 from src.utils.network_budget import ModelBudgetExceeded, ModelCallTimeout, current_budget
                 network = current_budget()
                 call_timed_out = isinstance(e, ModelCallTimeout)
                 output_error = ("timeout" if call_timed_out else
                                 "budget_exhausted" if isinstance(e, ModelBudgetExceeded) else "call_failed")
-                if (not _batch and isinstance(e, ModelCallTimeout) and not task.budget.exceeded_by(usage)
+                if (not _batch and not account_reason and isinstance(e, ModelCallTimeout) and not task.budget.exceeded_by(usage)
                         and (network is None or network.remaining() > 5)):
                     runtime.emit("review_timeout_retry", {"task_id": task.task_id, "compact": True})
                     prompt = _review_prompt(context, compact=True)
@@ -752,7 +761,8 @@ class ReviewAgent(AgentBase):
                     except TaskCancelled:
                         raise
                     except Exception as retry_error:
-                        parse_note = f"精简材料复审未完成: {type(retry_error).__name__}: {retry_error}"
+                        account_reason = review_account_reason(retry_error)
+                        parse_note = account_reason or f"精简材料复审未完成: {type(retry_error).__name__}: {retry_error}"
                         timeout_exhausted = True
             if isinstance(payload, dict):
                 payload = _normalize_review_anchors(payload, context)
@@ -786,6 +796,7 @@ class ReviewAgent(AgentBase):
                     except TaskCancelled:
                         raise
                     except Exception as error:
+                        account_reason = review_account_reason(error)
                         unresolved.append(f"审阅一致性复核未完成: {type(error).__name__}")
                 unused_citations = {}
                 source_conflicts = _review_source_conflicts(payload, context, unused_citations=unused_citations)
@@ -866,6 +877,8 @@ class ReviewAgent(AgentBase):
                 if not semantic_reviewed:
                     unresolved.append("独立审阅的定位或分项评分不完整，不能视为通过")
 
+        if account_reason:
+            semantic_reviewed = False
         if _capture is not None and isinstance(payload, dict):
             _capture.update(payload)
         if _coverage is not None and _coverage.get("status") != "complete":
@@ -929,11 +942,12 @@ class ReviewAgent(AgentBase):
                 judgement["recovery_required"] = "分批审阅未完成；继续时复用同稿件、同证据检查点"
         if timeout_exhausted:
             judgement["recovery_required"] = "审阅调用超时，精简材料重试仍未完成；保留上次有效审阅与当前未复审稿件"
-        quota_exhausted = _quota_exhausted(parse_note)
-        if quota_exhausted:
-            judgement["recovery_required"] = "审阅服务配额耗尽，请补充配额或切换审阅模型后继续"
-            judgement["recovery_blocked"] = True
-        if _coverage is not None and _coverage.get("status") != "complete" and not quota_exhausted:
+        if account_reason:
+            judgement.update(review_account_reason=account_reason, recovery_required=account_reason,
+                             recovery_blocked=True, pending_resume=True, deferred_kind="review_account",
+                             deferred_reason=account_reason)
+            return self.blocked(task, account_reason, usage=usage, payload=judgement)
+        if _coverage is not None and _coverage.get("status") != "complete":
             judgement.update(pending_resume=True, deferred_kind="checkpoint",
                              deferred_reason="分批审阅尚未覆盖全文，保留检查点继续",
                              checkpoint_progress={key: _coverage.get(key) for key in ("signature", "completed", "total")})
@@ -959,7 +973,7 @@ class ReviewAgent(AgentBase):
                 manuscript = (context.objects.get("manuscript") or [{}])[-1]
                 return self.partial(task, "独立语义审阅未完成，稿件质量待复核",
                     unresolved=unresolved or ["审阅模型不可用或审阅输出无效，不能视为学术审阅通过"],
-                    needs=[] if quota_exhausted else [ResearchNeed(kind=NeedKind.review, statement="补齐独立语义审阅",
+                    needs=[ResearchNeed(kind=NeedKind.review, statement="补齐独立语义审阅",
                                         why="不能仅凭规则检查批准科研稿件", blocking=True,
                                         hints={"trigger_id": "review-unavailable:" +
                                                str(manuscript.get("manuscript_id") or manuscript.get("id") or "") +
@@ -996,11 +1010,6 @@ class ReviewAgent(AgentBase):
                      "by_severity": _tally(issues, "severity"),
                      "by_category": _tally(issues, "category"),
                      "blocking": len(blocking), **judgement})
-
-
-def _quota_exhausted(message):
-    return bool(re.search(r"insufficient[_ ]quota|exceeded.{0,30}quota|quota.{0,30}exhaust|余额不足|配额耗尽",
-                          message, flags=re.IGNORECASE))
 
 
 # 确定性检查 (零 LLM; 与 LLM 意见合并去重)
@@ -1765,6 +1774,7 @@ def _batch_review_materials(context, batch):
     id_pattern = (re.compile(r"(?<![a-zA-Z0-9_-])(?:" + "|".join(map(re.escape, sorted(known_ids))) +
                              r")(?![a-zA-Z0-9_-])") if known_ids else None)
     links, targets = {}, {}
+    claim_versions = {row["id"]: row.get("version", 1) for row in context.objects.get("claim") or [] if row.get("id")}
     for kind in material_kinds:
         for row in context.objects.get(kind) or []:
             fields = {k: v for k, v in row.items() if not k.startswith("_")}
@@ -1781,6 +1791,13 @@ def _batch_review_materials(context, batch):
             target_fields = [row.get(k) for k in ("id", "source_id", "claim_id", "claim_ref",
                               "source_ref", "target_ref", "target_claim_id", "obligation_ref")]
             targets[id(row)] = set(id_pattern.findall(json.dumps(target_fields, ensure_ascii=False))) if id_pattern else set()
+            if kind == "evidence":
+                # A document citation resolves to its cited version below. Sharing its
+                # source_id does not make every candidate passage a scientific input.
+                targets[id(row)] = {row.get("id") or row.get("source_id")}
+                if (row.get("claim_id") in claim_versions and not row.get("stale")
+                        and row.get("claim_version", 1) == claim_versions[row["claim_id"]]):
+                    targets[id(row)].add(row["claim_id"])
     while True:
         previous_refs = set(references)
         for kind in material_kinds:
@@ -1968,10 +1985,11 @@ def _content_review_pages(context, *, limit, system_chars):
                 # Show each complete record at its first use and whenever the
                 # passage directly uses it or its target. Other pages retain the
                 # material identity, meaning and exact location of that full check.
-                if (obj.get("id") and key in seen_science and obj["id"] not in direct
-                        and (kind == "models" or obj.get("claim_id") not in direct)):
+                if obj.get("id") and key in seen_science and obj["id"] not in direct:
                     material[kind][i] = {k: obj[k] for k in (
-                        "id", "version", "name", "statement", "claim_id", "status") if obj.get(k)}
+                        "id", "version", "name", "statement", "claim_id", "claim_version", "status", "scope",
+                        "usable", "stale", "validation_status", "checked_formula", "counterexample", "support_kind",
+                        "obligation_ref") if k in obj and obj[k] not in (None, "", {}, [])}
                     material[kind][i]["full_record_at"] = seen_science[key]
                     material[kind][i]["full_record_hash"] = sha256(scientific_records[key].encode()).hexdigest()
                     if kind == "models" and obj.get("claim_id") in direct:
@@ -1984,7 +2002,10 @@ def _content_review_pages(context, *, limit, system_chars):
             number = material["citation_numbers"].get(row.get("source_id") or row.get("id"))
             prior = seen_groups.get(identity)
             source_ids = [json.dumps(row[key], ensure_ascii=False) for key in ("id", "source_id") if row.get(key)]
-            targets = {key for key, body in scientific_records.items() if any(ref in body for ref in source_ids)}
+            targets = {key for key in scientific_records if key[0] == "claims" and key[1] == row.get("claim_id")
+                       and key[2] == row.get("claim_version", 1)}
+            if not targets:
+                targets = {key for key, body in scientific_records.items() if any(ref in body for ref in source_ids)}
             if not targets:
                 # Legacy scientific records can omit explicit source IDs. Keep
                 # the excerpt whenever the scientific context changes.
@@ -1993,15 +2014,23 @@ def _content_review_pages(context, *, limit, system_chars):
             new_link = bool(relationships - checked_links)
             if (prior or number in numbers_printed) and not row.get("bibliography_blocks"):
                 keep = {"id", "source_id", "version", "version_mismatch", "title", "doi", "locator", "claim_id", "relation", "support_scope",
-                        "supported_target", "supported_link", "condition_notes", "missing", "cited_by_blocks"}
+                        "supported_target", "supported_link", "condition_notes", "missing", "cited_by_blocks",
+                        "scope_relation", "claim_version", "stale"}
                 if row.get("cited_by_blocks") or not prior or new_link:
                     keep.update({"authors", "year", "venue", "publication_type",
                                  "excerpt", "excerpt_truncated", "locator", "content_level",
-                                 "publication_status", "support_reason", "relevance_reason"})
+                                 "publication_status", "support_reason", "support_evidence", "relevance_reason"})
                 material["sources"][index] = {k: v for k, v in row.items() if k in keep}
                 if number in numbers_printed:
                     material["sources"][index]["publication_fields_at_reference"] = number
                 if prior and not row.get("cited_by_blocks") and not new_link:
+                    if row.get("claim_id"):
+                        # The exact claim/version relationship was already assigned
+                        # a full reading above. Keep its outcome visible at later uses.
+                        material["sources"][index] = {k: row[k] for k in (
+                            "id", "source_id", "locator", "claim_id", "claim_version", "relation", "support_scope",
+                            "scope_relation", "supported_target", "supported_link", "condition_notes", "stale")
+                            if k in row}
                     material["sources"][index]["prior_evidence_group_starts_at"] = prior
                     material["sources"][index]["full_record_hash"] = sha256(identity.encode()).hexdigest()
             seen_groups.setdefault(identity, batch.segments[0]["segment_id"])
@@ -2156,7 +2185,10 @@ def _review_materials_payload(context, *, compact=False, citation_numbers=None, 
     # A document may have several excerpts or versions. Explicit citations follow
     # the same identity rule as publication, while uncited inputs stay distinct.
     used_ids = set(requested) | {row.get("id") for _, row in records if row.get("id")}
-    indirect = [row for row in evidence if row.get("id") not in used_ids and row.get("source_id") not in used_ids]
+    versions = {row["id"]: row.get("version", 1) for row in claims if row.get("id")}
+    indirect = [row for row in evidence if row.get("id") not in used_ids and
+                (row.get("source_id") not in used_ids or (row.get("claim_id") in versions
+                 and not row.get("stale") and row.get("claim_version", 1) == versions[row["claim_id"]]))]
     included = indirect if scoped_links else ([] if compact else indirect[:8])
     records.extend((None, row) for row in included)
     sources = []
@@ -2166,7 +2198,15 @@ def _review_materials_payload(context, *, compact=False, citation_numbers=None, 
             "publication_verified_by", "publication_note", "author_verified_by", "author_source_url",
             "author_note", "publisher", "issn", "published_date", "volume", "issue", "pages",
             "publication_source_url", "publisher_url", "metadata_provenance", "claim_id", "support_scope", "supported_link",
-            "condition_notes", "supported_target", "relevance_reason", "relation", "support_reason", "missing")}
+            "condition_notes", "supported_target", "relevance_reason", "relation", "support_reason", "missing",
+            "claim_version", "scope_relation", "support_evidence", "stale")}
+        if compact and scoped_links and key is None and source.get("claim_id"):
+            # Review the reading and its limits. Full publication metadata belongs
+            # with a printed citation; repeating it for every assessment obscures the quote.
+            row = {k: row[k] for k in ("id", "source_id", "version", "title", "doi", "locator", "excerpt",
+                   "content_level", "claim_id", "claim_version", "scope_relation", "support_scope",
+                   "supported_target", "supported_link", "condition_notes", "relation", "support_reason",
+                   "support_evidence", "stale")}
         if key and not any(source.get(field) for field in ("id", "title", "excerpt", "doi", "locator")):
             row["missing"] = True
         if key in printed:
@@ -2207,8 +2247,10 @@ def _review_materials_payload(context, *, compact=False, citation_numbers=None, 
         "claims": [{k: c.get(k) for k in ("id", "version", "claim_type", "statement", "statement_role", "formal_spec", "status", "assurance",
                                         "verification_scope", "reasoning", "premises", "mechanism_links")}
                    for c in context.objects.get("claim") or []],
-        "verifications": context.objects.get("verification") or [],
-        "obligations": context.objects.get("obligation") or [],
+        "verifications": [{k: v for k, v in r.items() if not k.startswith("_")}
+                          for r in context.objects.get("verification") or []],
+        "obligations": [{k: v for k, v in r.items() if not k.startswith("_")}
+                        for r in context.objects.get("obligation") or []],
         "sources": sources,
         "figure_count": len(context.objects.get("figure") or []),
         "omitted_uncited_sources": len(indirect) - len(included),

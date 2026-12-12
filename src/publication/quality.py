@@ -76,6 +76,11 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
         and not questions["scope_untracked"]) else set()
     findings = [{key: issue.get(key) for key in ("issue_id", "severity", "summary", "quoted_text")}
                 for issue in attempt.get("issues") or [] if issue.get("issue_id") in partial_ids]
+    provisional = attempt.get("provisional_scores") or {}
+    show_partial_scores = (attempt_current and state == "incomplete" and bool(coverage.get("completed"))
+                           and not questions["scope_changed"] and not questions["scope_untracked"]
+                           and provisional.get("completed") == coverage.get("completed")
+                           and provisional.get("total") == coverage.get("total"))
     return {
         "manuscript": {"version": draft.get("version"), "title": draft.get("title") or "",
                        "document_kind": draft.get("document_kind")},
@@ -89,6 +94,8 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
                    "current": current if semantic else None, "semantic_reviewed": bool(current and semantic),
                    "decision": semantic.get("decision") if current else "unreviewed",
                    "reviewed_version": reviewed.get("version"),
+                   "provisional_scores": ({"completed": provisional["completed"], "total": provisional["total"],
+                       "category_scores": provisional.get("category_scores") or {}} if show_partial_scores else {}),
                    "partial_findings": findings,
                    "coverage": {"signature": coverage.get("signature"),
                                 "completed": coverage.get("completed"), "total": coverage.get("total"),

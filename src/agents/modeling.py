@@ -106,8 +106,9 @@ class ModelingAgent(AgentBase):
         question = str((context.objects.get("brief") or [{}])[0].get("main_question")
                        or context.request)
         grounded_evidence = _model_grounding_evidence(context)
-        if task.source_policy in {"both", "user_kb", "autonomous"} \
-                and not is_formal_question(question) and not grounded_evidence:
+        no_empirical_basis = (task.source_policy in {"both", "user_kb", "autonomous"}
+                              and not is_formal_question(question) and not grounded_evidence)
+        if no_empirical_basis and not _construction_requested(task, context):
             return self.blocked(
                 task, "授权资料尚无可用于应用建模的已判定来源",
                 needs=[ResearchNeed(
@@ -135,6 +136,9 @@ class ModelingAgent(AgentBase):
                 f"定位 {row.get('locator') or '无'} | relation={row.get('relation') or row.get('support')} "
                 f"claim_id={row.get('claim_id', '')} scope={row.get('support_scope', '')}"
                 for row in grounded_evidence[:20])
+            if no_empirical_basis:
+                source_lines = ("当前无已判定来源。仅据题设构造条件模型，保留符号参数、量纲、"
+                                "可区分的替代解释和待测条件；不要引用外部事实或填写实测值。")
             prompt = (
                 f"# 原始研究问题\n{clip(str(brief.get('main_question') or context.request), 2000)}\n"
                 f"# 已识别对象与边界\n"
@@ -247,6 +251,11 @@ class ModelingAgent(AgentBase):
             problems = validate_model_payload(model, known_source_ids=known_source_ids,
                                               supporting_source_ids=supporting_source_ids,
                                               known_input_ids=known_input_ids)
+            if no_empirical_basis and (not model.get("open_conditions") or
+                    not model.get("formal_encoding") or not model.get("variables") or not model.get("assumptions")):
+                unknowns.append(f"候选模型 {index + 1} 未提交：无实证依据的模型须写明假设、变量、表达式和待测条件")
+                rejected_models += 1
+                continue
             checks.extend(problems)
             if any("未登记来源" in problem or "未关联来源" in problem
                    or "缺少支持关系" in problem
@@ -366,7 +375,7 @@ class ModelingAgent(AgentBase):
         if is_theoretical_claim(claim) or (is_formal_question(question) and not has_empirical_context(claim)):
             return None  # Mathematical encoding must not be selected by an empirical mechanism template.
         if not evidence:
-            if _model_grounding_evidence(context):
+            if _model_grounding_evidence(context) or _construction_requested(task, context):
                 # The empirical kernel requires effect support. Background can
                 # still motivate an explicitly conditional model via the LLM.
                 return None
@@ -518,11 +527,22 @@ def _has_checked_support(row, *, whole_claim=False):
         return False
 
 
+def _construction_requested(task: AgentTask, context: ContextPack) -> bool:
+    """A registered construction question can start from explicit hypotheses."""
+    requested = set(question_ids_for({}, task, context))
+    return any(q["kind"] in {"mechanism", "model_construction"} and q["question_id"] in requested
+               for q in focused_questions(task, context))
+
+
 def _model_grounding_evidence(context: ContextPack) -> list[dict[str, Any]]:
     from src.kb.text_quality import source_text_issues
     allowed = {"supports", "partially_supports", "background"}
+    versions = {row["id"]: row.get("version", 1) for row in context.objects.get("claim") or [] if row.get("id")}
     return [row for row in context.objects.get("evidence") or []
             if isinstance(row, dict)
+            and not row.get("stale") and (
+                (not row.get("claim_id") and (row.get("relation") or row.get("support")) == "background")
+                or (row.get("claim_id") in versions and row.get("claim_version", 1) == versions[row["claim_id"]]))
             and not source_text_issues(row)
             and str(row.get("relation") or row.get("support") or "") in allowed
             and str(row.get("excerpt") or "").strip()
