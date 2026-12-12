@@ -189,7 +189,8 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
                               f"{scenario_detail}需给出适用条件、比较依据或可区分候选的观测。")
         theory.passed = False
     from src.research.snapshot import stale_validation_targets
-    for cid in stale_validation_targets(snapshot.experiment_specs, versions):
+    specs = getattr(snapshot, "experiment_specs", None) or ()
+    for cid in stale_validation_targets(list(specs), versions):
         theory.unresolved.append(f"命题 {cid} v{versions[cid]} 的验证方案仍绑定旧版本，需按当前前提重新设计。")
     delivery = delivery_gate(manuscript_md, snapshot, theory_gate=theory, blocks=blocks)
     from src.publication.manuscript_state import manuscript_identity
