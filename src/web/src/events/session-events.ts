@@ -7,7 +7,7 @@ import { reduce, shouldResync } from '../state/research-store';
 export type BusinessEventType =
   | 'task_dispatched' | 'task_started' | 'task_blocked' | 'task_completed'
   | 'object_changed' | 'manuscript_ready' | 'figure_ready'
-  | 'review_issue' | 'waiting_user' | 'run_finished'
+  | 'review_issue' | 'waiting_user' | 'run_finished' | 'contribution_assessed'
   | 'supervisor_decision' | 'brief_ready' | 'plan_ready'
   | 'change_proposed' | 'task_result' | 'task_finished';
 
@@ -56,6 +56,8 @@ export function refreshTargets(type: string): RefreshTarget[] {
       return ['paper'];
     case 'review_issue':
       return ['review', 'team'];
+    case 'contribution_assessed':
+      return ['overview'];
     case 'object_changed':
     case 'change_proposed':
       return ['team', 'overview', 'sources'];

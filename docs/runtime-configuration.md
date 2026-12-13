@@ -10,6 +10,8 @@ Windows 的 `start.bat` 默认使用同目录 `.env` 中声明的配置，并优
 | 单个任务执行窗口 | `TASK_MAX_WALL_SECONDS=600` | 每次派工的墙钟窗口。写作和审阅保存检查点后可以在受限恢复流程中继续。 |
 | 角色窗口覆盖 | `WRITING_TASK_MAX_WALL_SECONDS`、`REVIEW_TASK_MAX_WALL_SECONDS` | 写作默认使用两倍通用窗口，审阅使用三倍。显式配置须大于 0，实际执行受整轮剩余时间约束。 |
 | 审阅并发 | `REVIEW_PARALLELISM=3` | 允许 1 到 3 个独立页同时审阅，1 为串行。跨章节页在所需正文摘要核准后即可进入同一队列。 |
+| 补研究 | `CONTRIBUTION_RECOVERY_ROUNDS=2` | 整轮允许 0–4 次定向补推导。0 只关闭补做。剩余轮次不足、没有新输入或模型不可用时保留研究报告。 |
+| 全文审阅门槛 | `REVIEW_ACCEPT_THRESHOLD=80` | 允许 0–100。界面留空时沿用服务端设置，显式请求值优先。 |
 | 整轮研究 | `RESEARCH_MAX_TOKENS`、`RESEARCH_MAX_COST_USD`、`RESEARCH_MAX_WALL_SECONDS` | 新运行默认累计活跃时间上限为 7,200 秒，显式设置 0 可取消对应上限。续跑共用原预算，暂停时间不计入。付费审阅页有实测记录后，开新页预留平均页耗时的 1.2 倍。余额不足时封存已核准页和当前稿件。 |
 
 SDK 自动重试固定为 0，失败重试由共享任务预算处理。`.env` 中的 `LLM_MAX_RETRIES=0` 为兼容声明。单次请求的有效等待时间受当前角色窗口和整轮剩余时间约束。
@@ -26,7 +28,9 @@ SDK 自动重试固定为 0，失败重试由共享任务预算处理。`.env` �
 
 前端“审阅后修订上限”发送 `max_review_revisions`，允许 0；审阅门槛发送 `review_threshold`，范围为 0–100。旧的 `max_revisions`、`skip_retrieval`、`max_actions`、`max_tool_calls` 不控制当前团队图，因此已移除相应输入与发送逻辑。检索关键词、子主题等具体限制直接写入研究请求；不再保留没有进入实际任务的独立输入。
 
-界面修订上限留空或 API 未指定 `max_review_revisions` 时，使用 `MAX_REVISIONS`（默认 1）；显式指定 0 仍表示不修订。审阅次数上限为修订上限加 1，同一任务的检查点续跑受独立恢复限制。旧环境开关 `STAGNATION_LIMIT`、`REVIEW_ACCEPT_THRESHOLD` 不再作为当前团队图的控制方式。修改本地 `.env` 后须由新启动的服务进程重新加载；已经启动或保存的运行仍以其任务和总预算快照为准。
+界面修订上限留空或 API 未指定 `max_review_revisions` 时，使用 `MAX_REVISIONS`（默认 1）。显式指定 0 表示不修订。全文审阅次数上限为修订上限加 1，检查点续跑保留独立恢复限制。成稿前论证核对计入整轮费用和时间，单独计次。
+
+`GET /api/team/defaults` 只返回审阅分数、修订上限和补研究上限。修改本地 `.env` 后须由新启动的服务进程重新加载。旧开关 `STAGNATION_LIMIT` 不参与控制，已保存的运行继续沿用原预算和门槛。
 
 `publication_quality.review.state` 区分 `not_started`（未送审）、`incomplete`（审阅未完成）和 `completed`（完成审阅）。未完成审阅没有数字分数；完成审阅后的低分仍然是有效评价，历史分数与当前稿身份分开。`writing` 字段显示已保存的分节进度；有检查点但尚无完整稿件不等于毫无进展。`research_memo` 是研究备忘录，不等同于论文。
 

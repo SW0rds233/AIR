@@ -19,7 +19,8 @@ def drafting_signature(packet) -> str:
     # requirements or prior manuscript invalidate earlier work deliberately.
     fields = ("main_question", "original_request", "research_questions", "output_language", "deliverables",
               "claims", "models", "obligations", "verifications", "validations", "sources", "figures",
-              "review_issues", "prior_manuscript", "unresolved", "input_versions")
+              "review_issues", "prior_manuscript", "unresolved", "input_versions",
+              "argument_signature", "argument")
     body = {key: getattr(packet, key) for key in fields}
     return hashlib.sha256(json.dumps({"schema": VERSION, "inputs": body}, ensure_ascii=False,
                                      sort_keys=True, default=str).encode("utf-8")).hexdigest()

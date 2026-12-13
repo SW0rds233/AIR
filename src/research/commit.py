@@ -300,7 +300,7 @@ class ResearchCommitService:
         # 证据角色只提交“相反来源”的候选关系；真正的科学状态变更在唯一提交口
         # 与证据关系同事务完成。没有可定位来源、未复核关系或引用了旧命题版本时
         # 只保留材料，不凭它推翻先前结论。
-        reopened = self._reopen_for_contradictions(writes, events)
+        reopened = self._reopen_for_contradictions(writes, events, task)
 
         # 3b. 核验候选: 按义务处置重算, 并写回义务状态
         touched_claims: set[str] = set(reopened) | {
@@ -388,7 +388,7 @@ class ResearchCommitService:
 
     def _reopen_for_contradictions(
         self, writes: dict[tuple[str, str], dict[str, Any]],
-        events: list[tuple[str, dict]],
+        events: list[tuple[str, dict]], task: AgentTask,
     ) -> set[str]:
         reopened: set[str] = set()
         for (kind, _), link in list(writes.items()):
@@ -412,9 +412,11 @@ class ResearchCommitService:
             if not claim or claim.get("status") != "supported":
                 continue
             # 跨问题来源/命题不能通过一个 link 改写另一项研究的结论。
-            if not self._same_problem(claim) or not self._same_problem(source):
+            if not self._in_scope(claim, task) or not self._in_scope(source, task):
                 continue
-            current_version = self.store.latest_version("claim", claim_id)
+            # A reconciliation write increments the storage revision only.
+            # Evidence links refer to the scientific version of the statement.
+            current_version = int(claim.get("version") or 1)
             if int(claim_ref.get("version", 0) or 0) != current_version:
                 events.append(("contradiction_for_old_claim_version", {
                     "claim_id": claim_id, "source_id": source_id,
@@ -430,7 +432,8 @@ class ResearchCommitService:
                                 " 待重新核验").strip()
             writes[("claim", claim_id)] = updated
             for record in _list_latest(self.store, "verification"):
-                if str(record.get("claim_id") or "") != claim_id or record.get("stale"):
+                if (str(record.get("claim_id") or "") != claim_id or record.get("stale")
+                        or record.get("claim_version", 1) != current_version or not self._in_scope(record, task)):
                     continue
                 changed = dict(record)
                 changed["stale"] = True
@@ -440,6 +443,7 @@ class ResearchCommitService:
                 writes[("verification", str(record["id"]))] = changed
             for obligation in _list_latest(self.store, "obligation"):
                 if (str(obligation.get("claim_id") or "") != claim_id or
+                        obligation.get("claim_version", 1) != current_version or not self._in_scope(obligation, task) or
                         not obligation.get("required", True) or
                         obligation.get("status") != "closed"):
                     continue
@@ -454,12 +458,14 @@ class ResearchCommitService:
                 "reason": "可定位相反来源需重新核验义务与结论"}))
         return reopened
 
-    def _same_problem(self, payload: dict[str, Any]) -> bool:
+    def _in_scope(self, payload: dict[str, Any], task: AgentTask) -> bool:
         scope = payload.get("_scope") or {}
         project = str(scope.get("project_id") or payload.get("project_id") or "")
         problem = str(scope.get("problem_id") or payload.get("problem_id") or "")
-        return ((not project or project == self.project_id) and
-                (not problem or problem == self.problem_id))
+        run = str(scope.get("run_id") or payload.get("run_id") or "")
+        return ((not project or project == (self.project_id or task.project_id)) and
+                (not problem or problem == (self.problem_id or task.problem_id)) and
+                (not run or run == (self.run_id or task.run_id)))
 
     # ---- 读取辅助 (只在本事务的写入集与存储之间取值) ----
     def _obligation_for(self, obligation_id: str,

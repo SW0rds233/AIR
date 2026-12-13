@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 
@@ -338,8 +338,13 @@ class StudyPlan(BaseModel):
 
     @field_validator("scenario_parameters", "predictive_validation", mode="before")
     @classmethod
-    def _serialize_study_mapping(cls, value: Any) -> Any:
-        if not isinstance(value, dict):
+    def _serialize_study_mapping(cls, value: Any, info: ValidationInfo) -> Any:
+        # Keep the persisted string contract. A scenario can enumerate several
+        # parameters in order, each carrying its own units, range and source.
+        if isinstance(value, list) and info.field_name == "scenario_parameters":
+            if any(not isinstance(item, dict) for item in value):
+                raise ValueError("情景参数列表每项均须为记录，列出 parameter、range 或 value、basis")
+        elif not isinstance(value, dict):
             return value
 
         def has_value(item: Any) -> bool:

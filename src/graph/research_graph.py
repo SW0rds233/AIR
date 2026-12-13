@@ -282,7 +282,8 @@ class TeamRunOutcome:
 
 
 def build_default_team() -> InProcessExecutor:
-    """注册七个功能角色。"""
+    """注册研究角色及只读的成稿前论证检查。"""
+    from src.agents.argument import ArgumentAgent
     from src.agents.evidence import EvidenceAgent
     from src.agents.figures import FigureAgent
     from src.agents.modeling import ModelingAgent
@@ -293,7 +294,7 @@ def build_default_team() -> InProcessExecutor:
 
     executor = InProcessExecutor(AgentRuntime())
     for agent in (EvidenceAgent(), ModelingAgent(), ReasoningAgent(),
-                  ValidationPlanningAgent(), WritingAgent(), FigureAgent(),
+                  ValidationPlanningAgent(), ArgumentAgent(), WritingAgent(), FigureAgent(),
                   ReviewAgent()):
         executor.register(agent, prompt_version=agent.prompt_version)
     return executor
@@ -334,7 +335,7 @@ class TeamRun:
                  llm_factory: Callable[[str], Any] | None = None,
                  max_rounds: int = 24,
                  max_review_revisions: int | None = None,
-                 review_threshold: int = 80,
+                 review_threshold: int | None = None,
                  run_budget: RunBudget | None = None,
                  attachments: list[dict[str, Any]] | None = None,
                  attachment_text: str = "",
@@ -388,6 +389,9 @@ class TeamRun:
         if int(max_review_revisions) < 0:
             raise ValueError("max_review_revisions must be non-negative")
         self.max_review_revisions = int(max_review_revisions)
+        from src.config import CONTRIBUTION_RECOVERY_ROUNDS, REVIEW_ACCEPT_THRESHOLD
+        if review_threshold is None:
+            review_threshold = REVIEW_ACCEPT_THRESHOLD
         if not 0 <= int(review_threshold) <= 100:
             raise ValueError("review_threshold must be between 0 and 100")
         self.review_threshold = int(review_threshold)
@@ -397,6 +401,8 @@ class TeamRun:
         self.source_policy = source_policy
         self.autonomous_retrieval = source_policy in {"both", "autonomous"}
         self.outcome = TeamRunOutcome(run_id=self.run_id)
+        self.contribution_recovery_rounds = CONTRIBUTION_RECOVERY_ROUNDS
+        self.contribution_assessment = {}
         self._context_builder: Callable[[AgentTask, dict[str, Any]],
                                         ContextPack] | None = None
         self._cached_default_builder: Any = None
@@ -635,6 +641,46 @@ class TeamRun:
         return (f"审阅次数达到上限 {self.max_review_rounds} 次 (首审 1 次 + 修订后复审"
                 f" {self.max_review_revisions} 次)；当前稿件未再送审，保留未解决问题")
 
+    def _refresh_contributions(self, review=None):
+        from src.research.argument_contract import assessment_for
+        from src.research.snapshot import snapshot_from_store
+
+        snapshot = snapshot_from_store(self.task_store.store, project_id=self.project_id,
+                                       problem_id=self.problem_id, run_id=self.run_id)
+        previous = {"argument_review": review} if review else self.contribution_assessment
+        self.contribution_assessment, material = assessment_for(snapshot, self.loop.brief.to_dict(), previous)
+        return material
+
+    def _route_paper(self, decision):
+        from src.graph.contribution_workflow import route_manuscript
+
+        if decision.decision != DecisionKind.dispatch:
+            return decision
+        writer = next((t for t in decision.tasks if t.agent == "writing"), None)
+        if writer is None:
+            return decision
+        # If both have been offered in a batch, commit the research first.
+        science = [t for t in decision.tasks if t.agent in {"evidence", "reasoning", "modeling", "validation"}]
+        if science:
+            return SupervisorDecision(decision=DecisionKind.dispatch, tasks=science,
+                                      reason="先提交研究对象，再检查可成稿的成果与版本")
+        # Reconsider any other pending writes after this version is reviewed.
+        decision = decision.model_copy(update={"tasks": [writer]})
+        previous = self.loop.results.get(writer.task_id)
+        if (_is_review_revision(writer) and not (previous and previous.pending_resume)
+                and self.loop.review_revisions >= self.max_review_revisions):
+            return SupervisorDecision(decision=DecisionKind.stop_with_report,
+                reason=f"审稿后修订达到上限 {self.max_review_revisions} 次；当前审稿仍未通过")
+        try:
+            self._refresh_contributions()
+        except Exception as exc:
+            logger.exception("研究成果核对失败")
+            return SupervisorDecision(decision=DecisionKind.stop_with_report,
+                                      reason=f"研究成果核对失败，保留已提交对象：{type(exc).__name__}")
+        return route_manuscript(decision, self.contribution_assessment, state=self.loop,
+                                remaining_rounds=self.max_rounds - self.loop.rounds,
+                                recovery_limit=self.contribution_recovery_rounds)
+
     def step(self) -> bool:
         """推进**一轮**主控循环; 返回是否应当继续 (`True` = 还有下一轮)。
 
@@ -690,7 +736,7 @@ class TeamRun:
                                 if tid in state.results and state.results[tid].agent in {
                                     "reasoning", "modeling", "evidence", "validation"}),
                                default=-1)
-            synthesis_tried = any((row.get("hints") or {}).get("closing_synthesis")
+            synthesis_tried = any(row["task_id"] in state.results and (row.get("hints") or {}).get("closing_synthesis")
                                   for row in state.plan.tasks)
             if review_stop:
                 decision = SupervisorDecision(decision=DecisionKind.stop_with_report, reason=review_stop)
@@ -700,8 +746,8 @@ class TeamRun:
             elif review_retry:
                 decision = SupervisorDecision(decision=DecisionKind.dispatch, tasks=[review_retry],
                     reason="当前审阅无效，先完成一次有界恢复，不继续检索")
-            elif writer_pos < 0 and any(task.hints.get("planned_science") or
-                                        task.hints.get("science_recovery_of") for task in decision.tasks):
+            elif writer_pos < 0 and any(task.hints.get("planned_science") or task.hints.get("rejected_candidate")
+                                        or task.hints.get("science_recovery_of") for task in decision.tasks):
                 pass  # Soft closure must honor the scientific prerequisites of the first draft.
             elif (final_review is None and decision.tasks
                   and all(task.hints.get("verification_only") for task in decision.tasks)
@@ -737,6 +783,7 @@ class TeamRun:
                 elif closing:
                     decision = SupervisorDecision(decision=DecisionKind.deliver,
                         reason="完成收尾写作与审阅检查点；按真实证据和未决项评估交付")
+        decision = self._route_paper(decision)
         self.outcome.decisions.append(decision)
         state.last_decision = {
             "round": state.rounds, "decision": decision.decision.value,
@@ -771,13 +818,6 @@ class TeamRun:
                 if resuming and (reason := self._review_window_stop(task, state.results[task.task_id])):
                     self._finish(state, reason, status=TaskStatus.partial.value)
                     return False
-                if _is_review_revision(task) and not resuming and state.review_revisions >= self.max_review_revisions:
-                    self._finish(
-                        state,
-                        f"审稿后修订达到上限 {self.max_review_revisions} 次；当前审稿仍未通过",
-                        status=TaskStatus.partial.value,
-                    )
-                    return False
                 key = assignment_key(state.brief, task.agent, task.objective)
                 state.pending_retries.discard(key)   # 本次已放行, 不重复放行
                 state.dispatched.add(key)
@@ -795,6 +835,11 @@ class TeamRun:
                 if _is_review_revision(task) and not resuming:
                     state.review_revisions += 1
                 state.results[task.task_id] = result
+                if task.agent == "argument" and not result.pending_resume:
+                    review = result.payload.get("argument_review") or {
+                        "signature": task.hints.get("argument_signature"), "decision": "unavailable",
+                        "reason": result.failure_reason or "核心论证未完成，未取得独立复核回执。"}
+                    self._refresh_contributions(review)
                 state.objectives[task.task_id] = task.objective
                 self.outcome.task_order.append(task.task_id)
                 if task.agent == "review" and result.payload.get("semantic_reviewed"):
@@ -838,6 +883,12 @@ class TeamRun:
                     break
                 if task.agent == "evidence":
                     self._recheck_evidence(task, result, state)
+            if any(t.agent in {"reasoning", "modeling", "evidence", "validation"} for t in decision.tasks):
+                try:
+                    self._refresh_contributions()
+                except Exception:
+                    logger.exception("未能更新研究成果预览")
+                    self.contribution_assessment = {}
             # 只有依据对象的版本变化，才允许重试失败任务。
             # 判据是**该任务实际依据的对象的版本**(它自己的输入引用与 read-set),
             # 而不是全局版本计数 —— 后者每轮都因为新登记对象而变化, 等于给所有
@@ -847,6 +898,13 @@ class TeamRun:
             # 每轮结束都落盘: 进程被杀时最多丢掉"本轮正在执行的那一个动作",
             # 已交回的成果与派工历史不会重跑。
             self.save_state()
+            if self.contribution_assessment:
+                view = self.contribution_assessment
+                review = view.get("argument_review") or {}
+                self.runtime.emit("contribution_assessed", {
+                    "ready": view["ready"], "result_count": len(view["results"]),
+                    "gap_count": len(view["gaps"]), "decision": review.get("decision"),
+                    "reason": review.get("reason")})
             if state.rounds >= self.max_rounds:
                 # 达到轮次上限也要写入终态和交付评估。
                 self._finish(state, f"达到轮次上限 {self.max_rounds}",
@@ -1228,6 +1286,10 @@ class TeamRun:
             brief_row.setdefault("id", self.outcome.brief.brief_id)
             pack.objects.setdefault("brief", [brief_row])
         pack.notes.append(f"资料策略 {self.source_policy}")
+        if task.agent == "argument":
+            material = self._refresh_contributions()
+            if task.hints.get("argument_signature") == self.contribution_assessment["signature"]:
+                pack.objects["argument_material"] = [material]
         return pack
 
     def _default_context_builder(self):
@@ -1243,7 +1305,7 @@ class TeamRun:
         source_sets = self._source_set_rows
         def projected(kind):
             from src.research.projection import TeamProjection
-            if kind == "evidence" and isinstance(self.projection, TeamProjection):
+            if kind in {"evidence", "claim", "verification", "obligation"} and isinstance(self.projection, TeamProjection):
                 # Rank within the run before clipping: later claim assessments
                 # and a cited source can both arrive after the first 40 hits.
                 return object_rows(self.projection.store, kind, limit=None, run_id=self.run_id)
@@ -1253,7 +1315,7 @@ class TeamRun:
         def source_rows(kind, task=None):
             rows = projected(kind)
             from src.agents.review_state import latest_review_issues
-            limit = 40
+            limit = len(rows) if kind in {"claim", "verification", "obligation"} else 40
             if kind == 'review_issue':
                 rows = latest_review_issues(rows)
                 limit = len(rows)
@@ -1484,6 +1546,8 @@ class TeamRun:
             "review_threshold": self.review_threshold,
             "run_budget": self.runtime.run_budget.to_dict() if self.runtime.run_budget else None,
             "elapsed_seconds": round(self._elapsed_seconds(), 3),
+            "contribution_recovery_rounds": self.contribution_recovery_rounds,
+            "contribution_assessment": self.contribution_assessment,
             "supervisor_usage": self._supervisor_usage.to_dict(),
             "rounds": state.rounds,
             "review_revisions": state.review_revisions,
@@ -1833,6 +1897,9 @@ class TeamRun:
         self.outcome.status = str(payload.get("status", "") or "")
         self.outcome.stop_reason = restored.stop_reason
         self.outcome.delivery = dict(payload.get("delivery") or {})
+        self.contribution_assessment = dict(payload.get("contribution_assessment") or {})
+        if payload.get("contribution_recovery_rounds") is not None:
+            self.contribution_recovery_rounds = int(payload["contribution_recovery_rounds"])
         self.outcome.unresolved_report = dict(payload.get("unresolved_report") or {})
         if not restored.finished and self.outcome.status in {"queued", "running"}:
             self.outcome.status = "interrupted"

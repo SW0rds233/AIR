@@ -174,13 +174,26 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         for row in plan["queries"]:
             if row.get("target"):
                 per_target.setdefault(row["target"], row["text"])
+        # A planner may return six topic-level queries but omit every target
+        # number. Retain the original target order (mechanism, parameter,
+        # boundary) and fill missing slots without increasing the search cap.
+        reserved = {}
+        for index, target in enumerate(focus_targets, 1):
+            if target["kind"] not in {"mechanism", "parameter", "boundary"}:
+                continue
+            text = per_target.get(index)
+            if not text or text in reserved:
+                text = search_terms_for_target(target["statement"])
+            if text:
+                reserved.setdefault(text, index)
         selected = choose_queries(planned, [*per_target.values(), *(row["text"] for row in plan["queries"])],
-                                  self.max_queries)
+                                  self.max_queries, reserved=tuple(reserved)[:2])
         purposes = {row["text"]: row["purpose"] for row in plan["queries"]}
         purposes.update({row.text: row.why for row in planned})
         angles = {row.text: row.angle for row in planned}
         bindings = {row["text"]: row["target"] for row in plan["queries"] if row.get("target")}
-        plan["queries"] = [{"text": query, "purpose": purposes.get(query, "研究问题检索"),
+        bindings.update(reserved)
+        plan["queries"] = [{"text": query, "purpose": purposes.get(query, "核查具体前提" if query in reserved else "研究问题检索"),
                             "angle": angles.get(query, "model"),
                             **({"target": bindings[query]} if query in bindings else {})}
                            for query in selected]
@@ -394,6 +407,12 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
             return []
         fingerprint = stable_id("materials", sorted({material_fingerprint(row) for row in rows}))
         incomplete = [item for item in coverage["items"] if item["status"] == "missing"]
+        # Coverage lists mechanisms before parameters. Give both a chance
+        # in the two targeted searches, still ahead of partial rereadings.
+        if incomplete:
+            other = next((i for i, row in enumerate(incomplete) if row["scope"] != incomplete[0]["scope"]), None)
+            if other is not None:
+                incomplete.insert(1, incomplete.pop(other))
         incomplete.extend(item for item in coverage["items"] if item["status"] == "supported"
                           and "partially_supports" in item.get("scope_relations", [])
                           and "supports" not in item["scope_relations"])
@@ -465,8 +484,12 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         whole = task.hints.get("evidence_followup") and task.hints.get("target_scope") == "claim"
         explicit = [targeted] if targeted and not whole and targeted != task.hints.get("target_statement") else []
         theorem_queries = [] if whole else _theorem_search_queries(context)
+        targets = retrieval_plan.get("evidence_targets") or []
+        atomic = tuple(query for i, query in by_target.items()
+                       if 1 <= i <= len(targets) and targets[i - 1]["kind"] in {"mechanism", "parameter", "boundary"})
         selected_queries = choose_queries(planned_queries, [
-            *explicit, *theorem_queries, *by_target.values(), *alternatives], self.max_queries)
+            *explicit, *theorem_queries, *by_target.values(), *alternatives], self.max_queries,
+            reserved=(*explicit, *atomic[:2]) if atomic else ())
         if targeted and task.hints.get("root_cause_kind") == "citation":
             selected_queries = [targeted]
         collected = self.retrieve(task, context, runtime, topic=topic, query=query,

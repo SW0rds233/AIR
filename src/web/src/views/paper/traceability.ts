@@ -1,6 +1,7 @@
 /** 稿件追溯面板: 论断 → 正文锚点 → 快照对象, 以及三个门槛的独立结论。 */
 
 import { esc, type DeliveryManifestView } from './types';
+import { renderContributions } from '../contributions';
 
 // 追溯表
 export interface TraceRow {
@@ -167,7 +168,10 @@ export function renderPaperTraceability(manifest: DeliveryManifestView | null | 
   }
   const trace = manifest.manuscript_traceability ?? {};
   const rows = claimTraceRows(manifest);
+  const delivery = manifest.delivery_accepted === false ? '部分成果，未通过交付'
+    : manifest.delivery_accepted === true ? '已通过交付检查' : '';
   const head = '<div class="paper-head">' +
+    (delivery ? `<div><strong>${delivery}</strong></div>` : '') +
     `<div>交付等级: <b>${esc(manifest.delivery_level || '未知')}</b></div>` +
       `<div>出版门槛: <span class="gate gate-${gateClass(manifest.publication_gate_passed)}">` +
       `${esc(gateLabel(manifest.publication_gate_passed))}</span> · ` +
@@ -219,5 +223,5 @@ export function renderPaperTraceability(manifest: DeliveryManifestView | null | 
       : '<div class="empty">交付包没有登记来源（研究可能未使用外部资料）。</div>') +
     '</div>';
 
-  return head + verdict + unlabeled + table + sourceBlock;
+  return head + renderContributions(manifest.contribution_assessment) + verdict + unlabeled + table + sourceBlock;
 }

@@ -22,7 +22,7 @@ export type TaskStatus =
 
 export type TeamRole =
   | 'supervisor' | 'evidence' | 'modeling' | 'reasoning'
-  | 'validation' | 'writing' | 'figures' | 'review';
+  | 'validation' | 'argument' | 'writing' | 'figures' | 'review';
 
 /** 输出区标签页 (= 模板里的 `data-tab`, 不再另立一套名字)。 */
 export type TabName = 'preview' | 'workbench' | 'library' | 'paper' | 'files';
@@ -514,6 +514,7 @@ export const ROLE_LABEL: Record<string, string> = {
   modeling: '问题建模',
   reasoning: '推理与结论综合',
   validation: '验证方案',
+  argument: '核心论证',
   writing: '写作',
   figures: '配图',
   review: '独立审阅',
@@ -605,7 +606,7 @@ export interface RoleStatus {  agent: string;
 export function roleStatuses(state: ResearchStore): RoleStatus[] {
   const tasks = tasksForCurrentRun(state);
   const order: string[] = ['supervisor', 'evidence', 'modeling', 'reasoning',
-    'validation', 'writing', 'figures', 'review'];
+    'validation', 'argument', 'writing', 'figures', 'review'];
   const known = new Set(state.entities.roles.map((r) => String(r.agent)));
   const agents = order.filter((a) => known.size === 0 || known.has(a));
   const extra = tasks.map((t) => String(t.agent)).filter((a) => !agents.includes(a));

@@ -619,7 +619,7 @@ class SupervisorAgent:
             # 先验证模型指定角色，再使用该类型的默认角色。
             proposed_owner = str(item.get("owner", "")).strip()
             owner = role_of(proposed_owner) or owner_map.get(kind, "")
-            if not owner or owner == "supervisor":
+            if not owner or owner in {"supervisor", "argument"}:
                 continue
             if proposed_owner and role_of(proposed_owner) != owner:
                 # 角色是兜底来的: 记下来, 不静默改派 (模型说 hacker 时我们要知道)
@@ -743,9 +743,17 @@ class SupervisorAgent:
             metadata_repair(row.get('hints') or {}) and row.get('task_id') in results
             for row in plan.tasks))
         # A new claim ID is not a new research budget. Keep room for synthesis/review.
-        reasoning_count = sum(r.agent == "reasoning" and not r.payload.get("evidence_support_only")
-                              for r in results.values())
+        # Checking an already registered target is not another hypothesis.
+        # Keep bounded space for a rejected encoding and for the last proof
+        # even if the ordinary reasoning allowance was used up by then.
+        hints_by_id = {row["task_id"]: row.get("hints") or {} for row in plan.tasks}
+        finished_hints = [hints_by_id.get(tid, {}) for tid, result in results.items()
+                          if result.agent == "reasoning" and not result.payload.get("evidence_support_only")]
+        reasoning_count = sum(not (h.get("verification_only") or h.get("rejected_candidate")
+                                   or h.get("contribution_recovery")) for h in finished_hints)
         reasoning_slots = max(0, 12 - reasoning_count)
+        repair_slots = max(0, 3 - sum(bool(h.get("rejected_candidate")) for h in finished_hints))
+        verify_slots = max(0, 12 - sum(bool(h.get("verification_only")) for h in finished_hints))
         root_attempts: dict[str, int] = {}
         for row in plan.tasks:
             hints = row.get("hints") or {}
@@ -754,9 +762,13 @@ class SupervisorAgent:
                 root_attempts[root] = root_attempts.get(root, 0) + 1
 
         def reasoning_allowed(hints):
+            if hints.get("verification_only"):
+                return verify_slots > 0
+            if hints.get("rejected_candidate"):
+                return repair_slots > 0
             root = hints.get("root_claim_id") or hints.get("claim_id")
             # Initial verification, one encoding repair, then verify the repaired version.
-            return reasoning_slots > 0 and (hints.get("verification_only") or hints.get('repair_claim')
+            return reasoning_slots > 0 and (hints.get('repair_claim')
                                             or root_attempts.get(root, 0) < 3)
         pending_set = {p for p in pending if p}
         running_set = {r for r in running if r}
@@ -887,6 +899,20 @@ class SupervisorAgent:
         def claim_repair(hints):
             return bool(hints.get("repair_claim") or hints.get("rejected_candidate") or hints.get("repair_encoding"))
 
+        if first_draft and repair_slots:
+            # A registration error left no object to verify. Repair the exact
+            # proposal once, ahead of broad retrieval and first-draft closure.
+            repairs = [n for n in open_needs if n.owner == "reasoning" and n.hints.get("rejected_candidate")]
+            unique = {}
+            for task in needs_to_tasks(repairs, brief=brief, plan_version=plan.version, limit=len(repairs)):
+                key = task.hints["need_assignment"]
+                if key not in known_keys and task.idempotency_key not in known_keys:
+                    unique.setdefault(key, task)
+            if unique:
+                return SupervisorDecision(decision=DecisionKind.dispatch,
+                    tasks=list(unique.values())[:min(repair_slots, self.max_tasks_per_round)],
+                    reason="已生成的候选未能登记，先按原始前提修复编码，再提交核验")
+
         def evidence_priority(item):
             # Distinct sources rank competing searches, never strength of support.
             return (item.hints.get("target_scope") != "claim", -item.hints.get("partial_sources", 0),
@@ -1007,7 +1033,7 @@ class SupervisorAgent:
                         or task.idempotency_key in known_keys or task.hints.get("need_assignment") in known_keys):
                     continue
                 checks_to_run.append(task)
-                reasoning_slots -= 1
+                verify_slots -= 1
                 root = task.hints.get("root_claim_id") or task.hints.get("claim_id")
                 if root:
                     root_attempts[root] = root_attempts.get(root, 0) + 1
@@ -1206,7 +1232,7 @@ class SupervisorAgent:
             if evidence_exhausted:
                 note += f"; 常规证据额度已用尽（最多 {EVIDENCE_TASK_LIMIT} 个任务，总模型额度 {call_limit}），保留尚未核清的缺口"
             if reasoning_count >= 12:
-                note += "; 推理达到 12 个任务上限，未证明命题保留为未决，不再派生引理"
+                note += "；常规推理额度已用尽，未证明命题保留为未决"
             return SupervisorDecision(decision=DecisionKind.deliver,
                                       reason="交付形态所需的角色成果齐备",
                                       note=note)

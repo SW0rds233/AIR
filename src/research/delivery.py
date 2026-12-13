@@ -93,6 +93,7 @@ class DeliveryAssessment:
     counts: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     question_coverage: dict[str, Any] = field(default_factory=dict)
+    contribution_assessment: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         from src.research.package import gate_manifest_fields
@@ -101,6 +102,7 @@ class DeliveryAssessment:
             "blocking": list(self.blocking), "unresolved": list(self.unresolved),
             "counts": dict(self.counts), "notes": list(self.notes),
             "question_coverage": dict(self.question_coverage),
+            "contribution_assessment": dict(self.contribution_assessment),
             "theory_passed": bool(self.theory and self.theory.passed),
             "delivery_passed": bool(self.delivery and self.delivery.passed),
             "publication_passed": bool(self.publication and self.publication.passed),
@@ -193,6 +195,18 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
     for cid in stale_validation_targets(list(specs), versions):
         theory.unresolved.append(f"命题 {cid} v{versions[cid]} 的验证方案仍绑定旧版本，需按当前前提重新设计。")
     delivery = delivery_gate(manuscript_md, snapshot, theory_gate=theory, blocks=blocks)
+    # A new run must export the same argument and research versions that were
+    # admitted to writing. Legacy packages have no pre-writing receipt.
+    contributions = {}
+    if "contribution_assessment" in run:
+        from src.research.argument_contract import assessment_for
+        contributions, _ = assessment_for(snapshot, run.get("brief") or {}, run["contribution_assessment"])
+        if not contributions["can_draft"]:
+            delivery.passed = False
+            delivery.reasons.append("尚无通过核心论证复核的当前研究成果")
+        elif draft_payload.get("argument_signature") != contributions["signature"]:
+            delivery.passed = False
+            delivery.reasons.append("稿件尚未采用当前版本的核心论证，请依据新成果更新稿件")
     from src.publication.manuscript_state import manuscript_identity
     from src.publication.claims import anchored_citation_findings, anchored_science_findings
     publication = publication_gate(
@@ -242,6 +256,7 @@ def assess_delivery(store: Any, *, project_id: str, problem_id: str, run_id: str
         accepted=bool(has_text and theory.passed and delivery.passed and publication.passed),
         theory=theory, delivery=delivery, publication=publication,
         question_coverage=question_coverage,
+        contribution_assessment=contributions,
         blocking=[*theory.reasons, *delivery.reasons, *publication.reasons],
         unresolved=[*theory.unresolved, *delivery.unresolved,
                     *publication.unresolved],

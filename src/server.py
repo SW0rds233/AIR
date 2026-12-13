@@ -29,7 +29,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel
 
-from src.config import DATA_DIR, MAX_REVISIONS, OUTPUT_DIR
+from src.config import DATA_DIR, MAX_REVISIONS, OUTPUT_DIR, REVIEW_ACCEPT_THRESHOLD
 
 #: 所有研究请求共用团队会话引擎；此值用于标注会话类型。
 TEAM_ENGINE = "team"
@@ -150,7 +150,7 @@ def _resolve_engine() -> str:
 
 
 def _build_app_for_mode(checkpointer, mode: str = "", *, session=None):
-    """构建会话的图应用 —— 只有一张图: 团队会话引擎 (主控 + 七类角色)。"""
+    """构建统一的团队会话引擎（主控与八类功能角色）。"""
     return _build_team_app(session)
 
 
@@ -186,7 +186,7 @@ def _build_team_app(session):
         max_rounds=int(request.get("max_rounds", 24) or 24),
         max_review_revisions=None if request.get("max_review_revisions") is None
         else int(request["max_review_revisions"]),
-        review_threshold=int(request.get("review_threshold", 80)),
+        review_threshold=int(request.get("review_threshold", REVIEW_ACCEPT_THRESHOLD)),
         # 角色模型接线: 不注入的话整个团队只会跑规则模板
         llm_factory=_team_llm_factory,
     )
@@ -238,7 +238,7 @@ class StartRequest(BaseModel):
     source_set_kind: str = "kb"
     # 资料授权策略: user_kb=只用授权资料库; autonomous=只给方向自主检索; both=两者合并
     source_policy: str = "both"
-    review_threshold: int = 80
+    review_threshold: int = REVIEW_ACCEPT_THRESHOLD
     # 修订上限: 缺省留空 → 取 `config.MAX_REVISIONS` (默认 1 次, 对应最多 2 次审阅)
     max_review_revisions: int | None = None
     # 上传的"问题说明"附件 (id 来自 POST /api/uploads kind=problem): 文本并入问题陈述
@@ -651,7 +651,7 @@ def _session_request(snapshot: dict) -> dict:
         "source_set_id": snapshot["source_set_id"],
         "source_set_kind": snapshot["source_set_kind"],
         "source_policy": snapshot["source_policy"],
-        "review_threshold": snapshot.get("review_threshold", 80),
+        "review_threshold": snapshot.get("review_threshold", REVIEW_ACCEPT_THRESHOLD),
         "max_review_revisions": snapshot.get("max_review_revisions", MAX_REVISIONS),
         # 只读的规范化结果 (团队装配读它们; `StartRequest` 会忽略未声明字段)
         "run_id": snapshot["run_id"],
@@ -1730,7 +1730,7 @@ def _artifact_metadata(root: Path) -> dict:
             if isinstance(data, dict):
                 meta.update({k: data.get(k) for k in
                              ("project_id", "problem_id", "snapshot_id",
-                              "delivery_level", "gate_passed")})
+                              "delivery_level", "gate_passed", "delivery_accepted")})
                 meta["run_id"] = data.get("run_id") or root.name
         except Exception:  # noqa: BLE001 - 坏 manifest 不应让文件页 500
             meta["manifest_error"] = True

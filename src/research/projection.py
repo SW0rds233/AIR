@@ -222,30 +222,23 @@ def object_rows(store: ResearchStore, kind: str, *, limit: int | None = 40,
     留空表示"刻意要项目级视图" (例如历史归档浏览), 调用方要显式选择。
     """
     stored = KIND_MAP.get(kind, kind)
-    if stored == "model":
-        rows = store.list_latest(stored, strip_meta=False, run_id=run_id)
-    else:
-        rows = store.list_latest(stored)
-    if run_id and stored != "model":
-        rows = [row for row in rows
-                if str((row.get("_scope") or {}).get("run_id", "")) == run_id]
+    # Select the newest revision *within* the run. A same-ID write from
+    # another run must neither hide the original nor lend it a new version.
+    rows = store.list_latest(stored, strip_meta=False, run_id=run_id)
     if stored == "review_issue":
         # list_latest is oldest first. Apply the limit to the current review
         # before history, or long runs lose precisely their newest findings.
         rows.sort(key=lambda row: row.get("_submitted_at", ""), reverse=True)
     rows = rows[:limit]
     for row in rows:
+        revision = row.pop("__version__")
+        row.pop("__obj_id__")
         if stored == "model":
             row.update(ResearchModel.model_validate(row).model_dump(mode="json"))
         if stored == "claim":
             row.update(Claim.model_validate(row).model_dump(mode="json"))
         object_id = str(row.get("id", ""))
         if object_id:
-            if stored == "model":
-                revision = row.pop("__version__")
-                row.pop("__obj_id__")
-            else:
-                revision = store.latest_version(stored, object_id)
             row["_storage_revision"] = revision
             # 命题的 version 表示陈述/编码版本；仅证明状态变化也会追加
             # 存储修订，不能让后者冒充新的科学命题版本。

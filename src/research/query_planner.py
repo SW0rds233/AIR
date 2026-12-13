@@ -153,10 +153,11 @@ def _chinese_concepts(text: str, terminology: dict[str, list[str]] | None,
         if re.search(r"[\u4e00-\u9fff]", concept) and concept in text))
 
 
-def choose_queries(planned: list[Query], selected: list[str], limit: int) -> list[str]:
-    """Keep model suggestions while reserving Chinese and mapped English coverage."""
+def choose_queries(planned: list[Query], selected: list[str], limit: int, *,
+                   reserved: tuple[str, ...] = ()) -> list[str]:
+    """Protect targeted gap searches before filling language and terminology slots."""
     ceiling = max(int(limit), 1)
-    pool = list(dict.fromkeys([*(q.strip() for q in selected if q.strip()),
+    pool = list(dict.fromkeys([*(q.strip() for q in (*reserved, *selected) if q.strip()),
                                *(q.text for q in planned if q.text)]))
     chosen = pool[:ceiling]
     essential: list[str] = []
@@ -171,7 +172,7 @@ def choose_queries(planned: list[Query], selected: list[str], limit: int) -> lis
         essential.append(english)
     if abbreviation and ceiling >= 4:
         essential.append(abbreviation)
-    protected: set[str] = set()
+    protected = {q.strip() for q in reserved}
     for query in essential:
         # A concrete query that already contains the mapped terminology covers
         # that language. Do not replace it with a less specific standalone term.

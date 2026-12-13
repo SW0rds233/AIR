@@ -155,7 +155,7 @@ def _contract(role: str, objective: str, deliverables: tuple[str, ...],
     )
 
 
-#: 七个功能角色 + 主控的职责声明。
+#: 功能角色与主控的职责声明。
 ROLE_CONTRACTS: dict[str, AgentContract] = {
     "supervisor": _contract(
         "supervisor",
@@ -186,6 +186,12 @@ ROLE_CONTRACTS: dict[str, AgentContract] = {
         "判断什么验证能区分解释, 产出仿真/实验实现建议 (标为未执行)",
         ("ValidationPlan",),
         ("empirical_support",),
+    ),
+    "argument": _contract(
+        "argument",
+        "只读整合已有成果，独立核对核心推论、原题、依据和失效条件",
+        ("ArgumentReview",),
+        ("derivation",),
     ),
     "writing": _contract(
         "writing",

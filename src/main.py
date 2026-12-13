@@ -19,7 +19,7 @@ from src.utils.console import ensure_utf8_console
 def main():
     ensure_utf8_console()  # Windows 终端编码修复
     parser = argparse.ArgumentParser(
-        description="统一的多智能体学术科研系统 (一个主控 + 七类角色)",
+        description="多智能体学术科研系统（主控与八类功能角色）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
