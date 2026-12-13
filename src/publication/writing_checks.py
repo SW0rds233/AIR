@@ -20,6 +20,22 @@ _DIRECT_QUOTE = re.compile(
     r"[：:,，\s]*[“「\"]([^”」\"\n]{4,})[”」\"]", re.I)
 
 
+_ATTRIBUTION = re.compile(
+    r"(?:材料|资料|文献|综述|公告|报告|报道|摘要|统计数据)(?:中|还|曾|明确|主要|目前)?"
+    r"(?:显示|指出|称|记载|载明|披露|给出|认为|把|将|集中在|[“「\"])|"
+    r"据(?:公开|官方|已有|现有|所引)(?:资料|报告|统计|报道)|可见于公开(?:叙述|报道)|"
+    r"(?:规划规模|统计值|实测值)(?:约|达到|为|是)\s*\d+")
+
+
+def needs_document_source(text):
+    """Locate explicit external attribution, not an arbitrary number or a hypothesis."""
+    for match in _ATTRIBUTION.finditer(text):
+        if not re.search(r"(?:缺少|缺乏|尚无|未见|没有|若|如有|假设|假定|待)(?:公开|相关|官方)?$",
+                         text[:match.start()]):
+            return True
+    return False
+
+
 def manuscript_findings(paper, packet):
     """Keep quote checks inside the block's cited documents and exact versions."""
     excerpts = {}
@@ -36,6 +52,8 @@ def manuscript_findings(paper, packet):
             if re.search(r"读者(?:应|须|需)(?:重点|首先|进一步)?(?:核对|比较|对照|留意|关注)", text):
                 findings.append((block.block_id, "把给读者的操作指令写成该比较揭示的差异或限制"))
             refs = [ref for kind, ref in zip(block.ref_kinds, block.refs) if kind == "source"]
+            if not refs and needs_document_source(text):
+                findings.append((block.block_id, "外部事实缺少对应来源。核对原文后关联文献，无法定位则撤去具体断言，说明缺口"))
             for quote in _DIRECT_QUOTE.findall(text) if refs else []:
                 if not any("".join(quote.split()) in passage for ref in refs
                            for passage in excerpts.get((ref.id, ref.version), ())):

@@ -758,10 +758,10 @@ class TeamRun:
                 network = self._network_state()
                 if (task.agent == "evidence" and task.task_id not in state.results
                         and not metadata_repair(task.hints) and network is not None):
-                    from src.agents.research_focus import revision_read_calls, revision_slots_left
+                    from src.agents.research_focus import revision_calls_left
                     limit = evidence_model_limit()
                     if not task.hints.get("reassess_revision"):
-                        limit -= revision_slots_left(state.results.values()) * revision_read_calls(limit)
+                        limit -= revision_calls_left(state.results.values(), limit)
                     if network.evidence_model_attempts >= limit:
                         self.runtime.emit("evidence_task_skipped", {
                             "task_id": task.task_id, "reason": "本次证据任务可用的模型调用额度已用尽",
@@ -1049,13 +1049,13 @@ class TeamRun:
         if task.agent == "review":
             task.hints["review_threshold"] = self.review_threshold
         if task.agent == "evidence":
-            from src.agents.research_focus import EVIDENCE_TASK_LIMIT, revision_read_calls, revision_slots_left
+            from src.agents.research_focus import EVIDENCE_TASK_LIMIT, revision_calls_left
 
             used_slots = sum(r.agent == "evidence" and tid != task.task_id and not r.payload.get("reassess_revision")
                              for tid, r in results.items())
             task.hints["evidence_slots_remaining"] = max(1, EVIDENCE_TASK_LIMIT - used_slots)
             previous = [r for tid, r in results.items() if tid != task.task_id]
-            task.hints["evidence_calls_reserved"] = revision_slots_left(previous) * revision_read_calls(evidence_model_limit())
+            task.hints["evidence_calls_reserved"] = revision_calls_left(previous, evidence_model_limit())
         if "max_wall_seconds" not in task.budget.model_fields_set:
             task.budget.max_wall_seconds = task_budget_for(task.agent).max_wall_seconds
         if task.agent == "review":
@@ -1312,6 +1312,13 @@ class TeamRun:
                     return (not cited_here, not assessed)
                 rows = sorted(rows, key=priority)
                 limit = max(64, sum((r.get("source_id") or r.get("id")) in cited for r in rows))
+                if task is not None and task.agent == "writing":
+                    # Never cut a current reading off from the document whose
+                    # version the frozen bibliography will resolve.
+                    limit = max(limit, sum(priority(row) != (True, True) for row in rows))
+                    documents = {row["source_id"] for row in rows[:limit] if row.get("source_id")}
+                    rows = rows[:limit] + [row for row in rows[limit:] if row.get("id") in documents]
+                    limit = len(rows)
             return slim_object_rows(rows, limit=limit,
                 text_limit=6000 if kind in {"manuscript", "model", "claim", "evidence"} else 600)
         self._cached_default_builder = make_context_builder(
@@ -1668,7 +1675,11 @@ class TeamRun:
         verified_hashes = set(previous.get("verified_page_hashes") or [])
         fresh_hashes = set((result.payload.get("review_coverage") or {}).get("newly_verified_page_hashes") or [])
         if task.agent == "review":
-            advanced = completed > high or bool(fresh_hashes - verified_hashes)
+            # A draft that has fewer unchecked fields earns another bounded
+            # attempt, but does not contribute to verified coverage or scores.
+            seen_repairs = set(previous.get("seen_draft_hashes") or [])
+            repairs = set((result.payload.get("review_coverage") or {}).get("advanced_draft_hashes") or [])
+            advanced = completed > high or bool(fresh_hashes - verified_hashes) or bool(repairs - seen_repairs)
         else:
             advanced = previous.get("signature") != signature or completed > int(previous.get("completed", -1))
         stalled = 0 if advanced else int(previous.get("stalled", 0)) + 1
@@ -1682,7 +1693,8 @@ class TeamRun:
         row["hints"] = {**(row.get("hints") or {}), "checkpoint_resume": {
             "signature": signature, "completed": completed, "high_water": max(high, completed),
             "attempts": attempts, "stalled": stalled,
-            **({"verified_page_hashes": sorted(verified_hashes | fresh_hashes)} if task.agent == "review" else {})}}
+            **({"verified_page_hashes": sorted(verified_hashes | fresh_hashes),
+                "seen_draft_hashes": sorted(seen_repairs | repairs)} if task.agent == "review" else {})}}
         row["attempt"] = int(row.get("attempt", 1)) + 1
         state.pending_retries.add(assignment_key(state.brief, task.agent, task.objective))
         self.save_state()

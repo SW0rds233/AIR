@@ -307,16 +307,20 @@ class ReviewCheckpointService:
         # prevent the field-aware repair from examining an existing paid draft.
         return row if row.get("epoch") == epoch and isinstance(row.get("remaining"), list) else {}
 
-    def record_failure(self, signature, batch, epoch, reasons, blockers):
+    def record_failure(self, signature, batch, epoch, reasons, blockers, *, saved_draft=False):
         previous = self.failure(signature, batch, epoch)
         fingerprint = _hash([sorted(set(reasons)), sorted(set(blockers))])
         remaining = sorted(set(blockers))
-        # Wording changes, or a different accusation on the same page, do not
-        # establish progress. Only a strict reduction of the pending fields does.
-        advanced = "remaining" in previous and set(remaining) < set(previous["remaining"])
+        # An unreadable reply has no inspectable fields. It must never count
+        # as fewer blockers than a paid draft with a missing quote. Conversely,
+        # the first usable draft after a parse failure needs its own repair.
+        old = set(previous.get("remaining", []))
+        advanced = ("receipt" not in remaining and (
+            saved_draft if "receipt" in old else set(remaining) < old))
         count = 1 if advanced else previous.get("count", 0) + 1
         row = {"run_id": self.run_id, "problem_id": self.problem_id, "batch_id": batch.key,
-               "epoch": epoch, "fingerprint": fingerprint, "count": count, "reasons": reasons, "remaining": remaining}
+               "epoch": epoch, "fingerprint": fingerprint, "count": count, "reasons": reasons,
+               "remaining": remaining, "draft_advanced": bool(advanced and saved_draft)}
         if self.store is not None:
             self.store.put("review_page_failure", self._id(signature, batch), row)
         return row

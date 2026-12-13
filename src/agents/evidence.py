@@ -253,6 +253,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         query = " ".join(row["statement"] for row in focus_targets) or claim.statement
         pool = {}
         prior_directional = set()
+        prior_direct, prior_counterexamples = set(), set()
         for row in context.objects.get("evidence") or []:
             if source_text_issues(row):
                 continue
@@ -266,6 +267,12 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                         and row.get("reviewer") in {"llm", "human"} and row.get("support_evidence")
                         and (row.get("relation") or row.get("support")) in {"supports", "partially_supports", "contradicts"}):
                     prior_directional.add(key)
+                    if row.get("claim_version", 1) == claim.version - 1:
+                        relation = row.get("relation") or row.get("support")
+                        if relation == "contradicts":
+                            prior_counterexamples.add(key)
+                        elif relation == "supports" and row.get("support_scope", "claim") == "claim":
+                            prior_direct.add(key)
         already_assessed = {(row.get("source_id"), row.get("source_material_fingerprint") or material_fingerprint(row))
                             for row in context.objects.get("evidence") or []
                             if row.get("claim_id") == claim.id and row.get("claim_version") == claim.version
@@ -273,14 +280,33 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
                             and (row.get("assessment_target") or "") == (task.hints.get("target_statement") or "")}
         # Re-read the actual passages behind older decisions against the new
         # statement first. The old verdict is never a current-version cache hit.
-        reread = sorted((row for key, row in pool.items() if key in prior_directional - already_assessed),
-                        key=lambda row: -relevance_score(row, query))
-        candidates = sorted((row for key, row in pool.items() if key not in already_assessed | prior_directional),
+        named = {}
+        if task.hints.get("reassess_revision"):
+            for match in re.finditer(r"[\w-]+", claim.statement, re.ASCII):
+                named.setdefault(match.group(), match.start())
+        priority_keys = prior_directional | {key for key in pool if key[0] in named}
+        # Prefer counterexamples and the exact sources named in the revision,
+        # not whichever passage happens to share the most topical vocabulary.
+        def priority(key):
+            return (key not in prior_counterexamples, key[0] not in named, key not in prior_direct,
+                    key not in prior_directional, named.get(key[0], 0), -relevance_score(pool[key], query), key)
+        reread = [pool[key] for key in sorted(priority_keys - already_assessed, key=priority)]
+        candidates = sorted((row for key, row in pool.items() if key not in already_assessed | priority_keys),
                             key=lambda row: -relevance_score(row, query))
         if len(candidates) > 4 and _remaining_assessment_calls(task, usage) > len(reread) + 1:
             candidates = self.select_related(candidates, query, task, context, runtime, usage, limit=64)
         available = _remaining_assessment_calls(task, usage)
-        selected = reread[:available]
+        selected, overlapping = [], []
+        for row in reread:
+            if len(selected) >= available:
+                break
+            # Several locators may refer to nested windows of one passage.
+            # Keep the shorter duplicate available only after distinct text.
+            if any(row["source_id"] == prior["source_id"] and row["excerpt"] in prior["excerpt"]
+                   for prior in selected):
+                overlapping.append(row)
+            else:
+                selected.append(row)
         selected += select_sources_for_targets(candidates, focus_targets, query=query, limit=available - len(selected))
         # Prefer independent documents, then spend spare calls on different
         # passages of a document when they contain different observations.
@@ -288,6 +314,7 @@ field_key 是稳定的英文学科/子领域短标识 (小写字母、数字、�
         eligible = [row for row in candidates if not row.get("_semantic_rejected")]
         selected.extend([row for row in eligible if material_fingerprint(row) not in selected_keys]
                         [:max(0, available - len(selected))])
+        selected.extend(overlapping[:max(0, available - len(selected))])
         rows = self.assess_sources(task, context, runtime, usage, selected)
         changes = []
         assessed = []

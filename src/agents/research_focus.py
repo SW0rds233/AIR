@@ -8,7 +8,6 @@ from __future__ import annotations
 
 
 EVIDENCE_TASK_LIMIT = 8
-REVISION_READ_LIMIT = 2
 
 
 def revision_read_calls(total: int) -> int:
@@ -16,9 +15,15 @@ def revision_read_calls(total: int) -> int:
     return min(4, total // EVIDENCE_TASK_LIMIT)
 
 
-def revision_slots_left(results):
-    used = sum(bool(r.payload.get("reassess_revision")) for r in results if r.agent == "evidence")
-    return max(0, REVISION_READ_LIMIT - used)
+def revision_calls_left(results, total):
+    """Reserve the same two reading windows, shared across revised assertions.
+
+    Count logical calls, including those made before a resume. A short recheck
+    returns its unused share to the pool instead of consuming a whole window.
+    """
+    used = sum(int(r.payload.get("model_calls", r.payload.get("model_attempts", r.usage.llm_calls)))
+               for r in results if r.agent == "evidence" and r.payload.get("reassess_revision"))
+    return max(0, 2 * revision_read_calls(total) - used)
 
 
 def evidence_task_call_limit(task):
@@ -31,7 +36,8 @@ def evidence_task_call_limit(task):
     network = current_budget()
     remaining = total - (network.state.evidence_model_attempts if network else 0)
     if task.hints.get("reassess_revision"):
-        return min(task.budget.max_llm_calls or total, max(1, revision_read_calls(total)), max(1, remaining))
+        share = max(1, int(task.hints.get("revision_call_share") or total))
+        return min(task.budget.max_llm_calls or total, max(1, revision_read_calls(total)), max(1, remaining), share)
     remaining -= int(task.hints.get("evidence_calls_reserved") or 0)
     slots = max(1, min(EVIDENCE_TASK_LIMIT, int(task.hints.get("evidence_slots_remaining") or EVIDENCE_TASK_LIMIT)))
     share = max(1, remaining // slots)

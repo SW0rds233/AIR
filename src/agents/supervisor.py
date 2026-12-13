@@ -725,12 +725,14 @@ class SupervisorAgent:
             int(r.payload.get("model_calls", r.payload.get("model_attempts", r.usage.llm_calls)))
             for r in results.values() if r.agent == "evidence"))
         from src.utils.network_budget import evidence_model_limit
-        from src.agents.research_focus import EVIDENCE_TASK_LIMIT, revision_read_calls, revision_slots_left
+        from src.agents.research_focus import EVIDENCE_TASK_LIMIT, revision_calls_left
         call_limit = evidence_model_limit()
         revisits_done = sum(bool(r.payload.get("reassess_revision")) for r in results.values() if r.agent == "evidence")
-        revision_slots = revision_slots_left(results.values())
-        calls_reserved = revision_slots * revision_read_calls(call_limit)
-        revision_slots = max(0, min(revision_slots, call_limit - calls_used))
+        calls_reserved = revision_calls_left(results.values(), call_limit)
+        # Small configurations reserve nothing up front. They can still
+        # re-read a changed assertion while unspent calls remain.
+        revision_calls = max(0, min(calls_reserved, call_limit - calls_used)
+                             if call_limit >= EVIDENCE_TASK_LIMIT else call_limit - calls_used)
         evidence_count -= revisits_done  # Re-reading after revision cannot launch external retrieval.
         evidence_exhausted = evidence_count >= EVIDENCE_TASK_LIMIT or calls_used >= call_limit - calls_reserved
         evidence_slots = 0 if evidence_exhausted else EVIDENCE_TASK_LIMIT - evidence_count
@@ -908,7 +910,7 @@ class SupervisorAgent:
         if first_draft or not any(row["agent"] == "review" and row["task_id"] in ready_ids - settled for row in plan.tasks):
             # Reconcile existing sources with the registered assertion before
             # another planned search or a retry of a source-dependent model.
-            for hint, role, slots in (("reassess_revision", "evidence", revision_slots),
+            for hint, role, slots in (("reassess_revision", "evidence", revision_calls),
                                       ("register_from_passages", "reasoning", reasoning_slots),
                                       ("awaiting_first_read", "evidence", discovery_slots),
                                       ("evidence_update", "reasoning", reasoning_slots)):
@@ -925,8 +927,15 @@ class SupervisorAgent:
                     for task in tasks:
                         task.hints["planned_science"] = True
                         by_claim.setdefault(task.hints.get("claim_id") or task.task_id, task)
+                    selected = list(by_claim.values())[:min(self.max_tasks_per_round, slots)]
+                    if hint == "reassess_revision":
+                        # Divide before slicing to the dispatch width. A single
+                        # lane must not spend the calls needed for its siblings.
+                        share, extra = divmod(revision_calls, len(by_claim))
+                        for i, task in enumerate(selected):
+                            task.hints["revision_call_share"] = share + int(i < extra)
                     return SupervisorDecision(decision=DecisionKind.dispatch,
-                        tasks=list(by_claim.values())[:min(self.max_tasks_per_round, slots)],
+                        tasks=selected,
                         reason="先用已有原文登记或修订命题，并复核对应版本")
         if first_draft:
             retry = self._recover_science_task(plan, planned_science, results)

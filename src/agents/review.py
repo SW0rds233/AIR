@@ -18,7 +18,6 @@ from src.agents.base import (
     as_list_of_str,
     authorized_source_sets,
     clip,
-    extract_json,
 )
 from src.agents.protocol import (
     AgentResult,
@@ -244,8 +243,8 @@ class ReviewAgent(AgentBase):
         from src.publication.manuscript_state import manuscript_identity
         from src.publication.review_batches import (ReviewCheckpointService, aggregate_responses,
             digest_errors, followup_batches, library_revision, normalize_batch_digests, page_input_hash, review_signature)
-        from src.publication.review_repair import (apply_global_note_review, apply_repair, global_note_review,
-            repair_inputs, repair_prompt)
+        from src.publication.review_repair import (apply_global_note_review, apply_repair, extract_review_json,
+            global_note_review, repair_inputs, repair_prompt)
         from src import config
         from src.agents.review_dispatch import PageReview, dispatch_pages
         from src.utils.network_budget import current_budget, review_page_window
@@ -387,16 +386,20 @@ class ReviewAgent(AgentBase):
                     draft = service.load(tool_sig, batch, draft=True) or None
                     if draft:
                         cache_sig = tool_sig
-                findings_only = draft == {"retry_mode": "findings_only"}
+                findings_only = draft in ({"retry_mode": "findings_only"}, {"retry_mode": "format_retry"})
                 if findings_only:
+                    why = ("上次回执不是完整 JSON。公式中的反斜杠要双写，禁止尾逗号。"
+                           if draft.get("retry_mode") == "format_retry" else "上次调用超时。")
                     draft = None
                     prompt = prompt.replace(_CONTENT_DIGEST_INSTRUCTION,
-                        "\n上次调用超时。本次完整核读所给正文和关联材料，只提交可定位的语义问题、分项评分及说明。"
+                        "\n" + why + "本次完整核读所给正文和关联材料，只提交可定位的语义问题、分项评分及说明。"
+                        "unresolved 仅列无法核实的事项，避免重复已有意见。"
                         "consistency_digest 返回空数组，随后独立逐窗口核查。")
                 elif prior and draft is None:
                     # Retry the same review contract without changing the input
                     # signature of the already certified sibling pages.
                     retry = ("\n上次回执未通过校验。仅输出一个完整的 JSON 对象，不加代码围栏。"
+                             "公式反斜杠按 JSON 双写，禁止尾逗号。保留所有诊断，省略重复背景。"
                              "issues 列出已定位的作者待改问题，逐字引用本页原句。unresolved 只列仍无法核实的事项，"
                              "不要重复意见编号。各适用项都给数值评分和扣分说明。consistency_digest 必须为数组，"
                              + ("每个正文窗口恰好一项。" if batch.kind == "content" else "本页填 []。"))
@@ -420,22 +423,27 @@ class ReviewAgent(AgentBase):
                 if usage.tool_calls > tools_before or result.payload.get("review_tools_used"):
                     cache_sig = tool_sig
                 response = normalize_batch_digests(batch, capture)
-                if batch.kind == "content" and not response and result.payload.get("review_call_timed_out"):
-                    if findings_only:
+                malformed = not response and result.payload.get("review_output_error") == "invalid_json"
+                if batch.kind == "content" and not response and (malformed or result.payload.get("review_call_timed_out")):
+                    if findings_only and not malformed:
                         recovery_blocked = True
                         recovery_reason = "本批拆分语义意见和摘要后仍超时，已保留检查点；检查审阅模型后可恢复"
                     else:
                         # A plan marker has no score or scientific output. Retry the
                         # full reading with less simultaneous output, once.
-                        service.save(cache_sig, batch, {"retry_mode": "findings_only"}, draft=True)
+                        mode = "format_retry" if malformed else "findings_only"
+                        service.save(cache_sig, batch, {"retry_mode": mode}, draft=True)
                 material_timeout = (batch.kind == "material" and not response
                                     and result.payload.get("review_call_timed_out"))
-                if material_timeout and _material_retry_pages(batch, prompt, system_chars=len(system)):
+                if (material_timeout or (batch.kind == "material" and malformed)) and _material_retry_pages(
+                        batch, prompt, system_chars=len(system)):
                     # This marker describes a plan, never a verdict obtained from a tool read.
                     service.save(page_sig, batch, {"retry_mode": "split_material"}, draft=True)
                 details = result.payload.get("validation_details") or {}
                 note_review = (global_note_review(batch, response, _review_block_texts(context), REVIEW_PROMPT_CHARS)
-                               if batch.kind == "global" and response.get("unresolved") else None)
+                               if response.get("unresolved") and isinstance(response.get("issues"), list)
+                               and not any(details.get(k) for k in ("invalid_score_categories",
+                                   "missing_score_explanations", "date_conflicts")) else None)
                 if note_review and not page.account_reason:
                     # Keep the paid first opinion if the task has no remaining call.
                     service.save(cache_sig, batch, response, draft=True)
@@ -443,7 +451,7 @@ class ReviewAgent(AgentBase):
                         from langchain_core.messages import HumanMessage
                         try:
                             reply = runtime.llm(task, usage, stage="review").invoke([HumanMessage(content=note_review[0])])
-                            decision, _ = extract_json(getattr(reply, "content", ""))
+                            decision, _ = extract_review_json(getattr(reply, "content", ""))
                             response = apply_global_note_review(response, decision, note_review)
                             capture = {}
                             result = self._run_single(task, context, runtime, usage, page_tools,
@@ -468,7 +476,7 @@ class ReviewAgent(AgentBase):
                                              citation_disputes(response, unused_citations, blocks))
                     if prepared is not None:
                         service.save(cache_sig, batch, response, draft=True)
-                        correction = repair_prompt(prepared[1])
+                        correction = repair_prompt(prepared[1], retry=bool(prior and draft))
                         repair = {}
                         if (prepared[1]["windows"] or prepared[1]["issues"] or prepared[1]["unresolved_labels"]
                                 or prepared[1].get("citation_disputes")):
@@ -481,7 +489,7 @@ class ReviewAgent(AgentBase):
                                 from langchain_core.messages import HumanMessage
                                 try:
                                     reply = runtime.llm(task, usage, stage="review").invoke([HumanMessage(content=correction)])
-                                    repair, _ = extract_json(getattr(reply, "content", ""))
+                                    repair, _ = extract_review_json(getattr(reply, "content", ""))
                                 except TaskCancelled:
                                     raise
                                 except Exception as exc:
@@ -534,8 +542,10 @@ class ReviewAgent(AgentBase):
                     # A completed anchor repair cannot supply an omitted historical
                     # decision or diagnose a dangling issue ID. Re-open this page
                     # for semantic review instead of reloading an unfixable draft.
-                    if not page.account_reason and response and not note_review and (draft is not None or prepared is not None) and (
-                            prepared is None or not anchor_work_remains):
+                    keep_draft = bool((note_review and response.get("unresolved") and not response.get("review_blockers"))
+                                      or (prepared is not None and anchor_work_remains))
+                    if not page.account_reason and response and not keep_draft and (
+                            draft is not None or prepared is not None or note_review):
                         service.save(cache_sig, batch, {}, draft=True)
                     reasons = list(dict.fromkeys(list(result.unresolved) + problems or ["批次语义核查未完成"]))
                     errors.extend(reasons)
@@ -562,10 +572,14 @@ class ReviewAgent(AgentBase):
                         remaining.extend("citation:" + str(i) for i in remaining_details.get("source_conflicts") or {})
                         remaining.extend("score:" + key for key in remaining_details.get("invalid_score_categories") or [])
                         remaining.extend("note:" + key for key in remaining_details.get("missing_score_explanations") or [])
+                        if not response:
+                            remaining.append("receipt")
                         for field in ("unresolved", "review_blockers"):
-                            if response.get(field):
-                                remaining.append(field)
-                        failure = service.record_failure(cache_sig, batch, epoch, reasons, remaining)
+                            remaining.extend(f"{field}:{i}" for i, _ in enumerate(response.get(field) or []))
+                        failure = service.record_failure(cache_sig, batch, epoch, reasons, remaining,
+                                                         saved_draft=keep_draft)
+                        if failure.get("draft_advanced"):
+                            page.repair_progress_hash = page_input_hash(cache_sig, "draft", failure["remaining"])
                         if failure["count"] >= 2:
                             page.repeated = failure["reasons"]
                     if hasattr(runtime, "emit"):
@@ -666,6 +680,9 @@ class ReviewAgent(AgentBase):
                         for kind in sorted({b.kind for b, _ in pending})},
             "completed": len(completed), "total": len(planned), "completed_batch_ids": completed,
             "newly_verified_page_hashes": newly_verified_page_hashes,
+            "advanced_draft_hashes": [page.repair_progress_hash for page in pages if page.repair_progress_hash],
+            "attempt": {"newly_verified": len(newly_verified_page_hashes), "reused": len(reused),
+                        "model_calls": sum(page.spent_calls for page in pages)},
             "pending_batch_ids": [key for key in planned if key not in completed], "reused_batch_ids": reused,
             "followup_plan_pending": not followups_built, "failed_batch_ids": failed,
             "repeated_failures": repeated,
@@ -779,7 +796,7 @@ class ReviewAgent(AgentBase):
                     try:
                         response = runtime.llm(task, usage, stage="review").invoke([
                             SystemMessage(content=self.SYSTEM), HumanMessage(content=prompt)])
-                        payload, parse_note = extract_json(getattr(response, "content", ""))
+                        payload, parse_note = parse_review_output(getattr(response, "content", ""))
                     except TaskCancelled:
                         raise
                     except Exception as retry_error:
@@ -1049,12 +1066,18 @@ def deterministic_issues(context: ContextPack) -> list[ReviewIssueRef]:
                  if kind == "source" and isinstance(ref, dict)}
 
     # 1. 引用不可定位
+    claim_versions = {row["id"]: row.get("version", 1) for row in claims if row.get("id")}
     for source_id in sorted(cited_ids):
         rows = [row for row in evidence if str(row.get('source_id') or row.get('id') or '') == source_id]
         if not rows:
             continue
-        from src.publication.references import citation_eligible, research_citation_eligible, author_metadata_problems
+        from src.publication.references import citation_eligible, citation_eligible_for_block, author_metadata_problems
         published = [row for row in rows if citation_eligible(row)]
+        # Publication metadata belongs to the document, while a judgement
+        # about it is only valid for the claim version that was actually read.
+        current = [row for row in published if not row.get("stale")
+                   and (not row.get("claim_id") or not claim_versions
+                        or row.get("claim_version", 1) == claim_versions.get(row["claim_id"]))]
         source = max(published or rows, key=lambda row: (bool(row.get('locator')), len(str(row.get('excerpt') or ''))))
         unsupported_blocks = []
         for block in manuscript_blocks:
@@ -1062,8 +1085,7 @@ def deterministic_issues(context: ContextPack) -> list[ReviewIssueRef]:
             if not any(kind == 'source' and ref.get('id') == source_id for kind, ref in refs):
                 continue
             claims_in_block = {ref.get('id') for kind, ref in refs if kind == 'claim'}
-            scoped = [row for row in published if row.get('claim_id') in claims_in_block]
-            if published and not any(research_citation_eligible(row) for row in (scoped or published)):
+            if published and not citation_eligible_for_block(current, claims_in_block):
                 unsupported_blocks.append(str(block.get('block_id') or ''))
         if not published:
             metadata_problems = author_metadata_problems(source)
@@ -1266,6 +1288,16 @@ def _normalize_review_anchors(payload: dict, context: ContextPack, *, page=None)
         if item.get('quoted_text') and len(targets) == 1 and targets[0] in blocks:
             from src.publication.review_batches import literal_review_quote
             item['quoted_text'] = literal_review_quote(item['quoted_text'], blocks[targets[0]])
+            if (page and page.kind in {"content", "material"} and isinstance(item["quoted_text"], str)
+                    and item["quoted_text"] not in blocks[targets[0]]):
+                from src.publication.review_repair import adjacent_citation_span
+                span = adjacent_citation_span(item, page)
+                if span and span in blocks[targets[0]]:
+                    # Keep the discrepancy as a major open question. Finding
+                    # the marker does not validate the source or its scope.
+                    item.update(quoted_text=span, anchor_recovered=True,
+                                detail="引文编号实际位于后一句，须核对其是否覆盖前句。原审阅意见仍待核实。"
+                                       + str(item.get("detail") or ""))
         quote = normalize(item.get('quoted_text'))
         if quote and len(quote) >= 8 and not any(quote in normalize(blocks.get(key)) for key in targets):
             alternatives = [key for key in item['affected_ids'] if key in blocks and quote in normalize(blocks[key])]
@@ -1720,9 +1752,15 @@ def _review_view(context: ContextPack):
     # extracted from Markdown in older manuscripts.
     for block in paper.all_blocks():
         text, table = cited_markdown_parts(block, numbers)
-        lines = [text, block.math, *table]
-        block.text = "\n".join(line for line in lines if line)
-        block.math = ""
+        block.text = text
+        if table:
+            block.text = "\n".join(line for line in [text, block.math, *table] if line)
+            block.math = ""
+            # Review the printed rows once. Preserve supplemental conditions and
+            # all raw data on blocks that could not be rendered as a table.
+            block.data = {k: v for k, v in block.data.items() if k not in ("header", "rows")}
+        # review_block_text joins prose and math. Keeping the display field on
+        # non-table blocks also lets the global pass compare formulas.
     return paper.model_dump(mode="json")
 
 
@@ -1965,7 +2003,7 @@ _REVIEW_MATERIAL_FIELDS = ("claims", "models", "verifications", "obligations", "
 
 
 def _material_retry_pages(batch, prompt, *, system_chars):
-    """After a timeout, divide the required checks once, keeping their full shared context."""
+    """Divide the required checks once, keeping the full shared context."""
     if batch.review_focus:
         return []
     field, units = "material_ids", batch.material_ids
@@ -1977,7 +2015,8 @@ def _material_retry_pages(batch, prompt, *, system_chars):
     parts = []
     for group in (units[:middle], units[middle:]):
         focus = {field: group}
-        part_prompt = (prompt + "\n本材料页上次超时。保留上文所有原文、关联材料及评分要求。"
+        part_prompt = (prompt + "\n本材料页上次未获得有效回执。保留上文所有原文、关联材料及评分要求。"
+                       "只返回完整 JSON，公式反斜杠双写，禁止尾逗号。"
                        "本次只须逐项核查下列范围；使用上文其他材料作对照，指出冲突和无法核实之处。"
                        "\n# 本次核查范围\n" + json.dumps(focus, ensure_ascii=False))
         if len(part_prompt) + system_chars > REVIEW_PROMPT_CHARS:
