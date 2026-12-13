@@ -3,6 +3,7 @@ import pytest
 
 from src.agents.protocol import RunBudget, TaskBudget, UsageRecord
 from src.agents.supervisor import ResearchBrief, SubQuestion, SupervisorAgent
+from team_run_stub import bare_team_run
 
 
 def test_automatic_publication_tasks_are_not_scientific_questions():
@@ -109,14 +110,14 @@ def test_checkpoint_continuation_requires_progress_and_preserves_same_task():
     from types import SimpleNamespace
     from src.agents.protocol import AgentTask, AgentResult
     from src.agents.runtime import CancelToken
-    from src.graph.research_graph import TeamRun, TeamLoopState
+    from src.graph.research_graph import TeamLoopState
 
     brief = ResearchBrief(project_id="p", problem_id="q")
     task = AgentTask(agent="writing", objective="写论文")
     plan = SupervisorAgent().plan(brief)
     plan.add_task(task)
     state = TeamLoopState(brief=brief, plan=plan, rounds=4)
-    team = TeamRun.__new__(TeamRun)
+    team = bare_team_run()
     team.cancel = CancelToken()
     team.max_rounds = 12
     team.runtime = SimpleNamespace(run_budget=None, emit=lambda *args: None)
@@ -136,8 +137,7 @@ def test_checkpoint_continuation_requires_progress_and_preserves_same_task():
 
 def test_total_wall_window_is_not_reset_by_task_continuation():
     from types import SimpleNamespace
-    from src.graph.research_graph import TeamRun
-    team = TeamRun.__new__(TeamRun)
+    team = bare_team_run()
     team.runtime = SimpleNamespace(run_budget=RunBudget(total=TaskBudget(max_seconds=20)))
     team._elapsed_base, team._clock_started = 21, None
     assert "max_seconds" in team._budget_exhausted()
@@ -148,7 +148,7 @@ def test_task_window_checkpoint_continues_then_reaches_independent_review():
     from src.agents.protocol import AgentTask, AgentResult
     from src.agents.runtime import CancelToken
     from src.agents.supervisor import TeamPlan
-    from src.graph.research_graph import TeamRun, TeamLoopState, TeamRunOutcome
+    from src.graph.research_graph import TeamLoopState, TeamRunOutcome
     from src.publication.manuscript_state import manuscript_identity
 
     brief = ResearchBrief(main_question="星网渔业", deliverables=["full_paper"])
@@ -159,7 +159,7 @@ def test_task_window_checkpoint_continues_then_reaches_independent_review():
     plan = TeamPlan()
     for task in (source, writer, reviewer):
         plan.add_task(task)
-    team = TeamRun.__new__(TeamRun)
+    team = bare_team_run()
     team.loop = TeamLoopState(brief=brief, plan=plan)
     team.outcome = TeamRunOutcome(run_id="r")
     team.prepare = lambda: None
@@ -167,6 +167,9 @@ def test_task_window_checkpoint_continues_then_reaches_independent_review():
     team.runtime = SimpleNamespace(run_budget=None, emit=lambda *args: None,
                                    network_state=SimpleNamespace(evidence_model_attempts=evidence_model_limit()))
     team.max_rounds, team.max_review_revisions = 12, 2
+    # The contribution gate has its own tests; this one checks the task window
+    # checkpoint still reaches independent review.
+    team._route_paper = lambda decision: decision
     team.supervisor = SupervisorAgent()
     team.save_state = lambda **kwargs: True
     team._enqueue_unverified_formal_claims = lambda: None

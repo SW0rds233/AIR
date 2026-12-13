@@ -80,8 +80,10 @@ def test_resolved_requires_current_block_and_persists_even_if_review_finds_nothi
 def test_current_issue_scope_survives_history_exceeding_projection_limit():
     from src.research.projection import object_rows
     rows = [{"id": str(i), "issue_id": str(i), "_task_id": "current" if i >= 40 else "old",
-             "_submitted_at": f"00:{i:02d}"} for i in range(43)]
-    store = SimpleNamespace(list_latest=lambda *_: list(rows), latest_version=lambda *_: 1)
+             "_submitted_at": f"00:{i:02d}", "__version__": 1, "__obj_id__": str(i)}
+            for i in range(43)]
+    store = SimpleNamespace(list_latest=lambda *_args, **_kwargs: list(rows),
+                            latest_version=lambda *_args, **_kwargs: 1)
     assert {r["id"] for r in latest_review_issues(object_rows(store, "review_issue"))} == {"40", "41", "42"}
 
 
@@ -122,8 +124,10 @@ def test_open_major_survives_many_more_recently_closed_findings():
     from src.research.projection import TeamProjection
     rows = [{"id": str(i), "issue_id": str(i), "dedupe_key": str(i),
              "status": "open" if i == 0 else "resolved", "severity": "major",
-             "_submitted_at": f"00:{i:02d}"} for i in range(55)]
-    store = SimpleNamespace(list_latest=lambda *_: list(rows), latest_version=lambda *_: 1)
+             "_submitted_at": f"00:{i:02d}", "__version__": 1, "__obj_id__": str(i)}
+            for i in range(55)]
+    store = SimpleNamespace(list_latest=lambda *_args, **_kwargs: list(rows),
+                            latest_version=lambda *_args, **_kwargs: 1)
     active = TeamProjection(store).rows("review_issue")
     assert [row["issue_id"] for row in active] == ["0"]
 

@@ -5,8 +5,9 @@ import pytest
 from src.agents.protocol import AgentTask, AgentResult
 from src.agents.runtime import CancelToken
 from src.agents.supervisor import ResearchBrief, SupervisorAgent, TeamPlan
-from src.graph.research_graph import TeamRun, TeamLoopState, TeamRunOutcome, _review_recovery
+from src.graph.research_graph import TeamLoopState, TeamRunOutcome, _review_recovery
 from src.publication.manuscript_state import manuscript_identity
+from team_run_stub import bare_team_run
 
 
 @pytest.mark.parametrize("failure", ["recoverable", "permanent", "quota", "account"])
@@ -15,7 +16,7 @@ def test_review_failure_reaches_bounded_retry_instead_of_finishing_first(failure
     task = AgentTask(agent="review", objective="独立审阅")
     plan = TeamPlan()
     plan.add_task(task)
-    run = TeamRun.__new__(TeamRun)
+    run = bare_team_run()
     run.loop = TeamLoopState(brief=ResearchBrief(main_question="研究", deliverables=["full_paper"]), plan=plan)
     run.outcome = TeamRunOutcome(run_id="run")
     run.prepare = lambda: None

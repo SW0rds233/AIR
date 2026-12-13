@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from team_run_stub import bare_team_run
+
 
 def test_literature_429_does_not_defer_model_calls_or_other_hosts(monkeypatch):
     from src.utils import http_client
@@ -101,7 +103,7 @@ def test_retry_after_http_date_and_bad_header():
 def test_explicit_resume_retries_original_task_before_new_work():
     from src.agents.protocol import AgentTask, AgentResult
     from src.agents.supervisor import ResearchBrief, TeamPlan, SupervisorAgent
-    from src.graph.research_graph import TeamRun, TeamLoopState, TeamRunOutcome
+    from src.graph.research_graph import TeamLoopState, TeamRunOutcome
     brief = ResearchBrief(main_question='Research', deliverables=['full_paper'])
     done = AgentTask(agent='evidence', objective='collect')
     pending = AgentTask(agent='reasoning', objective='derive', depends_on=[done.task_id])
@@ -113,7 +115,7 @@ def test_explicit_resume_retries_original_task_before_new_work():
         done.task_id: AgentResult(task_id=done.task_id, agent='evidence'),
         pending.task_id: AgentResult(task_id=pending.task_id, agent='reasoning', outcome='partial',
                                     payload={'deferred': True})}
-    run = TeamRun.__new__(TeamRun)
+    run = bare_team_run()
     run.loop = TeamLoopState(brief=brief, plan=plan, results=results, finished=True, rounds=3)
     run.outcome = TeamRunOutcome(run_id='run')
     run.max_rounds = 24
@@ -132,8 +134,8 @@ def test_explicit_resume_retries_original_task_before_new_work():
 def test_finish_persists_the_same_reason_it_reports():
     from src.agents.protocol import UsageRecord
     from src.agents.supervisor import ResearchBrief, TeamPlan, SupervisorAgent
-    from src.graph.research_graph import TeamRun, TeamLoopState, TeamRunOutcome
-    run = TeamRun.__new__(TeamRun)
+    from src.graph.research_graph import TeamLoopState, TeamRunOutcome
+    run = bare_team_run()
     run.loop = TeamLoopState(brief=ResearchBrief(main_question='Research'), plan=TeamPlan())
     run.outcome = TeamRunOutcome(run_id='run')
     run.run_id = 'run'
@@ -153,18 +155,21 @@ def test_finish_persists_the_same_reason_it_reports():
 def test_first_deferred_task_stops_batch_without_consuming_another_revision(resuming):
     from src.agents.protocol import AgentResult, AgentTask, ResearchNeed
     from src.agents.supervisor import ResearchBrief, TeamPlan, SupervisorAgent, SupervisorDecision
-    from src.graph.research_graph import TeamRun, TeamLoopState, TeamRunOutcome
+    from src.graph.research_graph import TeamLoopState, TeamRunOutcome
     task = AgentTask(agent='writing', objective='revise', hints={'review_cycle': True})
     later = AgentTask(agent='review', objective='review')
     deferred = AgentResult(task_id=task.task_id, agent='writing', outcome='partial',
         payload={'deferred': True}, followup_needs=[ResearchNeed(kind='review', statement='retry')])
     plan = TeamPlan()
     plan.add_task(task)
-    run = TeamRun.__new__(TeamRun)
+    run = bare_team_run()
     run.loop = TeamLoopState(brief=ResearchBrief(main_question='Research'), plan=plan,
         review_revisions=3 if resuming else 0,
         results={task.task_id: deferred} if resuming else {})
     run.outcome = TeamRunOutcome(run_id='run')
+    # The contribution gate has its own tests; this one checks that a deferred
+    # revision stops the batch instead of consuming another one.
+    run._route_paper = lambda decision: decision
     run.prepare = lambda: None
     run.save_state = lambda **_: True
     run.cancel = SimpleNamespace(cancelled=False)
@@ -184,14 +189,14 @@ def test_first_deferred_task_stops_batch_without_consuming_another_revision(resu
 def test_resumed_attempt_preserves_usage_and_model_attempts():
     from src.agents.protocol import AgentResult, AgentTask, ContextPack, UsageRecord
     from src.agents.research_focus import EVIDENCE_TASK_LIMIT
-    from src.graph.research_graph import TeamRun, TeamRunOutcome
+    from src.graph.research_graph import TeamRunOutcome
     task = AgentTask(agent='evidence', objective='复核证据', attempt=2)
     prior = AgentResult(task_id=task.task_id, agent=task.agent, outcome='partial',
         payload={'deferred': True, 'model_attempts': 4, 'model_calls': 2},
         usage=UsageRecord(llm_calls=2, input_tokens=100, cost_usd=0.1))
     fresh = AgentResult(task_id=task.task_id, agent=task.agent,
         payload={'model_attempts': 3, 'model_calls': 3}, usage=UsageRecord(llm_calls=3, input_tokens=200, cost_usd=0.2))
-    run = TeamRun.__new__(TeamRun)
+    run = bare_team_run()
     run.run_id, run.project_id, run.problem_id, run.session_id = 'run', 'p', 'q', ''
     run.source_set_ids, run.source_policy = [], 'both'
     run.outcome = TeamRunOutcome(run_id='run')

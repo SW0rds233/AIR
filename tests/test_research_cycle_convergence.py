@@ -6,6 +6,8 @@ from src.agents.supervisor import ResearchBrief, SupervisorAgent, TeamPlan
 from src.research.schemas import Claim
 import pytest
 
+from team_run_stub import bare_team_run
+
 
 def test_current_manuscript_review_precedes_more_derivation_needs():
     brief = ResearchBrief(main_question='研究星网对渔业的条件影响', deliverables=['full_paper'])
@@ -257,7 +259,7 @@ def test_formal_spec_cannot_hide_a_different_target_or_variable_domain():
 
 def test_continuous_new_needs_still_reach_write_review_revision_and_re_review():
     from src.agents.protocol import ReviewIssueRef
-    from src.graph.research_graph import TeamRun, TeamLoopState, TeamRunOutcome
+    from src.graph.research_graph import TeamLoopState, TeamRunOutcome
     from src.publication.manuscript_state import manuscript_identity
     brief = ResearchBrief(main_question='条件定理与实验建议', deliverables=['full_paper'])
     plan = TeamPlan()
@@ -268,7 +270,7 @@ def test_continuous_new_needs_still_reach_write_review_revision_and_re_review():
         plan.add_task(task)
     plan.edges[writer.task_id] = [core.task_id]
     plan.edges[reviewer.task_id] = [writer.task_id]
-    run = TeamRun.__new__(TeamRun)
+    run = bare_team_run()
     run.prepare = lambda:None
     run.loop = TeamLoopState(brief=brief,plan=plan)
     run.outcome = TeamRunOutcome()
@@ -276,6 +278,9 @@ def test_continuous_new_needs_still_reach_write_review_revision_and_re_review():
     run.runtime = SimpleNamespace(run_budget=None,emit=lambda *_:None)
     run.supervisor = SupervisorAgent()
     run.max_rounds, run.max_review_revisions = 12, 3
+    # The contribution gate has its own tests; this one checks research still
+    # reaches write/review/revision cycles.
+    run._route_paper = lambda decision: decision
     run._refresh_retry_allowance = lambda *_:None
     run.save_state = lambda **_:True
     executed, manuscripts, reviews = [], [], []
