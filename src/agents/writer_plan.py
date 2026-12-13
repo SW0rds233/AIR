@@ -166,6 +166,33 @@ def linked_source_ids(packet: WritingPacket) -> set[str]:
     return ids
 
 
+def writing_sources(rows, versions):
+    """Bind assessments to the publication record before filtering past claim versions."""
+    from src.kb.text_quality import quarantine_source_text
+    from src.publication.references import BIBLIO_FIELDS, normalize_doi
+
+    documents = {r["id"]: r for r in rows if r.get("id") and r.get("id") == r.get("source_id")}
+    bibliography = (*BIBLIO_FIELDS, "title", "authors", "year", "venue", "doi", "url")
+    for row in rows:
+        claim = row.get("claim_id")
+        if row.get("stale") or (claim and versions.get(claim) != int(row.get("claim_version") or 1)):
+            continue
+        document = documents.get(row.get("source_id"))
+        if document and document is not row:
+            version = int(document.get("version") or 1)
+            if (row.get("source_version") and row["source_version"] != version
+                    or row.get("file_hash") and document.get("file_hash")
+                    and row["file_hash"] != document["file_hash"]
+                    or row.get("doi") and document.get("doi")
+                    and normalize_doi(row["doi"]).casefold() != normalize_doi(document["doi"]).casefold()):
+                continue
+            # Only the bibliography belongs to the document. Its claim,
+            # judgement and passage may all be different from this reading.
+            row = {**row, "source_version": version,
+                   **{field: document.get(field, "") for field in bibliography if field != "relevance_reason"}}
+        yield quarantine_source_text(row)
+
+
 def rank_sources(rows: list[dict[str, Any]], limit: int = 20,
                  priority_ids: set[str] | None = None) -> list[dict[str, Any]]:
     """Prioritise readable, relevant and recent registered publications."""

@@ -16,6 +16,7 @@ class PageReview:
     response: dict | None = None
     reused: bool = False
     verified_hash: str = ""
+    repair_progress_hash: str = ""
     errors: list[str] = field(default_factory=list)
     failed: bool = False
     repeated: list[str] = field(default_factory=list)

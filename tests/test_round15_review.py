@@ -73,16 +73,18 @@ def test_new_certified_pages_count_when_a_changed_plan_has_a_lower_completed_tot
     team.cancel, team.max_rounds = CancelToken(), 20
     team.runtime = SimpleNamespace(run_budget=None, emit=lambda *args: None)
     team.save_state = lambda: True
-    def recover(signature, count, hashes):
+    def recover(signature, count, hashes, repairs=()):
         result = AgentResult(task_id=task.task_id, agent="review", outcome="partial",
             payload={"review_coverage": {"signature": signature, "completed": count, "total": 29,
-                "newly_verified_page_hashes": hashes}})
+                "newly_verified_page_hashes": hashes, "advanced_draft_hashes": list(repairs)}})
         return team._recover_checkpoint_task(task, result, state)
     assert recover("first", 12, ["a"])
     assert recover("second", 9, ["b"])
     assert recover("third", 8, ["c"])
     assert recover("fourth", 8, ["b", "c"])
-    assert not recover("fifth", 8, [])
+    assert recover("fifth", 8, [], ["paid-draft"])
+    assert recover("sixth", 8, [], ["paid-draft"])
+    assert not recover("seventh", 8, [], ["paid-draft"])
 
 
 @pytest.mark.parametrize("ids,dimension", [(["doc-a", "doc-b"], "material_ids"), (["doc-a"], "segment_ids")])

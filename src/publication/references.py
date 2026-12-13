@@ -69,6 +69,14 @@ def research_citation_eligible(source: dict[str, Any]) -> bool:
     return citation_eligible(source) and str(relation) != "insufficient" and not source_text_issues(source)
 
 
+def citation_eligible_for_block(readings, linked_claims):
+    """An assessment of a different claim cannot clear this block's citation check."""
+    scoped = [row for row in readings if row.get("claim_id") in linked_claims]
+    if not scoped:
+        scoped = [row for row in readings if not linked_claims or not row.get("claim_id")]
+    return any(not row.get("stale") and research_citation_eligible(row) for row in scoped)
+
+
 def _author_rows(source):
     if isinstance(source.get('author_metadata'), list) and source['author_metadata']:
         return source['author_metadata']

@@ -214,7 +214,18 @@ def _applied_obligations(claim: Claim, ver: int,
         obligations.append(_rule_obligation(
             claim, ver, "列出价值前提并交由独立审查确认",
             "evidence_support", "规范性结论不得由系统自动判定成立"))
-    if claim.study.data_ref or claim.study.rows:
+    study = claim.study
+    # A descriptive claim can cite a document as its observation unit.
+    # A source locator alone supplies neither a treatment nor a sample.
+    document_only = (
+        claim.claim_type == ClaimType.descriptive
+        and study.data_source_kind in {"document", "literature"}
+        and study.design.value in {"none", "qualitative", "observational", "theory"}
+        and not (study.rows or study.data_table or study.data_where or study.treatment or study.outcome
+                 or study.treatment_col or study.outcome_col or study.group_col or study.time_col
+                 or claim.effect_estimate)
+    )
+    if (study.data_ref or study.rows) and not document_only:
         obligations.append(ProofObligation(
             statement=f"在声明设计与数据下估计「{claim.study.treatment or claim.statement[:20]}」"
                       f"对「{claim.study.outcome or '结果'}」的效应",
