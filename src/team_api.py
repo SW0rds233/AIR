@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from src.agents.registry import describe_team
+from src.config import CONTRIBUTION_RECOVERY_ROUNDS, MAX_REVISIONS, REVIEW_ACCEPT_THRESHOLD
 from src.agents.runtime import CancelToken
 from src.graph.research_graph import TeamRun
 from src.research.store import ResearchStore, default_db_path
@@ -26,7 +27,8 @@ class TeamRunRequest(BaseModel):
     source_policy: str = "user_kb"
     autonomous_retrieval: bool = False
     max_rounds: int = 24
-    review_threshold: int = Field(default=80, ge=0, le=100)
+    review_threshold: int = Field(default=REVIEW_ACCEPT_THRESHOLD, ge=0, le=100)
+    max_review_revisions: int | None = Field(default=None, ge=0)
     attachment_ids: list[str] = Field(default_factory=list)
 
 
@@ -48,6 +50,12 @@ class ImportRequestModel(ScanRequestModel):
 
 
 # 团队
+@router.get("/api/team/defaults")
+def team_defaults() -> dict[str, int]:
+    return {"review_threshold": REVIEW_ACCEPT_THRESHOLD, "max_review_revisions": MAX_REVISIONS,
+            "contribution_recovery_rounds": CONTRIBUTION_RECOVERY_ROUNDS}
+
+
 @router.get("/api/team/roles")
 def team_roles() -> dict[str, Any]:
     """团队角色清单 + 当前**真实可用**能力 (不是静态声明)。"""
@@ -107,7 +115,8 @@ def run_team(req: TeamRunRequest) -> dict[str, Any]:
                    source_policy=req.source_policy,
                    autonomous_retrieval=req.autonomous_retrieval,
                    max_rounds=max(1, req.max_rounds),
-                   review_threshold=req.review_threshold, cancel=cancel)
+                   review_threshold=req.review_threshold, max_review_revisions=req.max_review_revisions,
+                   cancel=cancel)
     source_sets = _source_rows(req.source_set_ids)
     try:
         team.set_source_sets(source_sets)

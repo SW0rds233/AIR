@@ -70,6 +70,7 @@ AGENT_ROLES: tuple[str, ...] = (
     "modeling",
     "reasoning",
     "validation",
+    "argument",
     "writing",
     "figures",
     "review",
@@ -85,6 +86,7 @@ ROLE_LABELS: dict[str, str] = {
     "modeling": "问题建模",
     "reasoning": "推理与结论综合",
     "validation": "验证方案",
+    "argument": "核心论证",
     "writing": "写作",
     "figures": "配图",
     "review": "独立审阅",
@@ -566,6 +568,11 @@ AGENT_CAPABILITIES: dict[str, dict[str, Any]] = {
                   "tools:stats", "tools:math"),
         "may_change_conclusion": False,
     },
+    "argument": {
+        "tools": (),
+        "reads": ("sources", "objects"),
+        "may_change_conclusion": False,
+    },
     "writing": {
         "tools": ("propose_manuscript",),
         "reads": ("sources", "fulltext", "objects", "tools:latex"),
@@ -606,6 +613,7 @@ WRITABLE_KINDS: dict[str, frozenset[str]] = {
                             # 因此不会出现"材料有了、归属永远空着"。
                             "evidence_link"}),
     "validation": frozenset({"validation_plan"}),
+    "argument": frozenset(),
     "writing": frozenset({"manuscript", "block"}),
     "figures": frozenset({"figure"}),
     "review": frozenset({"review_issue", "revision_task"}),

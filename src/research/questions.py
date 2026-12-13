@@ -13,7 +13,7 @@ def is_workflow_subquestion(row: dict) -> bool:
     # Explicit workflow is authoritative. Old saved briefs used scientific kinds
     # for delivery tasks, so retain a narrow migration for those known producers.
     return (row.get("purpose") == "workflow"
-            or row.get("owner") in {"writing", "review", "figures"}
+            or row.get("owner") in {"argument", "writing", "review", "figures"}
             or row.get("kind") in {"writing", "review", "formatting", "figure"}
             or str(row.get("statement") or "").strip().rstrip("。.") in _WORKFLOW_STATEMENTS)
 

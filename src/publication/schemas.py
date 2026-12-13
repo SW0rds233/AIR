@@ -117,6 +117,7 @@ class Manuscript(BaseModel):
     """版本化稿件。"""
 
     manuscript_id: str = Field(default_factory=lambda: new_id("ms"))
+    argument_signature: str = ""
     version: int = 1
     title: str = ""
     document_kind: str = "paper"
@@ -172,6 +173,7 @@ class Manuscript(BaseModel):
     def to_dict(self) -> dict[str, Any]:
         return {
             "manuscript_id": self.manuscript_id, "version": self.version,
+            "argument_signature": self.argument_signature,
             "title": self.title, "abstract": self.abstract,
             "document_kind": self.document_kind,
             "keywords": list(self.keywords),
@@ -222,6 +224,8 @@ class WritingPacket(BaseModel):
     snapshot_id: str = ""
     input_versions: dict[str, int] = Field(default_factory=dict)
     revision_of: str = ""        # 修订时指向上一版 manuscript_id
+    argument_signature: str = ""
+    argument: list[dict[str, Any]] = Field(default_factory=list)
     focus_blocks: list[str] = Field(default_factory=list)
 
     def is_revision(self) -> bool:
@@ -249,6 +253,7 @@ class WritingPacket(BaseModel):
             "snapshot_id": self.snapshot_id,
             "input_versions": dict(self.input_versions),
             "revision_of": self.revision_of,
+            "argument_signature": self.argument_signature, "argument": list(self.argument),
             "focus_blocks": list(self.focus_blocks),
         }
 

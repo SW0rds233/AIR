@@ -47,6 +47,31 @@ def freeze_snapshot(store: Any, snapshot: Any, *, run_id: str = "") -> str:
     return store.save_snapshot(snapshot, allow_replace=True)
 
 
+def _snapshot_rows(store, kind: str, run_id: str) -> list[dict]:
+    """Prefer the requested run's revision, even when a later run reused its ID."""
+    def run(row):
+        return (row.get("_scope") or {}).get("run_id") or row.get("run_id") or ""
+
+    if kind == "review_issue":
+        # An unscoped issue cannot be attached to a particular reviewed draft.
+        rows = store.list_latest(kind, run_id=run_id) if isinstance(store, ResearchStore) else store.list_latest(kind)
+        return [row for row in rows or [] if run(row) == run_id]
+
+    if not isinstance(store, ResearchStore):
+        return [row for row in store.list_latest(kind) or [] if not run_id or run(row) in ("", run_id)]
+    rows = store.list_latest(kind, strip_meta=False)
+    if run_id and any(run(row) not in ("", run_id) for row in rows):
+        scoped = store.list_latest(kind, strip_meta=False, run_id=run_id)
+        owned = {row["__obj_id__"] for row in scoped}
+        # Keep shared documents and legacy objects without a run. Never borrow
+        # an assessment from another run, even if claim ID and version coincide.
+        rows = scoped + [row for row in rows if not run(row) and row["__obj_id__"] not in owned]
+    if kind == "model":
+        for row in rows:
+            row["version"] = row["__version__"]
+    return rows
+
+
 def snapshot_from_store(store: Any, *, project_id: str, problem_id: str, run_id: str,
                         on_skip=None) -> ResearchSnapshot:
     """由存储里的候选组装 `ResearchSnapshot` (只带已登记对象, 不造结论)。
@@ -98,23 +123,7 @@ def snapshot_from_store(store: Any, *, project_id: str, problem_id: str, run_id:
     foreign: set[str] = set()
     for kind, _target, _mapper in plan:
         try:
-            if kind == "review_issue":
-                # A reused issue ID may have newer revisions in another run.
-                rows = store.list_latest(kind, run_id=run_id) if run_id and isinstance(store, ResearchStore) else store.list_latest(kind)
-                rows = [row for row in rows or [] if
-                        ((row.get("_scope") or {}).get("run_id") or row.get("run_id") or "") == run_id]
-            elif kind == "model" and isinstance(store, ResearchStore):
-                rows = store.list_latest(kind, strip_meta=False, run_id=run_id)
-                if not rows and run_id:
-                    # Single-problem imports predate run attribution.
-                    rows = [row for row in store.list_latest(kind, strip_meta=False)
-                            if not ((row.get("_scope") or {}).get("run_id") or row.get("run_id"))]
-                for row in rows:
-                    row["version"] = row["__version__"]
-            elif kind == "evidence" and isinstance(store, ResearchStore):
-                rows = store.list_latest(kind, strip_meta=False)
-            else:
-                rows = list(store.list_latest(kind) or [])
+            rows = _snapshot_rows(store, kind, run_id)
         except Exception as e:  # noqa: BLE001 - 某类对象读不出来要如实记, 不是当没有
             skipped.append({"kind": kind, "reason": f"读取失败: {type(e).__name__}: {e}"})
             continue
@@ -156,6 +165,7 @@ def snapshot_from_store(store: Any, *, project_id: str, problem_id: str, run_id:
     # 正文位置映射必须**真的**算出来: 交付门槛用 `writing_map` 判断
     # "核心结论能否在正文里反查到"。留空会让一份明明写了结论的稿件被判成
     # "主要结论未映射到正文位置" —— 那不是内容缺失, 是映射没做。
+    snapshot.dependency_edges = [(parent, claim.id) for claim in snapshot.claims for parent in claim.dependencies]
     snapshot.writing_map = _writing_map_from_store(store, problem_id=problem_id, run_id=run_id)
     return snapshot
 

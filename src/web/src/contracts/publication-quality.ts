@@ -1,5 +1,34 @@
+/** Same assessment in the live workbench and in a single frozen delivery. */
+interface AssessedClaim {
+  claim_id?: string;
+  claim_version?: number;
+  question_ids?: string[];
+  statement?: string;
+}
+
+export interface ContributionAssessment {
+  ready: boolean;
+  can_draft: boolean;
+  results: Array<AssessedClaim & {
+    status?: string;
+    support_kind?: string;
+    scope?: string;
+    premises?: string[];
+    verification_ids?: string[];
+    evidence_ids?: string[];
+  }>;
+  gaps: Array<AssessedClaim & { reasons?: string[] }>;
+  argument_review?: {
+    decision?: 'passed' | 'revise' | 'unavailable';
+    reason?: string;
+    argument?: Array<{ claim_id: string; claim_version: number; basis_ids: string[];
+      contribution: string; derivation: string; boundary: string; challenge: string }>;
+  };
+}
+
 /** Read-only publication checks returned by the workbench projection. */
 export interface PublicationQuality {
+  contribution_assessment?: ContributionAssessment | null;
   manuscript?: { version?: string | number | null; title?: string; document_kind?: 'paper' | 'research_memo' | null };
   writing?: { state?: 'not_started' | 'incomplete' | 'completed'; completed?: number | null;
     total?: number | null; metadata_completed?: boolean; checkpoint_available?: boolean };

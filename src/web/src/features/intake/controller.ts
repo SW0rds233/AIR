@@ -58,6 +58,7 @@ export interface IntakeDeps {
 }
 
 export interface IntakeController {
+  loadReviewDefaults(): Promise<void>;
   // 输入 / 会话动作
   onSend(): void;
   start(requestText: string): void;
@@ -85,11 +86,20 @@ export interface IntakeController {
   bindUploads(): void;
 }
 
-function reviewRevisionLimit(): number | null {
-  const raw = val('maxrev', '').trim();
+function reviewInput(id: string, max: number): number | null {
+  const raw = val(id).trim();
   if (!raw) return null;
   const value = Number(raw);
-  return Number.isInteger(value) ? Math.max(0, Math.min(10, value)) : null;
+  return Number.isInteger(value) ? Math.max(0, Math.min(max, value)) : null;
+}
+
+function reviewOptions() {
+  const threshold = reviewInput('reviewthreshold', 100);
+  return {
+    max_review_revisions: reviewInput('maxrev', 10),
+    // Older servers also accept omission but reject null for this field.
+    ...(threshold === null ? {} : { review_threshold: threshold }),
+  };
 }
 
 /** 唯一状态里的只读取值 (本模块不另存副本)。 */
@@ -124,6 +134,17 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
   let attachmentProjectId = '';
   let attachmentProblemId = '';
   let attachmentRequest = 0;
+
+  async function loadReviewDefaults() {
+    try {
+      const defaults = await api.json<{ review_threshold: number; max_review_revisions: number }>(ENDPOINTS.teamDefaults);
+      for (const [id, value] of [['reviewthreshold', defaults.review_threshold], ['maxrev', defaults.max_review_revisions]] as const) {
+        if (Number.isInteger(value) && value >= 0) deps.setPlaceholder(id, String(value));
+      }
+    } catch {
+      // An older server can still apply its own defaults at submission.
+    }
+  }
 
   function attachmentProject(): string {
     return (val('projid') || currentProjectId()).trim();
@@ -317,13 +338,10 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     deps.addMsg(request || topic, 'msg-user');
     deps.clearReply();
 
-    const thresholdText = val('reviewthreshold', '80').trim();
-    const thresholdValue = thresholdText ? Number(thresholdText) : 80;
-    // 统一载荷: 不再发送 `mode` (服务端决定引擎); 其余字段始终带上。
     const payload: Record<string, any> = {
       request: request,
       topic: topic,
-      max_review_revisions: reviewRevisionLimit(),
+      ...reviewOptions(),
       project_id: pid,
       problem_id: probid,
       // R0: 资料源绑定随请求发出; 服务端在确认研究前校验可用性
@@ -332,8 +350,6 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
       attachment_ids: pendingAttachments,
       // R5: 资料授权策略必须显式随请求发出 (后端校验, 非法策略拒绝而非静默回退)
       source_policy: val('sourcepolicy', 'both') || 'both',
-      review_threshold: Number.isFinite(thresholdValue)
-        ? Math.max(0, Math.min(100, thresholdValue)) : 80,
     };
 
     startSession(api, payload).then(({status, body: data}) => {
@@ -434,7 +450,7 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
     const payload: Record<string, any> = {
       request: request,
       topic: val('topic').trim() || request,
-      max_review_revisions: reviewRevisionLimit(),
+      ...reviewOptions(),
       project_id: pid,
       problem_id: probid,
       source_policy: val('sourcepolicy', 'both') || 'both',
@@ -557,6 +573,7 @@ export function createIntakeController(deps: IntakeDeps): IntakeController {
   }
 
   return {
+    loadReviewDefaults,
     onSend,
     start,
     startWithResume,

@@ -133,6 +133,7 @@ class TeamApp:
             # 这个概念时保持默认值, 不编造 True。
             "delivery_level": delivery.get("level", ""),
             "delivery_accepted": delivery.get("accepted"),
+            "contribution_assessment": delivery.get("contribution_assessment"),
             "gate_passed": delivery.get("gate_passed"),
             "stop_reason": summary.get("stop_reason", ""),
             "usage": summary.get("usage", {}),
@@ -845,6 +846,11 @@ def _record_delivery_verdict(package: Path, delivery: dict, **run_fields: Any) -
     if delivery.get("level"):
         manifest["delivery_level"] = delivery["level"]
     manifest["delivery_accepted"] = bool(delivery.get("accepted"))
+    if assessment := delivery.get("contribution_assessment"):
+        from src.research.argument_contract import report_markdown
+        manifest["contribution_assessment"] = assessment
+        (package / "research_report.md").write_text(report_markdown(assessment), encoding="utf-8")
+        manifest["research_report"] = "research_report.md"
     manifest["delivery_blocking"] = list(delivery.get("blocking") or [])
     if "review" in delivery:
         manifest["review"] = delivery["review"]

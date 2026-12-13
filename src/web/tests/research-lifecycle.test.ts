@@ -40,18 +40,38 @@ test('history deletion targets the open selection and a late reply preserves the
   }
 });
 
-test.each([['0', 0], ['', null]])('intake sends revision limit %s without overriding server defaults', (input, expected) => {
-  document.body.innerHTML = `<input id="maxrev" value="${input}"><input id="projid" value="p"><input id="probid" value="q">`;
+test.each([['0', 0], ['', null]])('intake sends explicit review limits %s without overriding server defaults', (input, expected) => {
+  document.body.innerHTML = `<input id="maxrev" value="${input}"><input id="reviewthreshold" value="${input}">
+    <input id="projid" value="p"><input id="probid" value="q">`;
   const raw = vi.fn((_url: unknown, _options: { body?: unknown }) => new Promise<Response>(() => {}));
   const deps = { ...noopDeps(), api: { raw }, ensureDraftProjectId: () => 'p',
     setMode: vi.fn(), setStatus: vi.fn(), clearReply: vi.fn(), addMsg: vi.fn(),
     switchTab: vi.fn(), refreshHistorySelect: vi.fn(), refreshWorkbench: vi.fn() } as unknown as IntakeDeps;
-  createIntakeController(deps).start('研究通信如何影响渔业。');
+  const intake = createIntakeController(deps);
+  intake.start('研究通信如何影响渔业。');
+  intake.startWithResume('研究通信如何影响渔业。');
+  for (const [, options] of raw.mock.calls) {
+    if (expected === null) expect(options.body).not.toHaveProperty('review_threshold');
+    else expect(options.body).toHaveProperty('review_threshold', 0);
+  }
   const body = raw.mock.calls[0]?.[1]?.body as Record<string, unknown>;
   expect(body.max_review_revisions).toBe(expected);
   for (const key of ['max_revisions', 'skip_retrieval', 'max_actions', 'max_tool_calls', 'keywords', 'subtopics']) {
     expect(body).not.toHaveProperty(key);
   }
+});
+
+test('review defaults only set placeholders and an older server still works', async () => {
+  const json = vi.fn().mockResolvedValueOnce({review_threshold: 72, max_review_revisions: 0})
+    .mockRejectedValueOnce(new Error('404'));
+  const setPlaceholder = vi.fn();
+  const intake = createIntakeController({ api: { json }, setPlaceholder } as unknown as IntakeDeps);
+  await intake.loadReviewDefaults();
+  expect(json).toHaveBeenCalledWith('/api/team/defaults');
+  expect(setPlaceholder).toHaveBeenCalledWith('reviewthreshold', '72');
+  expect(setPlaceholder).toHaveBeenCalledWith('maxrev', '0');
+  await intake.loadReviewDefaults();
+  expect(setPlaceholder).toHaveBeenCalledTimes(2);
 });
 
 test('ending a partial run does not announce completed research and preserves its reason', () => {

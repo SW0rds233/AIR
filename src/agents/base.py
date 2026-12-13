@@ -251,7 +251,7 @@ def record_artifact(*, kind: str, uri: str, label: str = "", summary: str = "",
 
 # 角色基类
 class AgentBase:
-    """七个功能角色的公共骨架。
+    """功能角色的公共骨架。
 
     子类只需实现 `_run(task, context, runtime, usage, tools)` 并声明 `role`/`kinds`。
     基类负责: 预算与取消的统一检查、工具集构造、异常收敛为 `blocked`/`failed`,

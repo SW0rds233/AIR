@@ -158,6 +158,11 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
     def _run(self, task: AgentTask, context: ContextPack, runtime: AgentRuntime,
              usage: UsageRecord, tools: list[ToolSpec]) -> AgentResult:
         packet = build_packet_from_context(task, context)
+        if packet.argument_signature:
+            available = {(c.get("id"), c.get("version", 1)) for c in packet.claims}
+            if not packet.argument or any((step["claim_id"], step["claim_version"]) not in available
+                                          for step in packet.argument):
+                return self.blocked(task, "写作输入与核心论证的命题版本不一致，请重新核对研究成果", usage=usage)
         if (task.hints or {}).get("review_cycle"):
             scores = (task.hints or {}).get("review_category_scores") or {}
             notes = (task.hints or {}).get("review_category_notes") or {}
@@ -234,6 +239,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 problems = self.audit_manuscript(manuscript, packet)
             elif repair_note:
                 problems.append("章节修订失败: " + repair_note)
+        manuscript.argument_signature = packet.argument_signature
         needs = self._needs_from(manuscript, packet, problems)
         from src.publication.writing_checks import manuscript_findings
         findings = manuscript_findings(manuscript, packet)
@@ -630,6 +636,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
         basis = json.dumps(claim_basis(packet), ensure_ascii=False)
         overview = (
             f"研究问题: {packet.main_question or packet.original_request}\n"
+            f"{_argument_prompt(packet)}\n"
             f"全部子问题及回答要求: {json.dumps(packet.research_questions, ensure_ascii=False)}\n"
             f"交付形态: {packet.deliverables}\n"
             f"当前陈述、核验的具体算式及仍缺的前提: {basis}\n"
@@ -647,7 +654,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                                      "purpose 指明本节接过的疑问、所用前提以及将建立的具体关系。"
                                      "并列机制只有在前一项的输出确实构成后一项的输入时才连写。"
                                      "标题点明研究对象或待解释的关系。每节以 question_ids 标记其负责回答的已登记子问题；"
-                                     "所有子问题及 needs 都必须有正文承接，不得将整项研究缩成一个定义或收支恒等式。"),
+                                     "按核心论证组织正文。未解决的子问题用一处局限说明覆盖，指明关键缺口与下一项验证，禁止为凑齐章节扩写猜想。"),
             ]), "content", ""))
         except TaskCancelled:
             raise
@@ -743,6 +750,7 @@ sympy 的恒等式展开、定义代入和单元计数只作方法一致性说�
                 SystemMessage(content=self.SYSTEM), HumanMessage(content=(
                     f"研究问题: {packet.main_question or packet.original_request}\n"
                     "已写正文概览:\n" + "\n".join(synopsis) + "\n"
+                    f"{_argument_prompt(packet)}\n"
                     f"陈述与实际核验目标、未闭合环节：{basis}\n"
                     f"{_model_comparison(packet)}\n"
                     "据实际正文生成准确的学术标题、150–350 字摘要和 3–6 个关键词。"
@@ -1480,6 +1488,17 @@ def _model_comparison(packet: WritingPacket) -> str:
             + json.dumps({"models": selection, "pending": pending}, ensure_ascii=False))
 
 
+def _argument_prompt(packet):
+    import json
+
+    if not packet.argument:
+        return ""
+    return ("成稿前已复核的核心论证如下。围绕这些命题组织结果、给出推导和反例边界。"
+            "其余命题仅在相应核验范围内作前提、背景或局限。依据编号只用于追溯，"
+            "文献引用须另用原始来源 ref_id，核验证书不是文献。正文不得出现内部编号。\n"
+            + json.dumps(packet.argument, ensure_ascii=False))
+
+
 def _section_material(packet: WritingPacket, role: str,
                       sources: list[dict[str, Any]], *, question_ids=None) -> str:
     """Give each section only the registered evidence it can actually use."""
@@ -1522,6 +1541,8 @@ def _section_material(packet: WritingPacket, role: str,
             **({"surrounding_passage": row["_writer_context"]} if row.get("_writer_context") else {}),
         })
     pieces = []
+    if packet.argument:
+        pieces.append(_argument_prompt(packet))
     if pending := _pending_checks_prompt(packet):
         pieces.append(pending)
     if comparison := _model_comparison(packet):
@@ -2242,6 +2263,8 @@ def build_packet_from_context(task: AgentTask, context: ContextPack) -> WritingP
     prior = (context.objects.get("manuscript") or [{}])[-1]
     prior = prior.get("manuscript", prior)
     return WritingPacket(
+        argument_signature=task.hints.get("argument_signature", ""),
+        argument=task.hints.get("argument", []),
         project_id=task.project_id, problem_id=task.problem_id, run_id=task.run_id,
         original_request=context.request,
         main_question=str(brief.get("main_question") or context.request),

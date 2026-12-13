@@ -1,17 +1,7 @@
 /** 交付物文件清单的纯视图逻辑。 */
 
-export interface ArtifactEntry {
-  name: string;
-  size?: number;
-  mtime?: number;
-  /** 归属: 由服务端按 manifest/交付包计算, 页面不得自行推断 */
-  project_id?: string;
-  problem_id?: string;
-  run_id?: string;
-  delivery_level?: string;
-  package_dir?: string;
-  unattributed?: boolean;
-}
+import type { ArtifactEntry } from '../contracts/publication';
+export type { ArtifactEntry } from '../contracts/publication';
 
 export interface ArtifactPayload {
   files?: ArtifactEntry[];
@@ -74,8 +64,9 @@ export function bindingScope(payload: ArtifactPayload | null,
 /** 文件条目的右侧说明: 未归属 / 交付级别 (不得把未归属文件显示成当前问题的产物)。 */
 export function artifactNote(entry: ArtifactEntry): string {
   if (entry.unattributed) return ' · 未归属';
-  if (entry.delivery_level) return ' · ' + esc(entry.delivery_level);
-  return '';
+  const verdict = entry.delivery_accepted === false ? ' · 未通过交付'
+    : entry.delivery_accepted === true ? ' · 交付通过' : '';
+  return (entry.delivery_level ? ' · ' + esc(entry.delivery_level) : '') + verdict;
 }
 
 /** 文件清单里一行的 HTML (转义 + 目录前缀)。 */

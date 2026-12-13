@@ -225,10 +225,17 @@ SEMANTIC_SCHOLAR_MAX_RESULTS = int(os.getenv("SEMANTIC_SCHOLAR_MAX_RESULTS", "50
 # 既压缩审阅-修订耗时, 又留一次机会观察上一轮问题是否改善; 再多轮往返只会空转。
 # 真正的生效点是 `TeamRun(max_review_revisions=...)`; 审阅次数上限 = 本值 + 1。
 MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "1"))
+REVIEW_ACCEPT_THRESHOLD = int(os.getenv("REVIEW_ACCEPT_THRESHOLD", "80"))
+if not 0 <= REVIEW_ACCEPT_THRESHOLD <= 100:
+    raise ValueError("REVIEW_ACCEPT_THRESHOLD 须为 0 到 100 的整数")
 
 # 证据层每次运行允许发起的模型调用数, 按"逻辑调用"计(一次调用的传输层重试不重复消耗)。
-# 命中后证据任务停止语义判定, 保留已取回资料并转入写作与缺口报告。
+# 命中后保留已取得的材料，写作仍需通过成果与论证检查。
 EVIDENCE_MODEL_LIMIT = int(os.getenv("EVIDENCE_MODEL_LIMIT", "150"))
+# Bounded scientific redirection, independent of manuscript revision attempts.
+CONTRIBUTION_RECOVERY_ROUNDS = int(os.getenv("CONTRIBUTION_RECOVERY_ROUNDS", "2"))
+if not 0 <= CONTRIBUTION_RECOVERY_ROUNDS <= 4:
+    raise ValueError("CONTRIBUTION_RECOVERY_ROUNDS 须为 0 到 4 的整数")
 
 HTTP_CONNECT_TIMEOUT = int(os.getenv("HTTP_CONNECT_TIMEOUT", "10"))
 HTTP_READ_TIMEOUT = int(os.getenv("HTTP_READ_TIMEOUT", "30"))

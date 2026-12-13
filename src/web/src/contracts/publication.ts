@@ -6,6 +6,8 @@
  * 的 `DeliveryManifestView`), 但字段含义只在这里定义一次。
  */
 
+import type { ContributionAssessment } from './publication-quality';
+
 /** 交付清单 (manifest.json)。 */
 export interface DeliveryManifest {
   project_id: string;
@@ -14,6 +16,8 @@ export interface DeliveryManifest {
   branch_id?: string;
   snapshot_id: string;
   delivery_level: string;
+  delivery_accepted?: boolean | null;
+  contribution_assessment?: ContributionAssessment | null;
   delivery_gate_passed?: boolean | null;
   publication_gate_passed?: boolean | null;
   writing_map: Record<string, string>;
@@ -40,9 +44,14 @@ export interface DeliveryManifest {
 export interface ArtifactEntry {
   name: string;
   size?: number;
+  mtime?: number;
+  project_id?: string;
   problem_id?: string;
   run_id?: string;
   delivery_level?: string;
+  delivery_accepted?: boolean | null;
+  package_dir?: string;
+  unattributed?: boolean;
 }
 
 /** 交付物清单响应 (`GET /api/artifacts`)。 */

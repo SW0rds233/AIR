@@ -82,6 +82,7 @@ def publication_quality(manuscript: dict, run: dict) -> dict:
                            and provisional.get("completed") == coverage.get("completed")
                            and provisional.get("total") == coverage.get("total"))
     return {
+        "contribution_assessment": run.get("contribution_assessment") or delivery.get("contribution_assessment"),
         "manuscript": {"version": draft.get("version"), "title": draft.get("title") or "",
                        "document_kind": draft.get("document_kind")},
         "writing": {"state": writing_state, "completed": writing_progress.get("completed"),

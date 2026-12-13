@@ -209,6 +209,7 @@ export const ENDPOINTS = {
   upload: (attachmentId: string) =>
     `/api/uploads/${encodeURIComponent(attachmentId)}`,
   teamRoles: '/api/team/roles',
+  teamDefaults: '/api/team/defaults',
   teamProjection: (projectId: string, runId: string) =>
     `/api/team/${encodeURIComponent(projectId)}/${encodeURIComponent(runId)}`,
   // 资料库接入: 扫描 / 导入 / 详情 / 解除登记

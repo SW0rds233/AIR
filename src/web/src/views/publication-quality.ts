@@ -1,5 +1,6 @@
 /** Paper readiness is a backend decision, never a percentage inferred from activity. */
 import type { PublicationQuality } from '../contracts/publication-quality';
+import { contributionStage, renderContributions } from './contributions';
 
 function esc(value: unknown): string {
   return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
@@ -27,15 +28,18 @@ export function renderPublicationQuality(data: {
   const questions = quality.question_coverage || {};
   const manuscript = quality.manuscript || {};
   const writing = quality.writing || {};
+  const stage = contributionStage(quality.contribution_assessment);
+  const beforePaper = stage && (!stage.canDraft || writing.state === 'not_started' || manuscript.document_kind === 'research_memo');
   const blockers = (delivery.blocking || []).map(blockerText).filter(Boolean);
   const stale = review.current === false && (count(review.score) || review.reviewed_version != null);
   const unreviewed = review.semantic_reviewed !== true;
   const reviewComplete = review.coverage?.status !== 'incomplete' && review.coverage?.followup_plan_pending !== true
     && (!review.coverage || !count(review.coverage.total)
       || (count(review.coverage.completed) && review.coverage.completed >= review.coverage.total));
-  const accepted = delivery.accepted === true && review.current === true && !unreviewed && reviewComplete && !blockers.length;
+  const accepted = delivery.accepted === true && !beforePaper && review.current === true && !unreviewed && reviewComplete && !blockers.length;
   const assessed = typeof delivery.accepted === 'boolean';
-  const status = writing.state === 'incomplete' ? '写作未完成，保留已有进度'
+  const status = beforePaper ? (manuscript.document_kind === 'research_memo' ? '部分成果，保留为研究备忘录' : '研究成果与成稿条件')
+    : writing.state === 'incomplete' ? '写作未完成，保留已有进度'
     : accepted ? '已通过交付检查' : stale ? '当前稿待复审'
     : assessed ? '尚未达到交付要求' : '交付状态待评估';
   const tone = accepted ? 'ready' : stale || assessed ? 'attention' : 'pending';
@@ -74,7 +78,8 @@ export function renderPublicationQuality(data: {
     .map(([kind, row]) => `${kinds[kind] || kind} ${row.completed}/${row.total}`).join('、');
   const reviewProgress = coverage && count(coverage.completed) && count(coverage.total)
     ? `${stale ? '历史稿' : ''}已审批次 ${coverage.completed} / ${coverage.total}${coverage.followup_plan_pending ? '；后续跨章节审阅待规划' : ''}` : '全文审阅覆盖尚未确认';
-  const next = writing.state === 'incomplete' && writing.checkpoint_available
+  const next = beforePaper ? stage.next
+    : writing.state === 'incomplete' && writing.checkpoint_available
     ? '从已保存章节继续写作，完成后再送审。'
     : stale ? '以当前稿重新审阅，确认修改后的论证与证据。'
     : blockers.length ? blockers[0] : review.state === 'incomplete' ? '恢复未完成的审阅批次，再确认交付状态。'
@@ -91,10 +96,11 @@ export function renderPublicationQuality(data: {
     <div class="quality-heading"><div><span class="quality-eyebrow">论文交付检查</span>
       <h2 id="publication-quality-title">${status}</h2></div>
       <span class="quality-version">${manuscript.document_kind === 'research_memo' ? '研究备忘录 · ' : ''}${manuscript.version != null ? `当前稿 ${esc(manuscript.version)}` : '稿件版本未记录'}</span></div>
-    ${writing.state === 'incomplete' ? `<p class="quality-explainer">${count(writing.completed) && count(writing.total)
+    ${!beforePaper && writing.state === 'incomplete' ? `<p class="quality-explainer">${count(writing.completed) && count(writing.total)
       ? `已保存章节 ${writing.completed} / ${writing.total}；${writing.metadata_completed ? '正文仍待完成' : '完整成稿仍待完成'}`
       : '尚未形成完整稿件'}。${writing.checkpoint_available ? '已有检查点可供续写。' : ''}</p>` : ''}
-    <p class="quality-explainer">${partialCoverage ? esc(partialCoverage) : accepted ? '交付检查已通过；学术结论仍以正文论证、证据和适用边界为准。' : '任务完成、文献数量和历史评分，均不能单独证明论文已经可交付。'}</p>
+    ${renderContributions(quality.contribution_assessment)}
+    ${!beforePaper ? `<p class="quality-explainer">${partialCoverage ? esc(partialCoverage) : accepted ? '交付检查已通过，学术结论仍以正文论证、证据和适用边界为准。' : '任务完成、文献数量和历史评分，均不能单独证明论文已经可交付。'}</p>` : ''}
     <div class="quality-metrics">
       <div><span class="quality-label">研究问题 · 已关联正文</span><strong>${questionLabel}</strong><small>结构关联不代表已论证充分</small></div>
       <div><span class="quality-label">当前稿审阅</span><strong class="quality-word">${reviewLabel}</strong><small>${esc(scoreText)}<br>${esc(reviewProgress)}</small></div>

@@ -165,6 +165,7 @@ const STATUS_LABEL: Record<string, string> = {
 const SUPPORT_KIND_LABEL: Record<string, string> = {
   none: '未声明', textual_support: '原文支持', informal_argument: '非形式化论证',
   symbolic_check: '符号检查', constraint_solve: '约束求解', formal_proof: '形式化证明',
+  theorem_application: '定理应用',
   numerical_test: '数值测试', statistical_estimate: '统计估计',
 };
 

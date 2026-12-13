@@ -80,7 +80,7 @@ class ReasoningAgent(AgentBase):
     """推理与结论综合角色。"""
 
     role = "reasoning"
-    prompt_version = "reasoning/v1"
+    prompt_version = "reasoning/v2"
     kinds = ("claim", "obligation", "verification", "gap", "attempt")
 
     SYSTEM = """你是"推理与结论综合"智能体。
@@ -109,15 +109,22 @@ class ReasoningAgent(AgentBase):
   非人群研究用 scope_conditions 记录对象、环境及适用条件；有样本范围的研究才填
   scope_population/scope_region/scope_period。预测命题的 study.predictive_validation
   应记录样本外划分、评价指标和基线比较，可用含 sample_split、metrics、baseline 的对象。形式引理和现实预测应分别登记，由预测引用引理。
-  情景命题的 study.scenario_parameters 应记录参数、范围和取值依据；
+  情景命题在 study.scenario_parameters 列出各参数，格式为
+  [{"parameter":"符号及含义","range":"范围和单位或符号条件","basis":"具体来源或明确的研究假设"}]。
+  若给单个值用 value 替代 range。未知参数仍保留为缺口，不能虚构区间。
   study.design_feasibility 只表示因果研究设计在现有数据上的可行性。
   数学等价、概率公式和矩阵恒等式不是实证因果/关联命题；研究建议不是数学命题。
   每次只提交解决当前子问题所必需的少量命题（最多3条），复用已有命题 id，
   修正旧命题时提供其 id 和修正条件，避免重新生成整套文献摘要命题。
-  可编码的结论必须给 lhs/rhs/relation/variables/variable_domains；不能编码时给逐步论证和缺口。
+  无条件比较用 lhs/rhs/relation/variables/variable_domains；有前提时仅用 formal_spec，
+  不写外层 lhs/rhs/expr/wrt，不能编码时给逐步论证和缺口。
   不得把综述、检索进度或写作建议注册成需要证明的科学命题。
   多环节机制先拆成每条只含一个因果箭头的小命题，逐环登记支持与迁移条件；
   整条作用链通过 dependencies 引用小命题，不能用某一环的证据证明全链。
+  每个 statement 仅写一个带范围的可反驳判断。外部事实、假设与条件推论分开登记；
+  引文原句、检索日志、修订说明不要塞入 statement。依赖声明使用已登记 id 或同批唯一别名。
+  在 argument.steps 逐步推导，涉及增量时写明比较基线和可观察差异，并给出推论失效的边界或反例。
+  引用模型时沿用已有符号、量纲和适用域，指出由哪些前提推出什么，保留未核验前提。
   从可定位引文提取带研究对象和适用条件的观察；将迁移到其他对象、地区或应用场景所需的前提单列为待核目标。
   自定义量的等式仅表示定义；真实量的乘法分解需声明假设和量纲，不得冒充恒等式。
   定义与其后续性质必须分成不同命题。定义声明全部函数名和形参，指示函数可写
@@ -137,7 +144,7 @@ class ReasoningAgent(AgentBase):
   条件命题的编码示例：formal_spec={"premises":["x >= 0","y > x"],
   "conclusion":"y > 0","variables":{"x":"Real","y":"Real"}}；示例不是应生成的研究结果。
   所有约束必须显式编码，variables 支持 Real/Int，等号写 ==，使用 and/or/not 表示逻辑。
-  formal_spec 是完整的条件命题；使用时清空 lhs/rhs/expr/wrt，不保留另一组目标编码。
+  formal_spec 是完整的条件命题，statement_role 必须为 assertion。命名定义单独登记，禁止附带 formal_spec。
   study.design=theory 的条件代数命题使用 descriptive；mechanism_links 与 evidence_requirements
   都是字符串数组，不返回对象。model_ref 使用已登记模型的 {"id":"模型ID","version":实际正整数版本}；
   核对上下文所列版本，背景模型不必凑出命题。
@@ -148,11 +155,12 @@ class ReasoningAgent(AgentBase):
 {"strategy": "derivation|synthesis|counterexample|quantitative",
  "claims": [{"statement": "", "claim_type": "definitional|descriptive|associational|causal|predictive|scenario|normative",
              "study": {"design": "theory|observational|simulation|none"},
-             "lhs": "", "rhs": "", "relation": "==|>=|<=|>|<|custom",
              "variables": [""], "variable_domains": {}, "id": "",
              "statement_role": "assertion|definition", "formal_spec": null,
+             "question_ids": [], "dependencies": [], "scope_conditions": "",
+             "argument": {"steps": [], "baseline": "", "rebuttals": []},
              "mechanism_links": [], "evidence_requirements": [],
-             "reasoning": [""], "premises": [""], "informal": true}],
+             "premises": [], "informal": true}],
  "counterexamples": [{"statement": "", "witness": ""}],
  "missing_conditions": [""], "limitations": [""],
  "needs": [{"kind": "more_sources|clause|model_condition|derivation|empirical_support", "statement": "", "why": "", "acceptance": [""]}]}
@@ -180,13 +188,14 @@ class ReasoningAgent(AgentBase):
         repair_encoding = task.hints.get('repair_encoding') or task.hints.get('verification_status') == 'unsupported'
         repair_claim = bool(task.hints.get('repair_claim'))
         rejected_candidate = task.hints.get("rejected_candidate")
+        recovering = bool(task.hints.get("contribution_recovery"))
         declaration_repair = bool(rejected_candidate and task.hints.get("repair_variable_declarations"))
         if (repair_encoding or rejected_candidate) and task.hints.get("claim_id") and task.hints.get("claim_version"):
             target = next((row for row in context.objects.get("claim") or []
                            if row.get("id") == task.hints["claim_id"]), {})
             if target.get("version", 1) != task.hints["claim_version"] or not target:
                 return self.blocked(task, "编码修复所依据的命题版本已变更或不可用", usage=usage)
-        if strategy == "derivation" and not (repair_encoding or repair_claim or rejected_candidate):
+        if strategy == "derivation" and not (repair_encoding or repair_claim or rejected_candidate or recovering):
             formal = self.formal_closure(task, context, runtime, usage)
             if formal is not None:
                 return formal
@@ -204,7 +213,7 @@ class ReasoningAgent(AgentBase):
         saved_parts = []
         if (isinstance(rejected_candidate, dict) and not task.hints.get("claim_id")
                 and not (declaration_repair or repair_encoding or repair_claim)):
-            saved_parts = _separate_prediction_lemmas([rejected_candidate])
+            saved_parts = _separate_application_lemmas([rejected_candidate])
         if len(saved_parts) == 2:
             # An older registration failure retained both original inputs. Reuse
             # them verbatim, then run ordinary binding and validation on both.
@@ -222,14 +231,24 @@ class ReasoningAgent(AgentBase):
                 "应用结果须给出机制、可观测的差异/预测或有来源的技术条件，不把形式核验写成现实效果。\n"
                 f"# 预期收益\n{task.expected_gain or '(未声明)'}\n"
                 f"# 建议策略\n{strategy}\n"
-                f"# 可用证据\n"
+                + _model_handoff(context)
+                + "# 可用证据\n"
                 + _reasoning_passages(task, context)
                 + f"\n# 上下文\n{context_summary(context)}"
             )
+            if recovering:
+                prompt += ("\n# 定向补充核心研究结果\n"
+                           + json.dumps(task.hints.get("research_gaps") or [], ensure_ascii=False)
+                           + "\n只补一个直接回答研究问题、可独立核验的核心推论，说明依据、基线、"
+                           "推导步骤和能推翻它的反例。优先复用已登记的事实与模型。无实测值时可推导"
+                           "有适用域的临界条件，明确它不能证明真实效果。缺少必要前提且无法合法推导时，"
+                           "返回空 claims 和具体缺口，不用定义、资料转述或平凡恒等式凑数。")
             if rejected_candidate:
                 import json
                 prompt += ("\n以下候选尚未登记。核对原陈述、变量域与前提，修正字段，只提交同一陈述。"
                            "若有两个不同目标，说明哪一个编码与原陈述等价及理由；无法确定时报告缺口。"
+                           "formal_spec 与定义角色冲突时，仅当原文确为条件断言才用 assertion，"
+                           "保留原 formal_spec 的全部前提、变量域和结论，不删依赖或经验条件。"
                            "\n登记诊断：" + str(task.hints.get("registration_diagnostic") or task.expected_gain or "")
                            + "\n候选："
                            + json.dumps(rejected_candidate, ensure_ascii=False))
@@ -346,8 +365,12 @@ class ReasoningAgent(AgentBase):
         binding_candidates = [{**candidate, "id": candidate.get("id") or target_id}
                               if target_id and (repair_encoding or repair_claim or rejected_candidate)
                               else candidate for candidate in claims[:3]]
+        if rejected_candidate and rejected_candidate.get("dependencies"):
+            for candidate in binding_candidates:
+                if not candidate.get("dependencies"):
+                    candidate["dependencies"] = rejected_candidate["dependencies"]
         if not (repair_encoding or repair_claim or rejected_candidate):
-            binding_candidates = _separate_prediction_lemmas(binding_candidates)
+            binding_candidates = _separate_application_lemmas(binding_candidates)
         bound_candidates = bind_candidate_references(binding_candidates, known,
             project_id=task.project_id, problem_id=task.problem_id)
         for candidate in bound_candidates:
@@ -357,10 +380,12 @@ class ReasoningAgent(AgentBase):
             statement = str(claim.get("statement") or "").strip()
             if binding_error:
                 registration_errors.append(binding_error)
-                needs.append(ResearchNeed(kind=NeedKind.derivation, owner="reasoning",
-                    statement="修复候选命题的依赖身份", why=binding_error,
-                    acceptance=["仅引用已登记命题或当前批次的明确候选别名；缺少前提则列为未决，不删除引用掩盖问题"],
-                    hints={"rejected_candidate": claim, "trigger_id": f"claim-binding:{binding_id}"}, blocking=True))
+                if not rejected_candidate:
+                    needs.append(ResearchNeed(kind=NeedKind.derivation, owner="reasoning",
+                        statement=f"修复候选命题 {binding_id} 的依赖身份", why=binding_error,
+                        acceptance=["仅引用已登记命题或当前批次的明确候选别名；缺少前提则列为未决，不删除引用掩盖问题"],
+                        hints={"rejected_candidate": claim, "registration_diagnostic": binding_error,
+                               "trigger_id": f"claim-binding:{binding_id}"}, blocking=True))
                 continue
             if not statement or statement in seen_statements:
                 continue
@@ -368,12 +393,28 @@ class ReasoningAgent(AgentBase):
                 limitations.append("编码修复改变了原命题陈述，保留原问题待核查")
                 continue
             if rejected_candidate:
-                retained_fields = ["model_ref", "variable_domains", "premises", "question_ids"]
+                retained_fields = ["model_ref", "variable_domains", "premises", "question_ids",
+                                   "scope_conditions", "scope_population", "scope_region", "scope_period",
+                                   "mechanism_links", "evidence_requirements", "argument", "study", "claim_type"]
                 if declaration_repair:
                     retained_fields.extend(["variables", "formal_spec"])
                 for field in retained_fields:
                     if rejected_candidate.get(field) and not claim.get(field):
                         claim[field] = rejected_candidate[field]
+                if task.hints.get("repair_formal_conflict"):
+                    prior = rejected_candidate["formal_spec"]
+                    repaired = claim.get("formal_spec")
+                    if (not isinstance(repaired, dict)
+                            or any(repaired.get(key) != prior.get(key) for key in ("premises", "variables", "conclusion"))
+                            or claim.get("statement_role", "assertion") != "assertion"
+                            or any(claim.get(key) != rejected_candidate.get(key)
+                                   for key in ("premises", "variable_domains", "scope_conditions", "dependencies")
+                                   if rejected_candidate.get(key))):
+                        registration_errors.append("目标冲突修复未保留原条件、变量域、依赖或结论，保留未决")
+                        continue
+                    if rejected_candidate.get("statement_role") == "definition" and "statement_role" not in claim:
+                        registration_errors.append("定义与条件推论冲突，需显式确认原文为断言或拆分后再核验")
+                        continue
                 if declaration_repair:
                     prior = rejected_candidate["formal_spec"]
                     repaired = claim.get("formal_spec")
@@ -424,6 +465,10 @@ class ReasoningAgent(AgentBase):
 
             if existing:
                 claim = {**existing, **claim, "version": version + 1}
+            # Preserve the proposed derivation on the typed claim, separately
+            # from verification records. Older agents supplied reasoning[].
+            if claim.get("reasoning") and isinstance(claim.get("argument", {}), dict):
+                claim["argument"] = {**claim.get("argument", {}), "steps": as_list_of_str(claim["reasoning"])}
             # The verification service assigns a grade using evidence for this version.
             # Neither an LLM-supplied grade nor one from a previous version applies.
             claim["evidence_grade"] = "unsupported"
@@ -450,7 +495,7 @@ class ReasoningAgent(AgentBase):
                     "verification_scope", "verification_closure"}})
                 study = claim.get("study") or {}
                 for field in ("scenario_parameters", "predictive_validation"):
-                    if isinstance(study.get(field), dict):
+                    if isinstance(study.get(field), (dict, list)):
                         claim["study"] = {**claim["study"], field: getattr(validated_claim.study, field)}
             except ValueError as error:
                 problem = f"候选未登记（{object_id}）: {str(error)[:450]}"
@@ -466,12 +511,17 @@ class ReasoningAgent(AgentBase):
                                   "focus_blocks", "review_diagnostic") if key in task.hints},
                             **({"claim_id": object_id, "claim_version": version} if existing else {}),
                             "registration_diagnostic": problem,
+                            "repair_formal_conflict": isinstance(claim.get("formal_spec"), dict)
+                                and (claim.get("statement_role") == "definition" or
+                                     any(claim.get(k) for k in ("lhs", "rhs", "expr", "wrt"))),
                             "repair_variable_declarations": isinstance(error, ValidationError) and any(
                                 item["type"] == "formal_variable_mismatch" for item in error.errors(include_input=False)),
                             "rejected_candidate": {key: claim[key] for key in (
                             "id", "statement", "model_ref", "claim_type", "statement_role", "study", "premises", "variables", "question_ids",
                             "variable_domains", "formal_spec", "lhs", "relation", "rhs", "expr", "wrt",
-                            "direction") if key in claim}, "trigger_id": f"claim-schema:{object_id}:v{version}"}))
+                            "direction", "dependencies", "scope_conditions", "scope_population", "scope_region",
+                            "scope_period", "mechanism_links", "evidence_requirements", "argument", "effect_estimate")
+                            if key in claim}, "trigger_id": f"claim-schema:{object_id}:v{version}"}))
                 continue
 
             def _changed(key: str) -> bool:
@@ -498,7 +548,7 @@ class ReasoningAgent(AgentBase):
             changes.append(build_proposal("claim", object_id=object_id,
                 payload={**claim, "strategy": strategy, "subquestion": task.subquestion,
                          "informal": bool(claim.get("informal", True))},
-                rationale=clip("; ".join(as_list_of_str(claim.get("reasoning"))[:3]), 400),
+                rationale=clip("; ".join(as_list_of_str(validated_claim.argument.get("steps"))[:3]), 400),
                 input_versions={object_id: version} if existing else {}))
             from src.verification.definitions import is_definition_assignment
             needs_empirical = claim.get("statement_role") != "definition" and not is_definition_assignment(validated_claim)
@@ -597,7 +647,7 @@ class ReasoningAgent(AgentBase):
                 needs=needs, unresolved=fidelity_issues,
                 usage=usage, payload=payload_out)
         if not changes:
-            if not needs and not (rejected_candidate or repair_encoding):
+            if not needs and not (rejected_candidate or repair_encoding or recovering):
                 needs.append(ResearchNeed(kind=NeedKind.derivation, statement="需要重新推导",
                                           why="当前没有命题或反例候选"))
             return self.blocked(
@@ -1146,13 +1196,14 @@ def _attempt_from_plan(plan_outcome) -> Any:
         return ProofAttempt()
 
 
-def _separate_prediction_lemmas(candidates):
-    """Give an encoded implication its own proof target; keep the field prediction empirical."""
+def _separate_application_lemmas(candidates):
+    """Separate conditional arithmetic from any field prediction or scenario."""
     from src.research.schemas import FormalSpec, stable_id
 
     expanded, emitted = [], set()
     for row in candidates:
-        if (row.get("claim_type") != "predictive" or not (row.get("study") or {}).get("predictive_validation")
+        plan_field = {"predictive": "predictive_validation", "scenario": "scenario_parameters"}.get(row.get("claim_type"))
+        if (not plan_field or not (row.get("study") or {}).get(plan_field)
                 or not row.get("formal_spec") or row.get("statement_role", "assertion") != "assertion"
                 or any(row.get(key) for key in ("lhs", "rhs", "wrt", "expr"))):
             expanded.append(row)
@@ -1193,7 +1244,7 @@ def _registered_model_ref(value, models, inherited):
 
 
 def _repeats_formal_conclusion(claim: dict) -> bool:
-    """Remove a duplicate goal only if the two comparisons have identical syntax trees."""
+    """Only drop identical comparison trees, allowing an exchange of sides."""
     import ast
 
     spec = claim.get("formal_spec")
@@ -1201,12 +1252,15 @@ def _repeats_formal_conclusion(claim: dict) -> bool:
     if (not isinstance(spec, dict) or relation not in ("==", "!=", "<", "<=", ">", ">=")
             or not claim.get("lhs") or not claim.get("rhs") or claim.get("expr") or claim.get("wrt")):
         return False
+    inverse = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
     comparison = f"({claim['lhs']}) {relation} ({claim['rhs']})"
+    reversed_comparison = f"({claim['rhs']}) {inverse[relation]} ({claim['lhs']})"
     conclusion = spec.get("conclusion")
     if not isinstance(conclusion, str) or max(len(comparison), len(conclusion)) > 4000:
         return False
     try:
-        return ast.dump(ast.parse(comparison, mode="eval")) == ast.dump(ast.parse(conclusion.strip(), mode="eval"))
+        target = ast.dump(ast.parse(conclusion.strip(), mode="eval"))
+        return any(ast.dump(ast.parse(expr, mode="eval")) == target for expr in (comparison, reversed_comparison))
     except (SyntaxError, ValueError, RecursionError):
         return False
 
@@ -1248,6 +1302,34 @@ def _statement_for(task: AgentTask, context: ContextPack) -> str:
     if str(context.request or "").strip():
         return str(context.request).strip()
     return task_intent(task)
+
+
+def _model_handoff(context: ContextPack) -> str:
+    """Supply complete model inputs. A name in context_summary cannot support derivation."""
+    import json
+
+    from src.agents.research_focus import research_questions
+    from src.research.modeling import framework_decisions
+
+    models = [row for row in context.objects.get("model") or []
+              if row.get("id") and not row.get("stale") and not row.get("validation_problems")]
+    if not models:
+        return ""
+    frameworks, _ = framework_decisions(models, research_questions(context))
+    planned = sorted(models, key=lambda m: (not m.get("selected"), m["id"] not in frameworks.values()))
+    fields = ("id", "version", "name", "question_ids", "claim_id", "claim_version", "variables", "formal_encoding",
+              "assumptions", "mechanism", "applicability", "open_conditions", "verified_scope", "selected")
+    parts, remaining = [], 6500
+    for row in planned:
+        item = {k: row[k] for k in fields if k in row}
+        item["conditional_framework"] = row["id"] in frameworks.values()
+        encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) <= remaining:
+            parts.append(encoded)
+            remaining -= len(encoded)
+        else:
+            parts.append(f"模型 {row['id']} 过长，勿从摘要猜测公式或前提。")
+    return "# 模型及适用前提（选用不代表已验证，未选模型仅可比较）\n" + "\n".join(parts) + "\n"
 
 
 def _reasoning_passages(task: AgentTask, context: ContextPack) -> str:

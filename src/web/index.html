@@ -50,7 +50,7 @@
   <div class="adv-row" id="topicrow">
     <input type="text" id="topic" aria-label="精确主题" placeholder="精确主题（可选）">
     <label for="maxrev">审阅后修订上限</label>
-    <input type="number" id="maxrev" min="0" max="10" placeholder="默认" style="width:80px" title="留空使用服务端配置（默认 1 次）；0 表示只审阅、不安排审阅后修订">
+    <input type="number" id="maxrev" min="0" max="10" placeholder="默认" style="width:80px" title="留空使用服务端配置。0 表示只审阅，不安排审阅后修订">
   </div>
   <div class="adv-row" id="projectrow">
     <label>研究项目
@@ -63,8 +63,8 @@
   </div>
   <div class="adv-row">
     <label>审阅通过分数
-      <input id="reviewthreshold" type="number" min="0" max="100" step="1" value="80"
-             title="无原则性错误且评分达到该值才通过；科学逻辑和引文重大错误直接大修">
+      <input id="reviewthreshold" type="number" min="0" max="100" step="1" placeholder="默认"
+             title="留空使用服务端配置。无原则性错误且评分达到该值才通过，科学逻辑和引文重大错误直接大修">
     </label>
   </div>
 </details>

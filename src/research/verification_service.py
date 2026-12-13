@@ -306,7 +306,7 @@ class VerificationService:
         """验证绑定的是具体陈述与依赖版本, 不只是 claim id。"""
         closure: dict[str, int] = {claim.id: int(getattr(claim, "version", 1) or 1)}
         if self.store is not None:
-            from src.research.store import KIND_ASSUMPTION, KIND_SPEC
+            from src.research.store import KIND_ASSUMPTION, KIND_CLAIM, KIND_SPEC
 
             problem_id = self.problem_id or getattr(claim, "problem_id", "")
             spec_version = self.store.latest_version(KIND_SPEC, problem_id) if problem_id else 0
@@ -316,6 +316,13 @@ class VerificationService:
                 version = self.store.latest_version(KIND_ASSUMPTION, assumption_id)
                 if version:
                     closure[assumption_id] = version
+            # A status-only write advances storage revision, not the version
+            # of the mathematical/empirical assertion on which this proof rests.
+            if getattr(claim, "dependencies", ()):
+                from src.research.snapshot import _snapshot_rows
+                for parent in _snapshot_rows(self.store, KIND_CLAIM, self.run_id):
+                    if parent.get("id") in claim.dependencies:
+                        closure[parent["id"]] = int(parent.get("version") or 1)
         model_ref = getattr(claim, "model_ref", None)
         if model_ref is not None:
             closure[model_ref.id] = int(getattr(model_ref, "version", 1) or 1)
@@ -498,6 +505,47 @@ CAUSAL_DECLARATION_KINDS: frozenset[str] = frozenset({
 })
 
 
+def _scenario_declaration(text: str) -> tuple[bool, str, dict[str, Any]]:
+    """Check the declared scenario, never the truth of its inputs."""
+    text = text.strip()
+    missing = {"detail": "缺少情景参数、取值范围及依据"}
+    if not text:
+        return False, "", missing
+    if not text.startswith(("[", "{")):
+        return True, text, {}  # Legacy prose declaration.
+    try:
+        records = json.loads(text)
+    except ValueError:
+        return False, "", {"detail": "情景参数 JSON 不完整"}
+
+    def supplied(value):
+        if isinstance(value, str):
+            return value.strip().lower() not in {"", "?", "未知", "待定", "待核实", "待补", "unknown", "null", "tbd"}
+        if isinstance(value, dict):
+            return any(supplied(v) for v in value.values())
+        if isinstance(value, list):
+            return bool(value) and all(supplied(v) for v in value)
+        return type(value) in (int, float)
+
+    if isinstance(records, dict):
+        if "parameters" in records:
+            records = records["parameters"]
+        elif any(k in records for k in ("parameter", "name", "symbol", "参数")):
+            records = [records]
+        else:
+            # Preserve older free-key maps, e.g. {指标名: {低情景: 0}, 取值依据: ...}.
+            return (True, text, {}) if supplied(records) else (False, "", missing)
+    if not isinstance(records, list) or not records:
+        return False, "", missing
+    for index, row in enumerate(records, 1):
+        if (not isinstance(row, dict)
+                or not any(isinstance(row.get(k), str) and supplied(row[k]) for k in ("parameter", "name", "symbol", "参数"))
+                or not any(supplied(row.get(k)) for k in ("range", "value", "values", "范围", "取值", "取值范围"))
+                or not any(supplied(row.get(k)) for k in ("basis", "source", "rationale", "依据", "取值依据"))):
+            return False, "", {"detail": f"情景参数第 {index} 项须分别说明 parameter、range 或 value、basis"}
+    return True, text, {}
+
+
 def _rule_verdict(claim: Any, obligation: ProofObligation,
                   evidence: list[Any]) -> tuple[bool, str, dict[str, Any]]:
     """规则型义务的确定性判定; 返回 (是否关闭, 证书, 附加字段)。
@@ -546,9 +594,7 @@ def _rule_verdict(claim: Any, obligation: ProofObligation,
         return False, "", {"detail": "缺少样本外划分、评价指标与基线比较方案"}
 
     if kind == "scenario_parameters":
-        if study.scenario_parameters.strip():
-            return True, study.scenario_parameters.strip(), extra
-        return False, "", {"detail": "缺少情景参数、取值范围及依据"}
+        return _scenario_declaration(study.scenario_parameters)
 
     if kind == "evidence_support":
         supporters = [e for e in evidence
@@ -587,9 +633,7 @@ def _rule_verdict(claim: Any, obligation: ProofObligation,
             if claim.claim_type == ClaimType.scenario:
                 # Older snapshots used this kind for scenario parameters.
                 previous = study.scenario_parameters or study.design_feasibility
-                if previous.strip():
-                    return True, previous.strip(), extra
-                return False, "", {"detail": "缺少情景参数、取值范围及依据"}
+                return _scenario_declaration(previous)
             if study.design_feasibility.strip():
                 return True, study.design_feasibility.strip(), extra
             return False, "", {"detail": (

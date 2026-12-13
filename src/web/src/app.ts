@@ -882,7 +882,7 @@ function handleEvent(ev: any) {
         const visible = new Set([
           'brief_ready', 'plan_ready', 'supervisor_decision', 'task_started',
           'task_result', 'task_finished', 'commit_failed', 'change_proposed',
-          'review_issue', 'run_finished',
+          'review_issue', 'run_finished', 'contribution_assessed',
         ]);
         if (visible.has(type)) {
           const teamCursor = `team:${String(ev._session_id || currentThreadId())}`;
@@ -1026,6 +1026,7 @@ function boot() {
   // 状态变化后按 selector 重画上下文徽标。
   subscribe(() => renderResearchBadge());
   bindStaticHandlers();
+  void d.loadReviewDefaults();
   setMode('idle');
   refreshContexts();
   sessions.refreshHistorySelect();
